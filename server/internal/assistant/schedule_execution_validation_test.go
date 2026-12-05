@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -34,7 +36,7 @@ func TestTaskExecutionManagedEligibilityBeforeSend(t *testing.T) {
 			}
 			setTasks(s, Task{ID: "job", Prompt: "Check files", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true, ExecutionMachineID: "remote"})
 			_, err := runNow(t, s, "job")
-			if target == "compatible" || target == "managed-codex" {
+			if target == "compatible" || target == "work" || target == "managed-codex" {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -81,7 +83,7 @@ func TestTaskExecutionSavedLauncherCatalogAuthority(t *testing.T) {
 			setTasks(s, Task{ID: "job", Prompt: "Check files", Repeat: repeatInterval, EveryMinutes: 30, Enabled: true})
 			setModel(t, s, "task.job", ModelBinding{Provider: "launcher.saved"})
 			if catalog == "unknown-managed" {
-				st.failKey(launchersManagedKey, errors.New("provider catalog unavailable"))
+				st.FailKey(launchersManagedKey, errors.New("provider catalog unavailable"))
 			}
 			_, err := runNow(t, s, "job")
 			allowed := catalog == "unknown" || catalog == "omitted" || catalog == "null" || catalog == "unknown-managed" || catalog == "legacy" || catalog == "configured"

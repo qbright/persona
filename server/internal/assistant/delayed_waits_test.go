@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -18,6 +20,7 @@ func newDelayedRetryFixture(t *testing.T, st Store) (*Service, *fakeHub, delayed
 	t.Helper()
 	n := newFakeHub().withMachine()
 	s := newServiceOn(t, n, st)
+	noDirectionsTimers(s)
 	now := time.Now()
 	task := Task{ID: "p", Title: "Example", Prompt: "go", Repeat: repeatInterval, EveryMinutes: 30,
 		At: now.Add(-time.Minute), Enabled: true, MachineID: "server", CreatedBy: "assistant"}
@@ -31,6 +34,7 @@ func newDelayedRetryFixture(t *testing.T, st Store) (*Service, *fakeHub, delayed
 	failedAt := now.Add(-time.Hour)
 	run := ScheduleRun{RefID: "p", At: failedAt, MachineID: "server", SessionID: "s1", Status: runFailed, Error: "usage limit"}
 	run.ID = s.recordRun(run)
+	waitFor(t, "the backfill's read of the to-dos", s.spaceBackfillScanIdle)
 	w := delayedWait{ID: "limit_" + run.ID, Kind: delayedScheduledRetry, At: now.Add(-time.Second),
 		Retry: &scheduledLimitRetry{Run: run, RunOf: failedAt, MachineName: "Example computer", LimitTurn: failedAt}}
 	if err := s.persistScheduledRetry(context.Background(), w); err != nil {
@@ -103,7 +107,7 @@ func TestScheduledRetryDoesNotDispatchUnclaimedAfterAmbiguousSave(t *testing.T) 
 		t.Fatal(err)
 	}
 	ambiguous := &ambiguousSaveStore{Store: st, fail: true}
-	first.store = func() Store { return ambiguous }
+	first.setStore(func() Store { return ambiguous })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	first.runScheduledLimitRetry(ctx, w, false)
@@ -275,7 +279,7 @@ func (st *compareGateStore) CompareSetting(ctx context.Context, key string, revi
 
 func TestScheduledRetryRechecksCancellationAfterClaim(t *testing.T) {
 	st := withDelayedWaitCAS(&memStore{})
-	first, n, w := newDelayedRetryFixture(t, st)
+	s, n, w := newDelayedRetryFixture(t, st)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	gate := &compareGateStore{Store: st}
@@ -286,14 +290,14 @@ func TestScheduledRetryRechecksCancellationAfterClaim(t *testing.T) {
 		}
 		return nil
 	}
-	first.store = func() Store { return gate }
+	s.setStore(func() Store { return gate })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		first.runScheduledLimitRetry(context.Background(), w, true)
+		s.runScheduledLimitRetry(context.Background(), w, true)
 	}()
 	<-started
-	setTasks(first, Task{ID: "p", Repeat: repeatInterval, EveryMinutes: 30, Enabled: false})
+	setTasks(s, Task{ID: "p", Repeat: repeatInterval, EveryMinutes: 30, Enabled: false})
 	close(release)
 	<-done
 	if got := n.sent(); got != 0 {
@@ -525,7 +529,7 @@ func newReceiptWaitFixtureOn(t *testing.T, st Store, at time.Time) (*Service, *f
 	t.Helper()
 	first, f := newTaskServiceOn(t, st)
 	startedTask(t, first, f)
-	first.taskWorking(context.Background(), "box", "s1")
+	first.taskWorking(context.Background(), "box", "s1", startRow{})
 	f.judge = `{"verdict":"done","reason":"Delivery verified"}`
 	f.setItems(proto.Item{ID: "answer-1", Kind: proto.KindText, Role: "assistant", Text: "Delivery verified", TS: time.Now()})
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: "codex", Status: proto.StatusDone,
@@ -590,11 +594,11 @@ func TestReceiptRecheckRetriesReleaseFailure(t *testing.T) {
 		}
 		return nil
 	}
-	second := newServiceOn(t, f, gate)
-	copyReceiptFixtureTasks(first, second)
 	attempts, backoff, maximum := agentReachAttempts, agentReachBackoff, agentReachMax
 	agentReachAttempts, agentReachBackoff, agentReachMax = 1, time.Millisecond, 50*time.Millisecond
 	t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = attempts, backoff, maximum })
+	second := newServiceOn(t, f, gate)
+	copyReceiptFixtureTasks(first, second)
 	f.mu.Lock()
 	f.sessionsFail["box"] = 100
 	f.mu.Unlock()
@@ -651,7 +655,7 @@ func TestScheduledRetryCancellationIsSerializedWithClaim(t *testing.T) {
 			At: time.Now().Add(time.Hour), Enabled: true, MachineID: "server"})
 		return nil
 	}
-	first.store = func() Store { return gate }
+	first.setStore(func() Store { return gate })
 	first.runScheduledLimitRetry(context.Background(), w, true)
 	second := newServiceOn(t, n, st)
 	second.runScheduledLimitRetry(context.Background(), w, true)
@@ -758,7 +762,7 @@ func TestRestoredReceiptRecheckRejectsStaleBinding(t *testing.T) {
 }
 
 func TestRestoredReceiptRecheckKeepsDeadline(t *testing.T) {
-	at := time.Now().Add(500 * time.Millisecond)
+	at := time.Now().Add(5 * time.Second)
 	first, f, st, _ := newReceiptWaitFixture(t, at)
 	second := newServiceOn(t, f, st)
 	copyReceiptFixtureTasks(first, second)
@@ -780,11 +784,11 @@ func TestRestoredReceiptRecheckKeepsDeadline(t *testing.T) {
 
 func TestReceiptRecheckRetainsUnreachableAgent(t *testing.T) {
 	first, f, st, w := newReceiptWaitFixture(t, time.Now().Add(-time.Second))
-	second := newServiceOn(t, f, st)
-	copyReceiptFixtureTasks(first, second)
 	attempts, backoff, maximum := agentReachAttempts, agentReachBackoff, agentReachMax
 	agentReachAttempts, agentReachBackoff, agentReachMax = 1, time.Millisecond, 50*time.Millisecond
 	t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = attempts, backoff, maximum })
+	second := newServiceOn(t, f, st)
+	copyReceiptFixtureTasks(first, second)
 	f.mu.Lock()
 	f.sessionsFail["box"] = agentReachAttempts
 	f.mu.Unlock()

@@ -2,9 +2,7 @@ import MarkdownUI
 import PersonaKit
 import Photos
 import SwiftUI
-#if canImport(UIKit)
 import UIKit
-#endif
 
 /// An image the viewer shows: its bytes, a picture file on a machine (its thumbnail, as big as the node draws one), or
 /// a Feishu image (a hub path or a web URL, through `LarkMedia`). `title` / `detail` are the two lines of the top bar
@@ -55,6 +53,8 @@ struct ImageViewer: View {
     @State private var showInfo = false
     /// The pictures being decoded; not observed (nothing draws from it).
     @State private var loading = Loading()
+    /// Where the bars and the page are, for a zoomed picture to scroll clear of the bars (#18225).
+    @State private var cover = BarsCover()
 
     /// Opens at `tapped` within the whole conversation when it is there, else within `local`.
     init(images local: [ImagePayload], index: Int, conversation: [ImagePayload] = [], attach: ((UIImage) -> Void)? = nil) {
@@ -89,6 +89,21 @@ struct ImageViewer: View {
     /// The bars: shown, and not while the picture is being pulled away.
     private var barsOpacity: Double { showsChrome ? Double(max(0, 1 - pull * 3)) : 0 }
 
+    /// What covers the page's edges: the bars while they are shown (a little clear of them), else only the status bar
+    /// and the Home indicator. A zoomed picture scrolls clear of it, so every edge of it can be brought into view; it
+    /// used to stop at the screen's edges, its top under the status bar and the bars (#18225).
+    private var obscured: ZoomInsets {
+        let safe = cover.safeArea
+        let side = max(safe.leading, safe.trailing)
+        var insets = ZoomInsets(top: safe.top, left: side, bottom: safe.bottom, right: side)
+        guard showsChrome, cover.page.height > 0 else { return insets }
+        // The page draws past the safe area (`ignoresSafeArea`); its measured frame is the safe part of it.
+        let top = cover.page.minY - safe.top, bottom = cover.page.maxY + safe.bottom
+        if cover.topBarBottom > top { insets.top = max(insets.top, cover.topBarBottom - top + Theme.Space.s) }
+        if cover.bottomBarsTop > top, cover.bottomBarsTop < bottom { insets.bottom = max(insets.bottom, bottom - cover.bottomBarsTop + Theme.Space.s) }
+        return insets
+    }
+
     var body: some View {
         ZStack {
             (showsChrome ? Theme.Viewer.canvas : Theme.Viewer.immersive)
@@ -101,6 +116,7 @@ struct ImageViewer: View {
                 .allowsHitTesting(showsChrome && pull == 0)
                 .animation(Theme.Motion.state, value: showsChrome)
         }
+        .coordinateSpace(.named(BarsCover.space))
         .sheet(item: $openedFile) { ref in FileViewer(ref: ref) }
         .fullScreenCover(item: Binding(get: { editing.map(EditTarget.init) }, set: { if $0 == nil { editing = nil } })) { t in
             ImageEditor(EditedImage(source: t.image), doneTitle: String(localized: "Add to Message")) { edited in
@@ -112,10 +128,8 @@ struct ImageViewer: View {
         }
         // The viewer's own pull-down closes it (the system's zoom-transition drag would fight the zoomed picture's pan).
         .interactiveDismissDisabled()
-        #if os(iOS) || os(visionOS)
         .statusBarHidden(!showsChrome)
         .persistentSystemOverlays(showsChrome ? .automatic : .hidden)
-        #endif
         #if DEBUG
         // Screenshots: `-showViewerChromeHidden YES` opens with the bars hidden, `-showViewerInfo YES` with Info open.
         .task {
@@ -128,7 +142,6 @@ struct ImageViewer: View {
     // MARK: Pages
 
     @ViewBuilder private var pager: some View {
-        #if os(iOS) || os(visionOS)
         // UIKit pages the pictures: a page-style TabView stopped between two pages now and then (#5678, ImagePager.swift).
         ImagePagerView(count: images.count, images: decoded, index: $index,
                        onTap: toggleChrome,
@@ -139,32 +152,19 @@ struct ImageViewer: View {
                        onNeed: { i in Task { await load(i) } },
                        failed: failed,
                        // On the black backdrop (a neighbour seen mid-swipe while the bars are hidden) its words go light.
-                       failure: { i in AnyView(notLoaded(i).environment(\.colorScheme, showsChrome ? colorScheme : .dark)) })
+                       failure: { i in AnyView(notLoaded(i).environment(\.colorScheme, showsChrome ? colorScheme : .dark)) },
+                       obscured: obscured,
+                       barsHidden: !showsChrome)
             .ignoresSafeArea()
+            .onGeometryChange(for: BarsCover.Page.self) { BarsCover.Page(frame: $0.frame(in: .named(BarsCover.space)), safeArea: $0.safeAreaInsets) } action: {
+                cover.page = $0.frame
+                cover.safeArea = $0.safeArea
+            }
             // The one it opens on and the ones either side, before a swipe brings them on.
             .task(id: index) {
                 for i in [index, index + 1, index - 1] { await load(i) }
             }
-        #else
-        // No page-style TabView on the Mac: one image at a time, ← / → and the pager's arrows move (ImagePager).
-        ImagePager(count: images.count, index: $index) { i in page(i) }
-        #endif
     }
-
-    #if os(macOS)
-    private func page(_ i: Int) -> some View {
-        Group {
-            if let img = decoded[i] {
-                ZoomableImage(image: img, onTap: toggleChrome)
-            } else if failed.contains(i) {
-                notLoaded(i)
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .task(id: i) { await load(i) }
-    }
-    #endif
 
     /// Decodes picture `i` once (a page asking again while it loads waits for nothing).
     private func load(_ i: Int) async {
@@ -202,11 +202,7 @@ struct ImageViewer: View {
     }
 
     private func toggleChrome() {
-        #if os(macOS)
-        // A click keeps the bars on the Mac (they hold the only close button besides Esc).
-        #else
         chrome.toggle()
-        #endif
     }
 
     // MARK: Bars
@@ -214,11 +210,13 @@ struct ImageViewer: View {
     private var chromeBars: some View {
         VStack(spacing: 0) {
             topBar
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(BarsCover.space)).maxY } action: { cover.topBarBottom = $0 }
             Spacer(minLength: 0)
             VStack(spacing: Theme.Space.m) {
                 if images.count > 1 { ViewerThumbStrip(images: images, index: $index) }
                 bottomBar
             }
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(BarsCover.space)).minY } action: { cover.bottomBarsTop = $0 }
         }
         .padding(.vertical, Theme.Space.s)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge) // the bars must fit an iPhone SE's width
@@ -348,11 +346,7 @@ struct ImageViewer: View {
     // MARK: Actions
 
     static func pixels(_ img: UIImage) -> String {
-        #if canImport(UIKit)
         "\(Int(img.size.width * img.scale))×\(Int(img.size.height * img.scale))"
-        #else
-        "\(Int(img.size.width))×\(Int(img.size.height))"
-        #endif
     }
 
     private func copy(_ img: UIImage) {
@@ -366,9 +360,7 @@ struct ImageViewer: View {
         #if DEBUG // `-showViewerDecodeDelay`: legacy stress; `-showViewerDecodeDuringPan`: an event-driven gate.
         let delay = UserDefaults.standard.double(forKey: "showViewerDecodeDelay")
         if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
-        #if os(iOS) || os(visionOS)
         await ImagePagingProbe.shared.beforeDecode(i)
-        #endif
         #endif
         do {
             let image = try await ViewerLoader.image(images[i], side: nil)
@@ -486,6 +478,23 @@ private struct ViewerThumb: View {
 
 private final class Loading {
     var ids: Set<Int> = []
+}
+
+/// Where the viewer's bars and its page are, measured alike in the viewer's own coordinate space (`space`): the top
+/// bar's bottom edge, the bottom bars' top edge (the thumbnails, else the bottom bar), the page as laid out (the safe
+/// part of the screen; it draws past it), and the safe area at its edges.
+nonisolated private struct BarsCover: Equatable, Sendable {
+    static let space = "image-viewer"
+
+    struct Page: Equatable, Sendable {
+        var frame: CGRect
+        var safeArea: EdgeInsets
+    }
+
+    var topBarBottom: CGFloat = 0
+    var bottomBarsTop: CGFloat = 0
+    var page: CGRect = .zero
+    var safeArea = EdgeInsets()
 }
 
 private struct EditTarget: Identifiable {

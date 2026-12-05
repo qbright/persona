@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -9,46 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A direction's notes (#10086, direction_notes.go). All ids, names and notes are placeholders.
-
-// notesEnv is outcomeEnv's assistant (a knowledge base whose project 天气-app holds box:/code/weather) with
-// conv_lead a leader filed under that project, and conv_other a leader filed under none.
-func notesEnv(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	s, f, _ := outcomeEnv(t, nil, outcomeReply)
-	e := kbEng(t, s)
-	p, _ := e.Store.Project("天气-app")
-	p.Goal = "Ship the weather app on iOS and Android"
-	if err := e.Store.PutProject(p); err != nil {
-		t.Fatal(err)
-	}
-	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"conv_lead", "conv_other"} })
-	b := &s.directions
-	b.mu.Lock()
-	if !s.directionsLocked(context.Background()) {
-		t.Fatal("directions unreadable")
-	}
-	b.m["conv_lead"] = &direction{MachineID: "server", Project: "天气-app", By: directionByUser, At: time.Now(), Name: "Weather"}
-	b.m["conv_other"] = &direction{MachineID: "server", By: directionByUser, At: time.Now(), Name: "Infra"}
-	b.mu.Unlock()
-	return s, f
-}
-
-func putNotes(t *testing.T, s *Service, id, body string, readonly bool) *httptest.ResponseRecorder {
-	t.Helper()
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPut, "/api/v1/assistant/directions/"+id+"/notes", strings.NewReader(body))
-	if readonly {
-		req.Header.Set(RoleHeader, "readonly")
-	}
-	s.ServeHTTP(rec, req)
-	return rec
-}
 
 // The owner writes, reads and clears a direction's notes; a read-only role and an unknown direction are refused; what
 // would close the notes' block is dropped and the notes are clipped.
@@ -102,7 +71,7 @@ func TestDirectionNotesRoute(t *testing.T) {
 func TestDirectionNotesReachTheLeaderPolicy(t *testing.T) {
 	s, f := notesEnv(t)
 	ctx := context.Background()
-	policy := prompts.RenderSupervisionInstructions()
+	policy := mustSupervisionRole(t, supervisionrole.RoleLeader())
 	if got := dispatchedPolicy(t, s, "conv_lead"); got != policy {
 		t.Fatal("a leader without notes has a different policy")
 	}
@@ -217,8 +186,8 @@ func TestDirectionNotesReachALeadersOwnTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the start", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.starts) == 1 })
-	if v := onlyTodo(s).Supervision; v == nil || v.Supervisor != "conv1" {
-		t.Fatalf("main must supervise the leader's new plan (#5732): %+v", v)
+	if v := onlyTodo(s).Supervision; v == nil || v.Supervisor != "lead1" || v.SupervisorSource != "plan" {
+		t.Fatalf("the planning lead must supervise its task: %+v", v)
 	}
 	f.mu.Lock()
 	p, _ := f.starts[0]["prompt"].(string)

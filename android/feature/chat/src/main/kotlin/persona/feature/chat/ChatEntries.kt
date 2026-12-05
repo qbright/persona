@@ -34,6 +34,8 @@ import persona.core.navigation.SettingsPage
 import persona.core.navigation.ChatRoute
 import persona.core.navigation.Navigator
 import persona.core.navigation.TerminalRoute
+import persona.core.navigation.ModelProviderRoute
+import persona.core.navigation.ModelPurposeRoute
 import persona.feature.files.SessionFilesScreen
 import persona.feature.files.insertFilePath
 
@@ -77,6 +79,7 @@ data class ChatAppBindings(
     val usage: (suspend () -> List<persona.core.contracts.api.UsageAccount>)? = null,
     /** Forward to's Recent for this group (#3901): on the phone, ids only, gone with the pairing; null where there is none. */
     val forwardMemory: ForwardMemory? = null,
+    val execution: ExecutionConfig? = null,
 )
 
 interface ChatWiringSource {
@@ -223,6 +226,10 @@ fun ChatDestination(
     val assistantManagement = remember(wiring?.assistantManagement, managerId) {
         wiring?.assistantManagement?.forManager(managerId)
     }
+    val executionConfig = remember(wiring?.execution, managerId) {
+        val id = managerId?.takeIf(String::isNotBlank)
+        if (id == null) wiring?.execution else wiring?.execution?.forManager(id)
+    }
     // The hub's leader conversations fold their background rounds in the Assistant tab too (#6595): the repository's
     // snapshot follows the selected manager, the same one this assistant surface belongs to.
     val assistantSnapshot by services.assistantRepository().assistant.collectAsStateWithLifecycle()
@@ -240,16 +247,26 @@ fun ChatDestination(
     val focus = LocalFocusManager.current
     var openedPath by androidx.compose.runtime.saveable.rememberSaveable(route.machineId, route.sessionId) { mutableStateOf<String?>(null) }
     var openedLine by androidx.compose.runtime.saveable.rememberSaveable(route.machineId, route.sessionId) { mutableStateOf<Int?>(null) }
+    var openedFileMachine by androidx.compose.runtime.saveable.rememberSaveable(route.machineId, route.sessionId) { mutableStateOf<String?>(null) }
     var insertionFocused by remember(route.machineId, route.sessionId) { mutableStateOf(false) }
     val cwd = shownMetadata.firstOrNull { it.key == session }?.cwd ?: historySession?.takeIf { it.key == session }?.cwd.orEmpty()
     val canOpenFilePath = style == ChatRenderStyle.Assistant && session.machineId.isNotBlank() && wiring?.files != null && composer != null
+    val canOpenMachineFile = wiring?.files != null
     fun open(path: String, line: Int?) {
         insertionFocused = composer?.focused == true
         focus.clearFocus()
+        openedFileMachine = null
         openedPath = path
         openedLine = line
     }
-    fun close() { openedPath = null; openedLine = null }
+    fun openMachineFile(machineId: String, path: String) {
+        insertionFocused = composer?.focused == true
+        focus.clearFocus()
+        openedFileMachine = persona.core.contracts.GroupKeys.machine(machineId, persona.core.contracts.GroupKeys.namespaceOf(session.machineId))
+        openedPath = path
+        openedLine = null
+    }
+    fun close() { openedFileMachine = null; openedPath = null; openedLine = null }
     // The next card another chat waits on you with, after answering here (Persona's conversation in the Assistant tab).
     val elsewhere = LocalWaitingElsewhere.current.takeUnless { historyReadOnly }
     androidx.compose.runtime.CompositionLocalProvider(LocalUsageRead provides wiring?.usage) {
@@ -259,19 +276,43 @@ fun ChatDestination(
                 onTerminal = onTerminal ?: { navigator.navigate(TerminalRoute(it.machineId, it.sessionId)) },
                 onResumeInTerminal = { navigator.navigate(TerminalRoute(it.machineId, it.sessionId, resume = true)) },
                 chrome = ChatChromeBindings(covered = openedPath != null,
-                    actions = wiring?.actions.takeUnless { historyReadOnly }, connection = wiring?.connection,
+                    actions = wiring?.actions.takeUnless { historyReadOnly },
+                    forkActions = wiring?.actions,
+                    takeoverActions = wiring?.actions,
+                    connection = wiring?.connection,
                     childSessionId = home.childSessionId.takeIf { landedSide == null },
                     lookupRows = home.rows,
                     worktrees = wiring?.worktrees.takeUnless { historyReadOnly },
-                    onOpenSession = { navigator.navigate(ChatRoute(it.machineId, it.sessionId)) },
+                    onOpenSession = {
+                        if (historyReadOnly) onHistoryBack?.invoke()
+                        navigator.navigate(ChatRoute(it.machineId, it.sessionId))
+                    },
+                    decisionSource = route.decisionSource,
+                    onOpenDecisionSource = if (historyReadOnly) null else ({ chat, toolUseId ->
+                        navigator.navigate(ChatRoute(chat.machineId, chat.sessionId, persona.core.navigation.ConversationKind.Agent,
+                            subagentDetail = true, decisionSource = persona.core.navigation.DecisionSource(toolUseId)))
+                    }),
                     onOpenSide = if (historyReadOnly) null else ({ navigator.navigate(ChatRoute(it.machineId, it.sessionId,
                         persona.core.navigation.ConversationKind.Agent, side = true)) }),
-                    onOpenAssistant = { navigator.navigate(conversationRoute(it, assistant = true)) },
+                    onOpenAssistant = {
+                        if (historyReadOnly) onHistoryBack?.invoke()
+                        navigator.navigate(conversationRoute(it, assistant = true))
+                    },
+                    onFixModel = { action, launcher, manager ->
+                        navigator.navigate(when (action) {
+                            persona.core.designsystem.ReadinessActionId.EditProvider ->
+                                launcher?.takeIf(String::isNotBlank)?.let { ModelProviderRoute(it) } ?: SettingsPageRoute(SettingsPage.Providers)
+                            persona.core.designsystem.ReadinessActionId.PickModel -> SettingsPageRoute(SettingsPage.ModelConfig)
+                            else -> ModelPurposeRoute("assistant", manager)
+                        })
+                    },
                     onConnectionDetails = { navigator.navigate(SettingsPageRoute(SettingsPage.Diagnostics)) },
                     files = wiring?.files, hubScope = wiring?.scope?.path.orEmpty(), ports = wiring?.ports,
                     onOpenPath = if (canOpenFilePath) ({ path, line -> open(path, line) }) else null,
+                    onOpenMachineFile = if (canOpenMachineFile) ({ machineId, path -> openMachineFile(machineId, path) }) else null,
                     tasks = wiring?.tasks?.takeIf { style == ChatRenderStyle.Assistant && !historyReadOnly },
                     assistantManagement = assistantManagement,
+                    execution = executionConfig,
                     mainConversation = assistantSnapshot.mainSession?.sessionId,
                     leaderConversations = assistantSnapshot.leaders.toSet(),
                     agentShares = sharing,
@@ -285,10 +326,12 @@ fun ChatDestination(
                 composerService = wiring?.composer.takeUnless { historyReadOnly },
                 statusBindings = ChatStatusBindings(recovery = wiring?.recovery.takeUnless { historyReadOnly }, draftSaveError = error?.let { stringResource(it) }),
                 onContextCleared = { navigator.navigate(ChatRoute(it.machineId, it.sessionId)) })
-            if (openedPath != null && canOpenFilePath) {
+            if (openedPath != null && (canOpenFilePath || (openedFileMachine != null && canOpenMachineFile))) {
                 BackHandler { close() }
+                val targetMachine = openedFileMachine ?: session.machineId
+                val targetCwd = if (openedFileMachine != null && openedFileMachine != session.machineId) "" else cwd.ifBlank { "~" }
                 CompositionLocalProvider(persona.core.designsystem.LocalSplitDetail provides null) {
-                    SessionFilesScreen(route.copy(sessionId = session.sessionId), cwd.ifBlank { "~" }, requireNotNull(wiring?.files), ::close, { path ->
+                    SessionFilesScreen(route.copy(machineId = targetMachine, sessionId = session.sessionId), targetCwd, requireNotNull(wiring?.files), ::close, { path ->
                         composer?.let { state ->
                             state.value = insertFilePath(state.value, path, insertionFocused)
                             state.focusRequest++

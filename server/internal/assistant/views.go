@@ -6,8 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords/progress"
+	"github.com/nwverse/persona/server/internal/assistant/visualanswers"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/healthhost"
+	"github.com/nwverse/persona/server/internal/wireids"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -41,7 +48,7 @@ func storedView(row db.AssistantViewRow) (wire.AssistantView, error) {
 	if err := json.Unmarshal(row.View, &v); err != nil {
 		return wire.AssistantView{}, err
 	}
-	return wire.AssistantView{ID: row.ID, Conversation: row.Conversation, Version: row.Version, View: v, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt}, nil
+	return wire.AssistantView{ID: row.ID, Conversation: row.Conversation, Version: row.Version, View: v, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, Sensitivity: visualanswers.ClassifyViewSensitivityForView(&v, visualanswers.ViewSensitivityContext{})}, nil
 }
 
 func (s *Service) toolView(ctx context.Context, machine, conversation, name string, raw json.RawMessage) (string, error) {
@@ -68,27 +75,11 @@ func (s *Service) toolView(ctx context.Context, machine, conversation, name stri
 		if err != nil {
 			return "", fmt.Errorf("invalid view: %w", err)
 		}
-		view, err := json.Marshal(v)
+		out, err := s.showView(ctx, st, machine, conversation, "view_"+randomHex(8), v)
 		if err != nil {
 			return "", err
 		}
-		at := time.Now().UTC()
-		row := db.AssistantViewRow{ID: "view_" + randomHex(8), Conversation: conversation, MachineID: machine, View: view, Version: 1, CreatedAt: at, UpdatedAt: at}
-		out, err := storedView(row)
-		if err != nil {
-			return "", err
-		}
-		body, err := json.Marshal(map[string]any{"view": out})
-		if err != nil {
-			return "", err
-		}
-		feed := db.FeedRow{ID: "feed_" + randomHex(8), Conversation: conversation, At: at, Kind: feedView, Ref: row.ID, Body: body}
-		if err := st.CreateAssistantView(ctx, row, feed); err != nil {
-			return "", err
-		}
-		s.event(ctx, map[string]any{"type": "assistant_feed", "conversation": conversation, "item": FeedItem{ID: feed.ID, Conversation: conversation, At: at, Kind: feedView, Ref: row.ID, Body: body}})
-		s.viewChanged(out)
-		return viewToolJSON(map[string]any{"id": row.ID, "version": row.Version})
+		return viewToolJSON(map[string]any{"id": out.ID, "version": out.Version})
 	}
 	if in.ID == "" {
 		return "", errors.New("id is required")
@@ -99,6 +90,9 @@ func (s *Service) toolView(ctx context.Context, machine, conversation, name stri
 	}
 	if err != nil {
 		return "", err
+	}
+	if name == "view_update" && (strings.HasPrefix(in.ID, healthhost.CardPrefix) || strings.HasPrefix(in.ID, progress.CardPrefix)) {
+		return "", errors.New("forbidden: Persona draws this card itself (Health's: use health_strength; the progress summary's: workspace_progress)")
 	}
 	if row.MachineID != machine {
 		return "", errors.New("forbidden: this card was created by an assistant conversation on another machine")
@@ -122,6 +116,9 @@ func (s *Service) toolView(ctx context.Context, machine, conversation, name stri
 			wire.AssistantView
 			Actions []wire.ViewAction `json:"actions"`
 		}{AssistantView: out, Actions: actions})
+	}
+	if s.pageOffer(ctx, in.ID) {
+		return "", errors.New("forbidden: this card offers a dashboard draft; change the draft with page update")
 	}
 	v, err := wire.ParseAssistantView(in.View)
 	if err != nil {
@@ -178,7 +175,8 @@ func (s *Service) viewChanged(v wire.AssistantView) {
 		b.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		s.event(ctx, map[string]any{"type": "assistant_view", "conversation": latest.Conversation, "view": latest})
+		s.conversationEvent(ctx, latest.Conversation, assistantwire.AssistantViewEvent{
+			Conversation: wireids.ConversationID(latest.Conversation), Type: assistantwire.AssistantViewChanged, View: latest})
 	})
 }
 

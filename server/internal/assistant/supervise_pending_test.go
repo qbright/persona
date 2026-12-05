@@ -1,9 +1,12 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,55 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// storedSupervisePending reads the durable outbox without depending on its in-memory representation.
-func storedSupervisePending(t *testing.T, s *Service) map[string]superviseSignal {
-	t.Helper()
-	var state struct {
-		Pending map[string]superviseSignal `json:"supervise_pending"`
-	}
-	if _, err := s.store().Setting(context.Background(), relayKey, &state); err != nil {
-		t.Fatal(err)
-	}
-	return state.Pending
-}
-
-// simulateSupervisionRestart clears memory only after digest and restoration can no longer use the old state.
-// Replacing the whole book would replace its mutexes while timers still reference them.
-func simulateSupervisionRestart(t *testing.T, s *Service) {
-	t.Helper()
-	b := &s.supervise
-	b.digestMu.Lock()
-	b.pendingLoadMu.Lock()
-	b.dedupMu.Lock()
-	b.mu.Lock()
-	if b.timer != nil {
-		b.timer.Stop()
-	}
-	b.timer, b.timerAt = nil, time.Time{}
-	b.pending, b.pendingLoaded, b.sent, b.dedup = nil, false, nil, nil
-	b.queued, b.last, b.asks, b.hold, b.visible = nil, time.Time{}, nil, nil, nil
-	b.legacyBackground, b.failSeen = nil, nil
-	b.mu.Unlock()
-	b.dedupMu.Unlock()
-	b.pendingLoadMu.Unlock()
-	b.digestMu.Unlock()
-	s.relays.mu.Lock()
-	s.relays.loaded = false
-	s.relays.mu.Unlock()
-}
-
-// markLeaderTurnSignalled puts a terminated turn and its untold signal on the real turn ledger.
-func markLeaderTurnSignalled(t *testing.T, s *Service, g superviseSignal) {
-	t.Helper()
-	last := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle, UpdatedAt: time.Now().UTC()}
-	if _, again := s.takeTurn(context.Background(), Todo{ID: g.Todo}, last, nil, turnClose{Key: "turn-" + g.Key}, true, time.Now().Add(-time.Hour), turnDone); again {
-		t.Fatal("the terminated test turn was already taken")
-	}
-	if s.turnSignalled(g) {
-		t.Fatal("the test turn signal was told before delivery")
-	}
-}
 
 // requireLeaderTurnToldAfterRestart drops the in-memory ledger and requires the persisted told receipt to deduplicate.
 func requireLeaderTurnToldAfterRestart(t *testing.T, s *Service, g superviseSignal) {
@@ -96,8 +50,11 @@ func TestNeedsUserPendingSurvivesRestartBeforeDigest(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "owner-wait-1", Detail: "要用户决定：选择发布方式", At: time.Now()}
-	s.signal(g)
+	work := time.Now()
+	if !s.noteOwnerWait(ctx, todo, work, "选择发布方式") {
+		t.Fatal("could not record the owner wait")
+	}
+	g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: work.UTC().Format(time.RFC3339Nano)}
 	if got := storedSupervisePending(t, s)[g.id()]; got.Key != g.Key {
 		t.Fatalf("the gathered needs-user signal was not persisted: %+v", got)
 	}
@@ -616,6 +573,8 @@ func TestUnreachableLeaderWithoutUpperRetriesInCurrentProcess(t *testing.T) {
 	}
 	kept := storedSupervisePending(t, s)[g.id()].Key == g.Key
 
+	// putTodo stored a copy of leader that shares this Agents array, and the digest timer reads it: change a copy.
+	leader.Agents = slices.Clone(leader.Agents)
 	leader.Agents[0].ReleasedAt = nil // the same leader task has an active agent again; no hub restart
 	putTodo(s, leader)
 	setMain("conv1")

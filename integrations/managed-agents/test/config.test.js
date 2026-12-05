@@ -3,7 +3,8 @@ import { chmod, mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { parseConfig } from '../lib/config.js'
+import { ApiError, createClient } from '../lib/client.js'
+import { defaultConfigPath, loadConfig, parseConfig } from '../lib/config.js'
 import { createSecrets, parseRef } from '../lib/secrets.js'
 
 const KEY = 'ark-0123456789abcdef'
@@ -83,4 +84,128 @@ test('redact takes every resolved value and bearer tokens out of text', async ()
 test('a value that would break a header is refused', async () => {
   const s = createSecrets({ env: { K: 'a\nb-cdef' } })
   await assert.rejects(s.resolve('env:K'), /line break/)
+})
+
+test('redact takes short resolved secrets out of text without corrupting longer matches', async () => {
+  const s = createSecrets({ env: { S2: 'xy', S3: 'k12', LONG: 'k12-longer-secret' } })
+  await s.resolve('env:S2')
+  await s.resolve('env:S3')
+  await s.resolve('env:LONG')
+  assert.equal(s.redact('echo xy and k12 and k12-longer-secret'), 'echo <redacted> and <redacted> and <redacted>')
+  const single = createSecrets({ env: { S1: 'a', S2: 'abc-secret' } })
+  await single.resolve('env:S1')
+  await single.resolve('env:S2')
+  assert.equal(single.redact('token=a ref=abc-secret'), 'token=<redacted> ref=<redacted>')
+})
+
+test('defaultConfigPath honors PERSONA_HOME like runtime.sock', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'ma-home-'))
+  assert.equal(defaultConfigPath(home, {}), join(home, '.persona', 'managed-agents.json'))
+  assert.equal(defaultConfigPath(home, { PERSONA_HOME: '/custom/persona' }), join('/custom/persona', 'managed-agents.json'))
+  assert.equal(defaultConfigPath(home, { PERSONA_HOME: '~/alt-state' }), join(home, 'alt-state', 'managed-agents.json'))
+  const missing = await loadConfig(join(home, 'missing.json'))
+  assert.equal(missing.runtime, 'managed-agents')
+  assert.equal(missing.name, 'Managed Agents')
+  assert.deepEqual(missing.profiles, [])
+})
+
+test('network errors preserve err.cause.code and only report timed out on TimeoutError', async () => {
+  const { profiles } = parseConfig({ profiles: [{ id: 'lab', mode: 'self', base_url: 'http://127.0.0.1:9999', api_key: 'env:K' }] })
+  const secrets = createSecrets({ env: { K: 'secret-val' } })
+  const makeErr = (err) => createClient(profiles[0], secrets, { fetch: async () => { throw err } })
+
+  const refused = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } })
+  await assert.rejects(makeErr(refused).listSessions(), (e) => e.code === 'network' && e.message.includes('ECONNREFUSED') && !e.message.includes('timed out'))
+
+  const notFound = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } })
+  await assert.rejects(makeErr(notFound).listSessions(), (e) => e.code === 'network' && e.message.includes('ENOTFOUND') && !e.message.includes('timed out'))
+
+  const timeout = new DOMException('aborted', 'TimeoutError')
+  await assert.rejects(makeErr(timeout).listSessions(), (e) => e.code === 'network' && e.message.includes('timed out'))
+
+  const plain = new Error('socket hang up')
+  await assert.rejects(makeErr(plain).listSessions(), (e) => e.code === 'network' && e.message.includes('socket hang up') && !e.message.includes('timed out'))
+})
+
+test('parseConfig validates region, beta, model_header_prefix, and auth-clobbering model_headers', () => {
+  const bad = (p) => parseConfig({ profiles: [{ id: 'x', mode: 'cloud', api_key: 'env:K', ...p }] }).problems[0]
+  assert.match(bad({ region: 'evil.example:443/path' }) ?? '', /region/)
+  assert.match(bad({ region: '-bad' }) ?? '', /region/)
+  assert.match(bad({ beta: 'v1\r\nInjected: 1' }) ?? '', /beta/)
+  assert.match(bad({ beta: 123 }) ?? '', /beta/)
+  assert.match(bad({ model_header_prefix: 'Bad Prefix: ' }) ?? '', /model_header_prefix/)
+  assert.match(bad({ api: 'claude', model_headers: { 'X-Api-Key': 'env:BYOK' } }) ?? '', /model_headers/)
+  assert.match(bad({ model_header_prefix: '', model_headers: { authorization: 'env:BYOK' } }) ?? '', /model_headers/)
+  // Default Ark prefix X-User-Model-Header-Authorization does not collide with Authorization.
+  assert.equal(bad({ model_headers: { Authorization: 'env:BYOK' } }), undefined)
+})
+
+test('parseRef and createSecrets reject malformed keychain refs, directory/oversized key files, and non-object extension JSON', async () => {
+  for (const badRef of ['keychain:work/', 'keychain:/ma', 'keychain:-w', 'keychain:-s/ma', 'keychain:work/-a']) {
+    assert.throws(() => parseRef(badRef), (e) => e.code === 'bad_reference', badRef)
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'ma-bad-secrets-'))
+  const big = join(dir, 'big.key')
+  await writeFile(big, 'x'.repeat(20_000))
+  const s = createSecrets({ env: { PERSONA_EXTENSION_SECRETS: '[]' } })
+  await assert.rejects(s.resolve(`file:${dir}`), (e) => e.name === 'SecretError' || e.code === 'secret_unavailable')
+  await assert.rejects(s.resolve(`file:${big}`), /16 KB/)
+  await assert.rejects(s.resolve('extension:api_key'), /PERSONA_EXTENSION_SECRETS/)
+})
+
+test('stream flushes trailing SSE frames without final blank line and maps 401/404 error codes', async () => {
+  const { profiles } = parseConfig({ profiles: [{ id: 'lab', mode: 'self', base_url: 'http://127.0.0.1:9999', api_key: 'env:K' }] })
+  const secrets = createSecrets({ env: { K: 'secret-val' } })
+  const encoder = new TextEncoder()
+  const payload = 'data: {"type":"agent.message","text":"你好"}\n'
+  const rawBytes = encoder.encode(payload)
+  const cut = rawBytes.indexOf(0xe4) + 1 // split inside 3-byte UTF-8 character without trailing \n\n
+  const seen = []
+  const streamClient = createClient(profiles[0], secrets, {
+    fetch: async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(rawBytes.subarray(0, cut))
+        controller.enqueue(rawBytes.subarray(cut))
+        controller.close()
+      },
+    }), { status: 200 }),
+  })
+  await streamClient.stream('s1', (ev) => seen.push(ev))
+  assert.deepEqual(seen, [{ type: 'agent.message', text: '你好' }])
+
+  for (const [status, wantCode] of [[401, 'unauthorized'], [404, 'not_found']]) {
+    const errClient = createClient(profiles[0], secrets, {
+      fetch: async () => new Response('denied', { status }),
+    })
+    await assert.rejects(errClient.stream('s1', () => {}), (e) => e.status === status && e.code === wantCode)
+  }
+})
+
+test('request wraps and redacts mid-body res.text() errors as network ApiError and stream cancels non-OK bodies', async () => {
+  const { profiles } = parseConfig({ profiles: [{ id: 'lab', mode: 'self', base_url: 'http://127.0.0.1:9999', api_key: 'env:K' }] })
+  const secrets = createSecrets({ env: { K: 'secret-val-999' } })
+  const midBodyClient = createClient(profiles[0], secrets, {
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => { throw new Error('socket reset while carrying secret-val-999') },
+    }),
+  })
+  await assert.rejects(
+    midBodyClient.listSessions(),
+    (e) => e instanceof ApiError && e.status === 0 && e.code === 'network' && e.message.includes('socket reset') && !e.message.includes('secret-val-999'),
+  )
+
+  let cancelled = false
+  const nonOkStreamClient = createClient(profiles[0], secrets, {
+    fetch: async () => new Response(new ReadableStream({
+      start() {},
+      cancel() { cancelled = true },
+    }), { status: 503 }),
+  })
+  await assert.rejects(
+    nonOkStreamClient.stream('s1', () => {}),
+    (e) => e instanceof ApiError && e.status === 503 && e.code === 'http_503',
+  )
+  assert.equal(cancelled, true, 'non-OK stream response body must be cancelled')
 })

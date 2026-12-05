@@ -1,9 +1,10 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -11,58 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// scopeService has three computers: "server" (the assistant's), "mac", and the work computer "work".
-func scopeService(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	s, f, _ := modelService(t)
-	f.sessions["mac"], f.sessions["work"] = nil, nil
-	f.hello.Assistant.WorkMachines = []string{"work"}
-	f.catalogNodes = true
-	return s, f
-}
-
-func addProvider(t *testing.T, s *Service, body string) LauncherView {
-	t.Helper()
-	r := request(s, "POST", "/api/v1/launchers", body)
-	if r.Code != http.StatusOK {
-		t.Fatalf("add: %d %s", r.Code, r.Body)
-	}
-	var out struct {
-		Launcher LauncherView `json:"launcher"`
-	}
-	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	return out.Launcher
-}
-
-func pull(t *testing.T, s *Service, machine, name string, own *proto.OwnServiceState) (proto.ManagedLauncher, error) {
-	t.Helper()
-	params := map[string]any{"name": name}
-	if own != nil {
-		params["own_service"] = own
-	}
-	raw, _ := json.Marshal(params)
-	out, handled, err := s.NodeAnswer(context.Background(), machine, NodeLaunchersPull, raw)
-	if !handled {
-		t.Fatal("launchers.pull not answered by the assistant")
-	}
-	if err != nil {
-		return proto.ManagedLauncher{}, err
-	}
-	return out.(map[string]any)["launcher"].(proto.ManagedLauncher), nil
-}
-
-func codeOf(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
-}
 
 func names(list []proto.ManagedLauncher) []string {
 	var out []string
@@ -138,7 +88,7 @@ func TestProviderCatalogFollowsScope(t *testing.T) {
 	f.mu.Lock()
 	server, mac, work := f.catalog["server"], f.catalog["mac"], f.catalog["work"]
 	f.mu.Unlock()
-	if !slices.Equal(names(server), []string{"box", "shared"}) || !slices.Equal(names(mac), []string{"shared"}) || len(work) != 0 {
+	if !slices.Equal(names(server), []string{"box", "shared"}) || !slices.Equal(names(mac), []string{"shared"}) || !slices.Equal(names(work), []string{"shared"}) {
 		t.Fatalf("catalogs: server %v mac %v work %v", names(server), names(mac), names(work))
 	}
 	for _, l := range append(server, mac...) {
@@ -157,8 +107,8 @@ func TestProviderCatalogFollowsScope(t *testing.T) {
 	if !slices.Equal(names(f.managed["server"]), []string{"box", "shared"}) || !slices.Equal(names(f.managed["mac"]), []string{"shared"}) {
 		t.Fatalf("older nodes: server %v mac %v", names(f.managed["server"]), names(f.managed["mac"]))
 	}
-	if _, ok := f.managed["work"]; !ok || len(f.managed["work"]) != 0 {
-		t.Fatalf("work computer got %v", names(f.managed["work"]))
+	if !slices.Equal(names(f.managed["work"]), []string{"shared"}) {
+		t.Fatalf("legacy work computer got %v", names(f.managed["work"]))
 	}
 	if f.managed["server"][0].APIKey != "sk-test-box-000000" {
 		t.Fatal("an older node in scope did not get the key")
@@ -185,8 +135,11 @@ func TestProviderPullFollowsScope(t *testing.T) {
 	if _, err := pull(t, s, "mac", "box", nil); codeOf(err) != proto.CodeLauncherOutOfScope {
 		t.Fatalf("out of scope: %v", err)
 	}
-	if _, err := pull(t, s, "work", "skipper", nil); codeOf(err) != proto.CodeLauncherOutOfScope {
-		t.Fatalf("a work computer not chosen: %v", err)
+	if l, err := pull(t, s, "work", "skipper", &proto.OwnServiceState{Agent: "claude", Known: true}); err != nil || l.APIKey == "" {
+		t.Fatalf("a legacy work computer in share=all scope: %+v %v", l, err)
+	}
+	if _, err := pull(t, s, "work", "box", nil); codeOf(err) != proto.CodeLauncherOutOfScope {
+		t.Fatalf("out of scope on legacy work computer: %v", err)
 	}
 	if _, err := pull(t, s, "mac", "nothing", nil); codeOf(err) != proto.CodeLauncherOutOfScope {
 		t.Fatalf("no such provider: %v", err)
@@ -338,38 +291,6 @@ func TestPickerOwnServiceKeepsTheLastAnswerWhenTimeRunsOut(t *testing.T) {
 	}
 }
 
-// pickerOf is GET /api/v1/machines/{machine}/launchers?purpose=purpose: what New Agent's picker lists, and what it
-// shows off with why.
-func pickerOf(t *testing.T, s *Service, machine, purpose string) picker {
-	t.Helper()
-	path := "/api/v1/machines/" + machine + "/launchers"
-	if purpose != "" {
-		path += "?purpose=" + purpose
-	}
-	r := request(s, "GET", path, "")
-	if r.Code != http.StatusOK {
-		t.Fatalf("%s: %d %s", path, r.Code, r.Body)
-	}
-	var out picker
-	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	return out
-}
-
-type picker struct {
-	Launchers   []proto.Launcher      `json:"launchers"`
-	Unavailable []unavailableLauncher `json:"unavailable"`
-}
-
-func (p picker) names() []string {
-	var out []string
-	for _, l := range p.Launchers {
-		out = append(out, l.Name)
-	}
-	return out
-}
-
 // New Agent's picker says why a provider is missing on a computer whose harness has a service of its own (#8109), as
 // the main chat's model panel does: listed off with its own-service reason there, not where it runs, and not for a
 // provider out of the computer's scope (its scope is the user's choice) or one that is used everywhere.
@@ -430,7 +351,8 @@ func TestNewAgentPickerSaysWhyAProviderSkipsThisComputer(t *testing.T) {
 
 // A provider whose latest check failed. Where its own-service rule leaves it out anyway, that rule is the reason the
 // pickers give, the main chat's as New Agent's: with the check passing it would still not be listed. Where it would
-// run, the check alone hides it and no picker calls it skipped.
+// run, the check alone keeps it out of the launchers: every picker lists it off for that (#14535; the main chat's too
+// since #19402), never as skipped for its own-service rule.
 func TestAFailedCheckDoesNotChangeTheOwnServiceReason(t *testing.T) {
 	s, f := scopeService(t)
 	f.launcherList = []proto.Launcher{{Name: "claude"}}
@@ -457,7 +379,8 @@ func TestAFailedCheckDoesNotChangeTheOwnServiceReason(t *testing.T) {
 			t.Fatalf("%q: mac lists %v, unavailable %+v", purpose, mac.names(), mac.Unavailable)
 		}
 		server := pickerOf(t, s, "server", purpose)
-		if _, ok := fill(server); slices.Contains(server.names(), "fill") || ok {
+		u, ok := fill(server)
+		if slices.Contains(server.names(), "fill") || !ok || u.Code != unavailableUnhealthy {
 			t.Fatalf("%q: server lists %v, unavailable %+v", purpose, server.names(), server.Unavailable)
 		}
 	}

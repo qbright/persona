@@ -5,6 +5,8 @@ import { defaultKnown, defaultManager, onManagerChoice, shownManager } from "../
 import { getState, onHubEvent, subscribe } from "../lib/store";
 import type { Session } from "../lib/types";
 import { Button, Dialog, Switch } from "../ui/atoms";
+import { Disclosure } from "../ui/Disclosure";
+import { DisclosureBody, DisclosureHeader } from "../ui/DisclosureSection";
 import { ShareSize } from "../ui/share-tokens";
 import "../ui/share-tokens.css";
 import { SharesClient } from "./client";
@@ -79,7 +81,7 @@ export default function SharingDialog({ session, onClose }: { session: Session; 
           <h3>{label("links")}</h3>
           {!state.shares.length && !state.busy && <p className="share-label">{label("empty")}</p>}
           {state.shares.map((share) => <div key={share.share_id} className="share-box share-row">
-            <div className="min-w-0 flex-1"><strong>{label(share.status)}</strong><div className="share-label">{label(share.publication_status)} · {label("expiry")} {new Date(share.expires_at).toLocaleString()}</div><div className="share-label">{label("selected", { count: share.selection.count })} · {label(share.show_tools ? "tools_on" : "tools_off")}</div></div>
+            <div className="min-w-0 flex-1"><strong>{label(share.status)}</strong><div className="share-label">{label(share.publication_status)} · {label("expiry")} {displayTime(share.expires_at)}</div><div className="share-label">{label("selected", { count: share.selection.count })} · {label(share.show_tools ? "tools_on" : "tools_off")}</div></div>
             <Button onClick={() => void model?.edit(share.share_id)} disabled={state.busy}>{label("edit")}</Button>
           </div>)}
         </section>}
@@ -119,7 +121,7 @@ function SharingForm({ model }: { model: SharingModel }) {
     <label className="share-stack" htmlFor={expiryID}><strong>{label(s.stage === "create" ? "lifetime" : "expiry")}</strong>
       {s.stage === "create" ? <select id={expiryID} className="share-field" value={s.days} disabled={blocked} onChange={(e) => model.change({ days: Number(e.target.value) as 1 | 3 | 7 | 30 })}>
         {[1, 3, 7, 30].map((days) => <option key={days} value={days}>{label(days === 1 ? "day" : "days", { count: days })}</option>)}
-      </select> : <input id={expiryID} className="share-field" type="datetime-local" disabled={blocked} value={localTime(s.expiresAt)} max={localTime(new Date(Date.parse(s.target!.created_at) + 30 * 86400000).toISOString())} onChange={(e) => model.change({ expiresAt: e.target.value ? new Date(e.target.value).toISOString() : "" })} />}
+      </select> : <input id={expiryID} className="share-field" type="datetime-local" disabled={blocked} value={localTime(s.expiresAt)} max={s.target ? localTime(isoTime(Date.parse(s.target.created_at) + 30 * 86400000)) || undefined : undefined} onChange={(e) => model.change({ expiresAt: e.target.value ? isoTime(e.target.value) : "" })} />}
       <span className="share-label">{label("cap")}</span>
     </label>
     {s.preview && <section className="share-stack share-box"><h3>{label("preview_title")}</h3>
@@ -134,10 +136,33 @@ function SharingForm({ model }: { model: SharingModel }) {
 }
 /** The hub's localized warning is plain text rendered escaped; a missing or oversized one falls back to the catalog. */
 function transportWarning(text: string | null | undefined) { return text && text.length <= 1000 ? text : label("transport_warning"); }
-function localTime(iso: string) { const d = new Date(iso); return Number.isFinite(d.getTime()) ? new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16) : ""; }
+const LOCAL_DT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/;
+export function displayTime(iso: string) { const d = new Date(iso); return Number.isFinite(d.getTime()) ? d.toLocaleString() : "—"; }
+export function isoTime(raw: string | number) {
+  if (typeof raw === "number") { const d = new Date(raw); return Number.isFinite(d.getTime()) ? d.toISOString() : ""; }
+  const s = raw.trim(); const m = LOCAL_DT_RE.exec(s);
+  if (!m) return "";
+  const y = Number(m[1]), mo = Number(m[2]), da = Number(m[3]), hh = Number(m[4]), mi = Number(m[5]), ss = Number(m[6] ?? "0");
+  if (hh > 23 || mi > 59 || ss > 59) return "";
+  const d = new Date(s);
+  return Number.isFinite(d.getTime()) && d.getFullYear() === y && d.getMonth() + 1 === mo && d.getDate() === da ? d.toISOString() : "";
+}
+export function localTime(iso: string) {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "";
+  const y = d.getFullYear();
+  if (y < 0 || y > 9999) return "";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${String(y).padStart(4, "0")}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 function CatalogSelection({ model }: { model: SharingModel }) {
   const s = model.state, c = s.catalog;
   const selection = s.selection; const group = useId();
+  // the messages are folded while the share holds all of them, and open when choosing which (and again on each change)
+  const browsing = selection.mode !== "all";
+  const [catalogOpen, setCatalogOpen] = useState(browsing);
+  const [wasBrowsing, setWasBrowsing] = useState(browsing);
+  if (wasBrowsing !== browsing) { setWasBrowsing(browsing); setCatalogOpen(browsing); }
   if (!c) return null;
   if (!c.can_share) return <p className="share-label">{sharingError(c.reason || "unavailable")}</p>;
   const modes: Selection["mode"][] = ["all", "from", "individual"];
@@ -148,8 +173,9 @@ function CatalogSelection({ model }: { model: SharingModel }) {
     {selectedCount(c, selection) !== null && <p className="share-label" role="status" data-sharing-selected>{label("selected_now", { count: selectedCount(c, selection)! })}</p>}
     {!!c.omissions?.length && <div className="share-label"><p>{label("omission_help")}</p><ul className="share-reasons">{[...new Set(c.omissions)].map((reason) => <li key={reason}>{omissionReason(reason)}</li>)}</ul></div>}
     {!c.complete && <p className="share-warning share-label">{label("coverage")}</p>}
-    <details className="share-work" open={selection.mode !== "all"}><summary>{label("catalog")}</summary><div>{c.messages.map((m) => selection.mode === "all" ? <PlainMessage key={m.message_id} message={m} /> : <MessageChoice key={m.message_id} message={m} type={selection.mode === "from" ? "radio" : "checkbox"} name={group + "message"} checked={selection.mode === "from" ? selection.from_message_id === m.message_id : selection.message_ids.includes(m.message_id)} disabled={s.busy || !m.selectable || selection.mode === "individual" && selection.message_ids.length >= 1000 && !selection.message_ids.includes(m.message_id)} onChange={() => model.change({ selection: selection.mode === "from" ? { mode: "from", from_message_id: m.message_id } : { mode: "individual", message_ids: selection.mode === "individual" && selection.message_ids.includes(m.message_id) ? selection.message_ids.filter((id) => id !== m.message_id) : [...(selection.mode === "individual" ? selection.message_ids : []), m.message_id] } })} />)}</div>
-    {c.next_cursor && <Button disabled={s.busy} onClick={() => void model.moreCatalog()}>{label("older")}</Button>}</details>
+    <div className="share-work"><DisclosureHeader open={catalogOpen} onToggle={() => setCatalogOpen((o) => !o)} className="flex min-h-11 w-full min-w-0 items-center gap-2">{label("catalog")}</DisclosureHeader>
+    <DisclosureBody open={catalogOpen}><div>{c.messages.map((m) => selection.mode === "all" ? <PlainMessage key={m.message_id} message={m} /> : <MessageChoice key={m.message_id} message={m} type={selection.mode === "from" ? "radio" : "checkbox"} name={group + "message"} checked={selection.mode === "from" ? selection.from_message_id === m.message_id : selection.message_ids.includes(m.message_id)} disabled={s.busy || !m.selectable || selection.mode === "individual" && selection.message_ids.length >= 1000 && !selection.message_ids.includes(m.message_id)} onChange={() => model.change({ selection: selection.mode === "from" ? { mode: "from", from_message_id: m.message_id } : { mode: "individual", message_ids: selection.mode === "individual" && selection.message_ids.includes(m.message_id) ? selection.message_ids.filter((id) => id !== m.message_id) : [...(selection.mode === "individual" ? selection.message_ids : []), m.message_id] } })} />)}</div>
+    {c.next_cursor && <Button disabled={s.busy} onClick={() => void model.moreCatalog()}>{label("older")}</Button>}</DisclosureBody></div>
   </section>;
 }
 const omissionReasons = new Set(["unknown_provenance", "unfinished_turn", "unassociated_execution", "component_incomplete", "component_limit"]);
@@ -167,6 +193,6 @@ function MessageChoice({ message, type, name, checked, disabled, onChange }: { m
 }
 export function PlainMessage({ message: m }: { message: PublicMessage }) {
   return <article><div className="share-label">{t(m.role === "user" ? "public-share.user" : "public-share.assistant")}</div><div className="share-text">{m.text}</div>
-    {!!m.execution?.length && <details className="share-work"><summary>{label("execution")}</summary>{m.execution.map((item, index) => <div className="share-box" key={index}>{item.kind === "tool" ? <><strong>{item.name}</strong><p>{label("arguments")}</p><pre>{item.arguments}</pre><p>{label("results")}</p>{item.results.map((r, i) => <pre key={i}>{r.text}</pre>)}</> : <>{item.kind === "agent" && <strong>{label("agent_work")}</strong>}<div className="share-text">{item.text}</div></>}</div>)}</details>}
+    {!!m.execution?.length && <Disclosure className="share-work" panelClassName="flex flex-col gap-2">{m.execution.map((item, index) => <div className="share-box" key={index}>{item.kind === "tool" ? <><strong>{item.name}</strong><p>{label("arguments")}</p><pre>{item.arguments}</pre><p>{label("results")}</p>{item.results.map((r, i) => <pre key={i}>{r.text}</pre>)}</> : <>{item.kind === "agent" && <strong>{label("agent_work")}</strong>}<div className="share-text">{item.text}</div></>}</div>)}</Disclosure>}
   </article>;
 }

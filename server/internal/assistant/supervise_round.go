@@ -4,13 +4,10 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"fmt"
 	"maps"
-	"time"
-
-	"github.com/nwverse/persona/server/internal/i18n"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -72,33 +69,23 @@ func toolSetOf(ctx context.Context) string {
 // connector, is listed when the install gives it.
 // roundTools keeps them in the order of the lists they come from, so the cached prefix stays the same from round to
 // round. Every tool a round's own message names is here, and the descriptions of these tools and the background
-// supervisor's context name the others only in passing (TestRoundListsTheToolsItsMessageNames, roundPassingMentions
-// there); every other tool the supervision instructions name is in roundToolsWithheld with why, and the instructions'
-// background line sends that work elsewhere too (TestRoundToolsAgreeWithSupervisionInstructions). Left out as well, and
-// why: the phone's, mail, inbox, view, place and routine tools (the owner's own errands; an inbox signal leaves replies
-// to the Inbox's own draft); the model, settings, secret, skill and concern tools (the owner's changes, made in the
-// main conversation); the repository and other to-do writing tools (the background supervisor is not a direction and
-// records no work of its own); and the other agent, conversation, leader and direction tools (a supervised replacement
-// starts with task_plan on the same todo, and what needs another conversation is the main conversation's).
+// supervisor's context name the others only in passing. The other tools the supervision instructions name are left out,
+// and the instructions' background line sends their work elsewhere: ask_user (an owner decision from the background
+// supervisor is a task_review needs_user conclusion card), conversation_send (leader_stuck goes to the main
+// conversation, digestTo), the start remedies task_start_screen, task_start_keys and task_retry (only the main
+// conversation or the task's current supervising conversation handles a failed start, startRemedyAllowed),
+// agent_supervise (only the main conversation and a direction's lead adopt an agent, toolAgentSupervise), and
+// todo_create, todo_complete and leader_progress (a direction's own work: the background supervisor is not a direction
+// and records no to-dos). Left out as well, and why: the phone's, mail, inbox, view, place and routine tools (the
+// owner's own errands; an inbox signal leaves replies to the Inbox's own draft); the model, settings, secret, skill and
+// concern tools (the owner's changes, made in the main conversation); the repository and other to-do writing tools
+// (the background supervisor is not a direction and records no work of its own); and the other agent, conversation,
+// leader and direction tools (a supervised replacement starts with task_plan on the same todo, and what needs another
+// conversation is the main conversation's).
 var roundToolNames = []string{"notify_user", "supervision_finish", "schedule_followup", "list_followups", "cancel_followup",
 	"machines_list", "agents_list", "agent_read", "agent_send", "agent_interrupt", "agent_archive", "interaction_answer",
 	"ask_escalate", "kb_search", "kb_get", "kb_update", "conversation_read", "task_plan", "task_review", "task_scope",
-	"task_decided", "todo_get", "todo_list", "lark_search", "larkcli_search"}
-
-// roundToolsWithheld are the tools the supervision instructions name that a round does not list, each with why the
-// background supervisor has no use for it in a round. The instructions every supervisor reads also tell it so (their
-// background line), so the supervision instructions never send a round to a tool it lacks.
-var roundToolsWithheld = map[string]string{
-	"ask_user":          "an owner decision from the background supervisor is a task_review needs_user conclusion card, never ask_user (the instructions' background line)",
-	"conversation_send": "leader_stuck goes to the main conversation (digestTo)",
-	"task_start_screen": "failed and started go to the main conversation, and only it remedies a start (remedyTool)",
-	"task_start_keys":   "failed and started go to the main conversation, and only it remedies a start (remedyTool)",
-	"task_retry":        "failed and started go to the main conversation, and only it retries a start (toolTaskRetry)",
-	"agent_supervise":   "only the main conversation and a direction's lead adopt an agent opened outside supervision (toolAgentSupervise)",
-	"todo_create":       "a direction's own work: the background supervisor is not a direction and records no to-dos",
-	"todo_complete":     "a direction's own work: the background supervisor is not a direction and records no to-dos",
-	"leader_progress":   "a direction's own work: only a leader conversation reports progress (toolLeaderProgress)",
-}
+	"task_decided", "todo_get", "todo_list", "lark_search", "larkcli_search", expandEventTool}
 
 // roundTools are the tools of list a round lists, in list's order.
 func roundTools(list []proto.Tool) []proto.Tool {
@@ -131,7 +118,9 @@ func backgroundKeepsContext(cfg Settings) bool {
 // started from the first turn) or "kept" (it went in as before) with Why, and the transcript's size. A node from before
 // #7315 answers none of them, and so does any node to the same message asked again under its once_id.
 type superviseRoundReply struct {
+	holdAt          time.Time
 	SessionID       string `json:"session_id"`
+	Queued          bool   `json:"queued"`
 	Context         string `json:"context"`
 	Why             string `json:"why"`
 	TranscriptBytes int64  `json:"transcript_bytes"`
@@ -310,7 +299,7 @@ func (s *Service) isBackgroundSession(ctx context.Context, id string) bool {
 // isBackgroundCallerOn reports whether session on machine is the current background supervisor or a manager-attested
 // forked round branch of it running on the machine authorized for the background supervisor.
 func (s *Service) isBackgroundCallerOn(ctx context.Context, machine, session string) bool {
-	if machine == "" || session == "" || s.isWorkMachine(machine) {
+	if machine == "" || session == "" {
 		return false
 	}
 	cfg := s.settings(ctx)
@@ -361,7 +350,7 @@ func (s *Service) backgroundMatcher(ctx context.Context, machine string) backgro
 		return backgroundMatch{}
 	}
 	base, bgMachine, cfgMachine, mainID := s.cachedBackgroundSettings(ctx)
-	if base == "" || s.isWorkMachine(machine) {
+	if base == "" {
 		return backgroundMatch{}
 	}
 	if cfgMachine == "" && bgMachine == "" {
@@ -510,60 +499,6 @@ func (s *Service) releaseBackground(ctx context.Context, machine, id string) {
 	rl.mu.Unlock()
 	if c, ok := s.session(ctx, machine, id); ok {
 		s.drainRelays(machine, []proto.Session{c})
-	}
-}
-
-// replaceBackground starts a background supervisor in place of old, which outgrew its first turn (why), and puts old
-// away. The new one's id, or old's when it could not start (old goes on as it is: its rounds keep the context, and the
-// next try is after backgroundRetry). background.mu is held, and old is reserved (backgroundOutgrown): the caller
-// moves what waits for it (backgroundLost), which ends the reservation.
-func (s *Service) replaceBackground(ctx context.Context, cfg Settings, old, why string) string {
-	r := &s.background.rounds
-	r.mu.Lock()
-	r.replacedAt = time.Now()
-	r.mu.Unlock()
-	s.logf("supervise: replacing the background supervisor %s (%s)", short(old), why)
-	id, err := s.startBackground(ctx)
-	if err != nil {
-		s.logf("supervise: the background supervisor's replacement did not start: %v; %s goes on as it is", err, short(old))
-		s.releaseBackground(ctx, cfg.MachineID, old)
-		return old
-	}
-	r.mu.Lock()
-	delete(r.outgrown, old)
-	if why == "no_anchor" {
-		if r.replacement == nil {
-			r.replacement = map[string]bool{}
-		}
-		r.replacement[id] = true
-	}
-	r.forks = nil
-	r.forksLoaded = true
-	r.breaker = superviseBreaker{}
-	r.mu.Unlock()
-	s.saveBackgroundForks(ctx, nil)
-	// The owner's model pick for the background supervisor goes on with the conversation that does its work: a pick is
-	// never dropped behind the owner's back (model_pick.go). The old one keeps its own in the archive.
-	if pick, ok := s.modelPickOf(ctx, cfg.BackgroundSupervisorMachineID, old); ok {
-		pick.At = time.Now().UTC()
-		if err := s.setModelPick(ctx, id, &pick); err != nil {
-			s.logf("supervise: carry the background supervisor's model pick to %s: %v", short(id), err)
-		}
-	}
-	s.putAwayBackground(ctx, cfg.BackgroundSupervisorMachineID, old, time.Now())
-	return id
-}
-
-// putAwayBackground puts away background supervisor old, replaced (the settings name another already): renamed
-// "Background supervisor · until M/D" in the owner's language by the user's hand (autonaming leaves it) and archived,
-// as a former main chat is (putAwayMain). Its rounds stay readable there; sending to it brings it back as an ordinary
-// conversation.
-func (s *Service) putAwayBackground(ctx context.Context, machine, old string, now time.Time) {
-	local := now.In(s.location(ctx))
-	s.titleSet(machine, old, i18n.T(s.lang(ctx), "assistant-conversations.background_supervisor_former",
-		i18n.Args{"month": fmt.Sprint(int(local.Month())), "day": fmt.Sprint(local.Day())}), titleByUser)
-	if _, err := s.setArchived(ctx, machine, old, true, titleByUser); err != nil {
-		s.logf("supervise: archive the former background supervisor %s: %v", short(old), err)
 	}
 }
 

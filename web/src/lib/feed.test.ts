@@ -5,31 +5,29 @@ import {
   cardFiled,
   cardSent,
   dayLabel,
-  dismissPlan,
   displayLines,
-  draftPlaceholder,
   field,
   loadedFrom,
   getFeedState,
+  loadBeforeClearFeed,
   loadFeed,
   mergeInto,
   quickResult,
   receiptState,
-  removeTask,
-  retryKey,
-  retryTask,
-  sendMessage,
   sendRouted,
+  setFeedClearFloor,
   setRoute,
   startFailure,
   startInFlight,
   type FeedItem,
   type TaskPlan,
 } from "./feed";
+import { dismissPlan, draftPlaceholder, removeTask, retryKey, retryTask, sendMessage } from "./feed-actions";
 import { conversationCards } from "./assistant-views";
 import { retryOnLauncher, TASK_RETRY_LAUNCHER_FEATURE } from "./start-retry";
 import { getPanel, openPanel } from "./panel";
 import { getState, markConversationDeleted, refreshTodos, reset } from "./store";
+import { resetInboxForTests } from "./inbox";
 import type { Todo } from "./todos";
 import type { ChatLine, Segment } from "./turns";
 import type { Item } from "./types";
@@ -69,6 +67,36 @@ describe("the assistant's feed among the chat's lines (docs/assistant/unified-en
     for (let i = 0; i < 5; i++) await loadFeed(conversation);
     expect(getFeedState().taskCards[conversation]).toEqual([{ ...card, todo_id: "metadata-todo", state: "working", updated_at: "2026-11-10T08:02:00Z" }]);
   });
+
+  it("replaces the feed window while retaining before_clear on earlier continuations", async () => {
+    const conversation = "direction-feed";
+    const at = "2026-03-01T10:00:00.000000003Z";
+    const older = { ...feed("old", 0), conversation, at: "2026-03-01T10:00:00.000000002Z" };
+    const newer = { ...older, id: "new", at: "2026-03-01T10:00:00.000000004Z" };
+    const reads: URLSearchParams[] = [];
+    const replies = [
+      { items: [older] },
+      { items: [newer], clear_floor_at: at },
+      { items: [older], clear_floor_at: at, next_cursor: "older-page-2" },
+      { items: [{ ...older, id: "old-next" }], clear_floor_at: at, next_cursor: "" },
+    ];
+    vi.stubGlobal("localStorage", { getItem: () => "jd_test" });
+    vi.stubGlobal("fetch", vi.fn(async (path) => {
+      reads.push(new URL(String(path), "http://localhost").searchParams);
+      return Response.json(replies.shift());
+    }));
+    await loadFeed(conversation);
+    expect(getFeedState().feeds[conversation]).toEqual([older]);
+    setFeedClearFloor(conversation, at);
+    expect(getFeedState().feeds[conversation]).toEqual([]);
+    await loadFeed(conversation);
+    expect(reads[1].has("since")).toBe(false);
+    expect(getFeedState().feeds[conversation]).toEqual([newer]);
+    await loadBeforeClearFeed(conversation, new AbortController().signal);
+    expect(reads.slice(2).map((query) => [query.get("before_clear"), query.get("cursor")])).toEqual([["1", null], ["1", "older-page-2"]]);
+    expect(getFeedState().beforeClearFeeds[conversation].map((item) => item.id)).toEqual(["old", "old-next"]);
+    expect(getFeedState().feeds[conversation]).toEqual([newer]);
+  });
   it("keeps one copy of each item, oldest first", () => {
     const a = feed("a", 5), b = feed("b", 10);
     expect(mergeInto([a], [b, a]).map((i) => i.id)).toEqual(["b", "a"]);
@@ -106,6 +134,11 @@ describe("the assistant's feed among the chat's lines (docs/assistant/unified-en
     const res = (text: string, err = false) => ({ id: "r", seq: 2, role: "user", kind: "tool_result", text, is_error: err }) as Item;
     const ok = quickResult(use("mcp__persona__phone_reminders_create", "u1"), res(JSON.stringify({ id: "R1", title: "打电话", due: "2026-11-07T10:00:00+08:00", list: "提醒事项" })));
     expect(ok).toMatchObject({ kind: "reminder", title: "打电话", place: "提醒事项" });
+    const agyWrapped = quickResult(
+      use("mcp_persona_phone_reminders_create", "u1b"),
+      res("Created At: 2026-11-23T16:10:40+08:00\nCompleted At: 2026-11-23T16:10:44+08:00\n" + JSON.stringify({ id: "R2", title: "Call back", list: "Reminders" })),
+    );
+    expect(agyWrapped).toMatchObject({ kind: "reminder", title: "Call back", place: "Reminders" });
     expect(quickResult(use("mcp__persona__phone_reminders_list", "u2"), res(JSON.stringify({ id: "x" })))).toBeUndefined();
     expect(quickResult(use("phone_calendar_create_event", "u3"), res("denied", true))).toBeUndefined();
     const step = { kind: "tool" as const, id: "u1", use: use("phone_reminders_create", "u1"), result: res(JSON.stringify({ id: "R1", title: "t" })), images: [] };
@@ -170,13 +203,18 @@ describe("a task whose agent did not start (#1077, #1142)", () => {
       return fetcher;
     };
 
-    it("deletes a task that never had an agent at once, and drops its route and its panel", async () => {
+    it("asks first even when no agent ever started (#18014), then drops its route and its panel", async () => {
       const fetcher = stub();
       setRoute("c1", "t1");
       openPanel({ kind: "task", todo: "t1" });
-      const ask = vi.fn((_message: string) => true);
-      expect(await removeTask(todo({ start_error: "x", done_at: "2026-11-04T10:00:05Z" }), ask)).toBe(true);
-      expect(ask).not.toHaveBeenCalled();
+      const unstarted = todo({ start_error: "x", done_at: "2026-11-04T10:00:05Z" });
+      expect(await removeTask(unstarted, async () => false)).toBe(false);
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(getFeedState().routes.c1).toBe("t1");
+      const ask = vi.fn(async (_message: string) => true);
+      expect(await removeTask(unstarted, ask)).toBe(true);
+      expect(ask).toHaveBeenCalledOnce();
+      expect(ask.mock.calls[0][0]).not.toContain("「Agents」页面");
       expect(fetcher.mock.calls.some(([url, init]) => String(url).endsWith("/todos/t1") && init?.method === "DELETE")).toBe(true);
       expect(getFeedState().routes.c1).toBeUndefined();
       expect(getPanel()).toBeNull();
@@ -234,7 +272,7 @@ describe("a task whose agent did not start (#1077, #1142)", () => {
       expect(fetcher).not.toHaveBeenCalled();
       const ask = vi.fn((_message: string) => true);
       expect(await removeTask(ran, ask)).toBe(true);
-      expect(ask.mock.calls[0][0]).toContain("Agents 页");
+      expect(ask.mock.calls[0][0]).toContain("「Agents」页面");
       expect(fetcher.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(true);
     });
   });
@@ -251,6 +289,20 @@ describe("routing the next message to a task", () => {
     await refreshTodos();
   };
 
+  it("leaves the feed unchanged when a routed response has an empty item ID", async () => {
+    const conversation = "route-empty-item";
+    await tasks("task-empty-item");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce({
+      ...ok(),
+      text: async () => JSON.stringify({ item: { id: "" } }),
+    }));
+    setRoute(conversation, "task-empty-item");
+    const feeds = getFeedState().feeds;
+
+    expect(await sendRouted(conversation, "Continue.")).toBe(true);
+    expect(getFeedState().feeds).toEqual(feeds);
+  });
+
   it("addresses the original decision round and refreshes its card after a chat answer", async () => {
     await tasks("task-decision");
     const fetcher = vi.fn()
@@ -264,7 +316,7 @@ describe("routing the next message to a task", () => {
       text: "Use the alternative, but keep the current limits.",
     });
     expect(getFeedState().routes["decision-chat"]).toBeUndefined();
-    expect(fetcher.mock.calls.some(([url]) => url === "/api/v1/todos")).toBe(true);
+    expect(fetcher.mock.calls.some(([url]) => new URL(String(url), "http://hub").pathname === "/api/v1/todos")).toBe(true);
   });
 
   it("keeps the decision round attached when its answer fails to send", async () => {
@@ -358,7 +410,7 @@ describe("a message card's 发送 (#1519)", () => {
   it("reads sent from the card the hub keeps, with what went out (the draft for a card from before)", () => {
     expect(cardSent(card("m"))).toBeUndefined();
     expect(cardSent(card("m", { sent_at: "2026-11-04T10:23:00Z", sent: "修好了" }))).toEqual({ at: "2026-11-04T10:23:00Z", text: "修好了" });
-    expect(cardSent(card("m", { sent_at: "2026-11-04T10:23:00Z" }))?.text).toBe("在修了");
+    expect(cardSent(card("m", { sent_at: "2026-11-04T10:23:00Z" }))?.text).toBe("");
   });
 
   it("reads filed from the hub's filed_at only while the card is not sent (#4797)", () => {
@@ -382,14 +434,18 @@ describe("a message card's 发送 (#1519)", () => {
   });
 
   it("sends once however many taps, with the card, and draws it sent", async () => {
+    resetInboxForTests();
     let answer: (v: unknown) => void = () => {};
-    const fetcher = vi.fn((_url: string, init?: RequestInit) => (init?.method === "POST" ? new Promise((r) => (answer = r)) : Promise.resolve(ok({}))));
+    const fetcher = vi.fn((_url: string, init?: RequestInit) => (init?.method === "POST"
+      ? new Promise((r) => (answer = r)) : Promise.resolve(ok({ id: "example:1", status: "noise", now: "folded" }))));
     vi.stubGlobal("localStorage", { getItem: () => "jd_test" });
     vi.stubGlobal("fetch", fetcher);
     const c = card("m1");
     const first = sendMessage(c, "修好了");
     const second = sendMessage(c, "修好了");
     expect(getFeedState().busy.m1).toBe(true);
+    expect(fetcher.mock.calls[0][0]).toBe("/api/v1/inbox/example:1");
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
     answer(ok({ id: "example:1", done_by: "replied" }));
     await Promise.all([first, second]);
     const posts = fetcher.mock.calls.filter(([, init]) => init?.method === "POST");

@@ -24,7 +24,6 @@
     <string name="chat_delivery_invalid">The message isn\'t valid</string>
     <string name="chat_delivery_out_of_scope">This model provider isn\'t set to run on this computer. Change where it runs in Settings › Model providers.</string>
     <string name="chat_delivery_refused">The computer didn\'t accept this message</string>
-    <string name="chat_delivery_delivered_waiting">Delivered, waiting for the chat history</string>
     <string name="chat_delivery_cancel">Cancel send</string>
     <string name="chat_delivery_edit">Edit</string>
     <string name="chat_delivery_retry">Retry</string>
@@ -125,6 +124,7 @@
     <string name="chat_source_no_phone_approval">This session can\'t be approved on the phone. Approve it on the computer.</string>
     <string name="chat_source_read_only_reason">View only: %1$s</string>
     <string name="chat_starting_failed">Didn\'t start: %1$s</string>
+    <string name="chat_start_failed_title">Couldn\'t start</string>
     <string name="chat_starting">Starting %1$s. Messages go out once it\'s ready.</string>
     <string name="chat_tabs_tab_description">%1$s, %2$s</string>
     <string name="chat_tabs_launcher_chip">%1$s Lead</string>
@@ -147,6 +147,7 @@
     <string name="chat_refusal_draft_terminal">There\'s an unsent draft on the computer. Deal with it in the terminal first. What you typed on the phone is kept.</string>
     <string name="chat_refusal_draft_clearable">There\'s an unsent draft on the computer. You can confirm to clear it and send.</string>
     <string name="chat_refusal_dialog_open">A dialog on the computer is blocking input. Deal with the panel below or open the terminal first.</string>
+    <string name="chat_refusal_dialog_open_named">A dialog on the computer is blocking input: “%1$s”. Deal with the panel below or open the terminal first.</string>
     <string name="chat_refusal_clear_and_send">Clear and send</string>
     <string name="chat_refusal_open_terminal">Open terminal</string>
     <string name="chat_refusal_edit">Edit</string>

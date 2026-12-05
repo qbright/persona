@@ -47,6 +47,7 @@ struct DispatchHandoffCard: View {
         case gone
         case closedEarly
         case starting
+        case placementWait(String)
     }
 
     var body: some View {
@@ -85,19 +86,20 @@ struct DispatchHandoffCard: View {
             }
             return .agent(at: at, state: state, limit: limit)
         }
+        if let todo, let line = store.startFailureCard(todo, canOpen: entry.detailTodoID != nil) { return .failed(line) }
         if let failure = failure(todo) {
             return .failed(StartFailureWords.cardLine(failure, canOpen: entry.detailTodoID != nil))
         }
         if todo?.doneAt != nil { return .closedEarly }
         if todo == nil, entry.todoID != nil, !store.todos.isEmpty { return .gone }
+        if let reason = entry.placementWait, !reason.isEmpty { return .placementWait(reason) }
         return .starting
     }
 
-    /// Why the Agent's turn was cut off, in words, while it is (the tray's `interrupted`: stopped on a turn error that is
-    /// not a usage limit, the task open); "" when the error says nothing readable; nil when it was not cut off.
+    /// The reason an open task's Agent was interrupted. Returns nil for usage limits and deferred work.
     nonisolated static func interruption(_ session: Session, closed: Bool) -> String? {
         let error = (session.turnError ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !closed, !error.isEmpty, session.turnErrorKind != "usage_limit",
+        guard !closed, !error.isEmpty, session.turnErrorKind != "usage_limit", session.work?.deferred != true,
               session.state == .unread || session.state == .idle else { return nil }
         return TurnErrorReason.of(error) ?? error
     }
@@ -146,6 +148,9 @@ struct DispatchHandoffCardBody: View, Equatable {
                     badge
                 }
                 metaLine
+                if let note = entry.quotaNote {
+                    Text(note).font(Theme.Font.caption).foregroundStyle(.secondary)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if entry.detailTodoID != nil {
@@ -236,12 +241,14 @@ struct DispatchHandoffCardBody: View, Equatable {
             .accessibilityIdentifier("dispatch.interrupted")
         case .failed(let line):
             // the raw error is the task's details' (TaskDetailSheet), never the card's
-            Text(line).font(Theme.Font.caption).foregroundStyle(Theme.danger).lineLimit(entry.detailTodoID == nil ? nil : 2)
+            Text(line).font(Theme.Font.caption).foregroundStyle(Theme.danger).fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("dispatch.failure")
         case .gone:
             Text("This task no longer exists").font(Theme.Font.caption).foregroundStyle(.tertiary).lineLimit(1)
         case .closedEarly:
             Text("Closed before an Agent started").font(Theme.Font.caption).foregroundStyle(.tertiary).lineLimit(1)
+        case .placementWait(let reason):
+            Text(reason).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         case .starting:
             Text("Starting the agent").font(Theme.Font.caption).foregroundStyle(.tertiary).lineLimit(1)
         }

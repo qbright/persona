@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -57,6 +58,11 @@ func (s Segment) Project(it proto.Item, machine, session, history string) (proto
 		return proto.Item{}, false, err
 	}
 	it.ID, it.Seq = s.ItemID(it.ID), seq
+	if it.Image != nil {
+		img := *it.Image
+		img.SourceMachine = s.MachineID
+		it.Image = &img
+	}
 	if s.Ordinal > 1 {
 		if it.ToolUseID != "" {
 			it.ToolUseID = s.ItemID(it.ToolUseID)
@@ -65,10 +71,34 @@ func (s Segment) Project(it proto.Item, machine, session, history string) (proto
 			it.SourceFingerprint = s.ItemID(it.SourceFingerprint)
 		}
 	}
+	// turn_duration.user_item_id references the input item that opened the
+	// round the duration closes. The round input's own id is projected above, so
+	// the link must be projected with it or supervision round closure compares
+	// a segment-prefixed start against a physical id and misses the close.
+	// ItemID is identity for the first segment, so this is safe for every ordinal.
+	if it.TurnDuration != nil && it.TurnDuration.UserItemID != "" {
+		turnDuration := *it.TurnDuration
+		turnDuration.UserItemID = s.ItemID(turnDuration.UserItemID)
+		it.TurnDuration = &turnDuration
+	}
+	if it.Task != nil {
+		task := *it.Task
+		if task.ToolUseID != "" {
+			task.ToolUseID = s.ItemID(task.ToolUseID)
+		}
+		if task.ExitCode != nil {
+			code := *task.ExitCode
+			task.ExitCode = &code
+		}
+		it.Task = &task
+	}
 	if it.Stored != nil {
 		copy := *it.Stored
 		copy.MachineID, copy.SessionID, copy.History, copy.ItemID = machine, session, history, it.ID
 		it.Stored = &copy
+	}
+	if len(it.ToolViews) > 0 {
+		it.ToolViews = append([]wire.View(nil), it.ToolViews...)
 	}
 	if it.Fold != nil {
 		copy := *it.Fold
@@ -81,9 +111,21 @@ func (s Segment) Project(it proto.Item, machine, session, history string) (proto
 		for i := range copy.Images {
 			if copy.Images[i].ItemID != "" {
 				copy.Images[i].ItemID = s.ItemID(copy.Images[i].ItemID)
+				copy.Images[i].SourceMachine = s.MachineID
 			}
 			if copy.Images[i].ToolUseID != "" {
 				copy.Images[i].ToolUseID = s.ItemID(copy.Images[i].ToolUseID)
+			}
+		}
+		if len(copy.ToolViews) > 0 {
+			copy.ToolViews = append([]proto.FoldToolView(nil), copy.ToolViews...)
+			for i := range copy.ToolViews {
+				if copy.ToolViews[i].ItemID != "" {
+					copy.ToolViews[i].ItemID = s.ItemID(copy.ToolViews[i].ItemID)
+				}
+				if copy.ToolViews[i].ToolUseID != "" {
+					copy.ToolViews[i].ToolUseID = s.ItemID(copy.ToolViews[i].ToolUseID)
+				}
 			}
 		}
 		copy.Tasks = append([]proto.FoldTaskSnapshot(nil), copy.Tasks...)
@@ -114,10 +156,17 @@ func (s Segment) Project(it proto.Item, machine, session, history string) (proto
 
 // Span includes an empty bridge at a segment boundary. Never advance over a gap
 // within a physical source, nor beyond a retired source's frozen line end.
+// A source answers a cursor past its end with from > through: the cursor is from
+// an earlier numbering of the source (agy renumbers a turn's live steps when its
+// export replaces them, under a new history). That is the empty span at the
+// source's end. The batch must still reach its reader: its new history is what
+// tells the reader to start over, and refusing it would leave the reader on a
+// cursor the source may not reach again for many turns.
 func (s Segment) Span(from, through int) (int, int, error) {
-	if from < 0 || through < from {
+	if from < 0 || through < 0 {
 		return 0, 0, errors.New("invalid source span")
 	}
+	from = min(from, through)
 	if s.FrozenEnd != nil {
 		from, through = min(from, *s.FrozenEnd), min(through, *s.FrozenEnd)
 	}

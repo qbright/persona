@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -71,8 +72,11 @@ type botLoadWorld struct {
 	routes http.Handler
 	token  string
 	now    time.Time
-	ctx    context.Context
-	cancel context.CancelFunc
+	// recoveryNow is the Lark CLI recovery cooldown's clock (UnixNano), w.now's twin: that cooldown is read without
+	// bots.mu, so it cannot share w.now.
+	recoveryNow atomic.Int64
+	ctx         context.Context
+	cancel      context.CancelFunc
 }
 
 func newBotLoadWorld(t *testing.T, outage bool, saved bool) *botLoadWorld {
@@ -83,6 +87,8 @@ func newBotLoadWorld(t *testing.T, outage bool, saved bool) *botLoadWorld {
 	h := New(Options{Dir: dir, Config: &Config{Token: "synthetic-load-token", PublicURL: "http://hub.example", dir: dir}, Store: st})
 	w := &botLoadWorld{h: h, store: st, now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
 	h.bots.now = func() time.Time { return w.now }
+	w.recoveryNow.Store(w.now.UnixNano())
+	h.larkCLIRecovery.now = func() time.Time { return time.Unix(0, w.recoveryNow.Load()) }
 	if saved {
 		api := newFakeOpenAPI(t)
 		w.api = api
@@ -114,6 +120,7 @@ func (w *botLoadWorld) advance() {
 	w.h.bots.mu.Lock()
 	defer w.h.bots.mu.Unlock()
 	w.now = w.now.Add(botSettingsRetry)
+	w.recoveryNow.Add(int64(botSettingsRetry))
 }
 
 func (w *botLoadWorld) status() (assistantwire.FeishuStatus, error) {
@@ -125,6 +132,7 @@ func (w *botLoadWorld) status() (assistantwire.FeishuStatus, error) {
 }
 
 func TestBotInitialReadRecovery(t *testing.T) {
+	needsLarkModule(t)
 	for _, entry := range []string{"status", "settings", "transport"} {
 		t.Run(entry, func(t *testing.T) {
 			w := newBotLoadWorld(t, true, true)
@@ -183,6 +191,7 @@ func TestBotInitialReadRecovery(t *testing.T) {
 }
 
 func TestBotInitialReadFailureBlocksWrite(t *testing.T) {
+	needsLarkModule(t)
 	w := newBotLoadWorld(t, true, true)
 	before := w.store.raw()
 	for _, r := range []struct{ method, path, body string }{
@@ -251,6 +260,7 @@ func TestBotInitialReadFailureBlocksWrite(t *testing.T) {
 }
 
 func TestBotInitialReadDecodeFailureAndRepair(t *testing.T) {
+	needsLarkModule(t)
 	w := newBotLoadWorld(t, true, true)
 	good := w.store.raw()
 	bad := []byte(`{"enabled":true,"app_id":"cli_partial","owner":{"open_id":"ou_wrong"},"features":{"agents":"invalid"}}`)
@@ -291,6 +301,7 @@ func TestBotInitialReadDecodeFailureAndRepair(t *testing.T) {
 }
 
 func TestBotInitialReadConcurrentRetry(t *testing.T) {
+	needsLarkModule(t)
 	w := newBotLoadWorld(t, true, true)
 	w.advance()
 	var wg sync.WaitGroup
@@ -323,6 +334,7 @@ func TestBotInitialReadConcurrentRetry(t *testing.T) {
 }
 
 func TestBotInitialReadFreshAndDisabled(t *testing.T) {
+	needsLarkModule(t)
 	for _, saved := range []bool{false, true} {
 		w := newBotLoadWorld(t, false, saved)
 		if saved {
@@ -361,6 +373,7 @@ func TestBotInitialReadFreshAndDisabled(t *testing.T) {
 }
 
 func TestBotInitialReadRecoveryAfterShutdownOrOnMember(t *testing.T) {
+	needsLarkModule(t)
 	for _, member := range []bool{false, true} {
 		w := newBotLoadWorld(t, true, true)
 		if member {
@@ -377,6 +390,7 @@ func TestBotInitialReadRecoveryAfterShutdownOrOnMember(t *testing.T) {
 }
 
 func TestBotInitialReadMissingAfterOutage(t *testing.T) {
+	needsLarkModule(t)
 	w := newBotLoadWorld(t, true, false)
 	w.store.recover()
 	w.advance()
@@ -397,6 +411,7 @@ func TestBotInitialReadMissingAfterOutage(t *testing.T) {
 }
 
 func TestBotInitialReadExistingDecodeDefaults(t *testing.T) {
+	needsLarkModule(t)
 	// The existing storage contract accepts both JSON null and an empty object without a decode error.
 	for _, raw := range []string{"null", "{}"} {
 		t.Run(raw, func(t *testing.T) {
@@ -427,6 +442,7 @@ func TestBotInitialReadExistingDecodeDefaults(t *testing.T) {
 }
 
 func TestBotInitialReadAuthorizationAndConfigFallback(t *testing.T) {
+	needsLarkModule(t)
 	w := newBotLoadWorld(t, true, false)
 	api := newFakeOpenAPI(t)
 	w.h.cfg.Bots.Feishu = FeishuBotConfig{AppID: "cli_fallback", AppSecret: "synthetic-secret", Domain: api.srv.URL}

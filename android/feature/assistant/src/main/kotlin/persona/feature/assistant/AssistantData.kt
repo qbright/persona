@@ -6,6 +6,7 @@ import androidx.compose.ui.res.stringResource
 import persona.core.contracts.Session
 import persona.core.contracts.AgentState
 import persona.core.contracts.SessionKey
+import persona.core.contracts.ExternalDirection
 import persona.core.contracts.api.AssistantRepository
 import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.LeaderCounts
@@ -27,7 +28,7 @@ import java.util.UUID
 
 /**
  * The drawer's Persona chats (#4331): [main] the main conversation (its own row, above the search), [directions] the
- * leader conversations under their [names] ("常驻", in the hub's order), and [others] every other conversation, which
+ * leader conversations and explicitly outside directions under their [names] ("常驻", in the hub's order), and [others] every other conversation, which
  * "All chats" lists and a search narrows. [counts] each leader's open tasks, by session id. [recent] the newest eligible
  * chats between 常驻 and All chats (#4922, #5196), none while searching. [background] the built-in background supervisor's
  * conversation id (#4927): it is one of [others], under its own name, and its row has no pin, archive or end.
@@ -42,6 +43,10 @@ internal data class ConversationGroups(
     val tree: persona.core.contracts.DirectionTree? = null,
     val recent: List<Session> = emptyList(),
     val background: String? = null,
+    /** Presentation-only outside rows by opaque direction id; none is a real Persona conversation. */
+    val externalDirections: Map<String, ExternalDirection> = emptyMap(),
+    /** Active leader session ids before query filtering on [directions], so search rows know leader state too. */
+    val leaderIds: Set<String> = directions.mapTo(HashSet()) { it.sessionId },
 )
 
 /** How many chats the drawer's Recent lists (#4922, the web's `RECENT_LIMIT`, iOS). */
@@ -128,9 +133,27 @@ internal fun conversationGroups(
     // conversation waits under one "All chats" row (there is no all-conversations page on this app): main and the
     // leaders are not listed twice.
     val names = filtered.directionNames
+    val externalDirections = mutableMapOf<String, ExternalDirection>()
     val directions = filtered.leaders.filter { it != background }.mapNotNull { id ->
-        filtered.conversations.firstOrNull { it.sessionId == id && it.key != filtered.mainSession && !it.archived }
-    }.filter { query.isBlank() || it in matches || names[it.sessionId].orEmpty().contains(query.trim(), ignoreCase = true) }
+        val conversation = filtered.conversations.firstOrNull {
+            it.sessionId == id && it.key != filtered.mainSession && !it.archived
+        }
+        when {
+            conversation != null -> conversation
+            // A real conversation always wins, even if a malformed response also marks its direction external.
+            filtered.conversations.any { it.sessionId == id } -> null
+            activeTag.isNullOrEmpty() -> filtered.externalDirection(id)?.let { external ->
+                externalDirections[id] = external
+                Session(sessionId = id, title = names[id].orEmpty(), status = "idle", assistant = true)
+            }
+            else -> null
+        }
+    }.filter {
+        query.isBlank() || it in matches || names[it.sessionId].orEmpty().contains(query.trim(), ignoreCase = true) ||
+            (it.sessionId in externalDirections && it.conversationTitle(words).contains(query.trim(), ignoreCase = true))
+    }
+    val shownExternal = externalDirections.filterKeys { id -> directions.any { it.sessionId == id } }
+    val leaderIds = filtered.leaders.filterTo(HashSet()) { it != background }
     val listed = directions.mapTo(HashSet()) { it.key }
     val others = orderConversations(
         matches.filter { it.key != filtered.mainSession && it.key !in listed }, filtered.conversationOrder,
@@ -141,6 +164,8 @@ internal fun conversationGroups(
         tree = filtered.directionTree,
         recent = if (query.isBlank()) recentConversations(filtered) else emptyList(),
         background = background,
+        externalDirections = shownExternal,
+        leaderIds = leaderIds,
     )
 }
 
@@ -295,8 +320,8 @@ internal suspend fun sendAssistantMessage(
 }
 
 internal fun DeliveryState.pendingStatus(): PendingStatus? = when (this) {
-    DeliveryState.Queued, DeliveryState.WaitingForNetwork -> PendingStatus.Waiting
-    DeliveryState.Sending -> PendingStatus.Sending
+    DeliveryState.Queued, DeliveryState.Sending -> PendingStatus.Sending
+    DeliveryState.WaitingForNetwork -> PendingStatus.Waiting
     DeliveryState.Unknown -> PendingStatus.Unconfirmed
     DeliveryState.Verifying -> PendingStatus.Verifying
     DeliveryState.NeedsConfirmation -> PendingStatus.NeedsReview
@@ -309,13 +334,57 @@ internal fun assistantStatus(session: Session?, messages: List<OutboxMessage>,
     ended = session?.agentState == AgentState.Offline,
     submitting = (submittingId != null && receipts.none { it.clientMessageId == submittingId && it.state != "sending" }) ||
         receipts.any { it.state == "sending" } ||
-        messages.any { message -> message.state == DeliveryState.Sending && receipts.none { it.clientMessageId == message.clientMessageId && it.state != "sending" } },
+        messages.any { message -> (message.state == DeliveryState.Queued || message.state == DeliveryState.Sending) && receipts.none { it.clientMessageId == message.clientMessageId && it.state != "sending" } },
     processing = receipts.any { it.processing },
     unconfirmed = messages.any { it.state in setOf(DeliveryState.Unknown, DeliveryState.Verifying, DeliveryState.NeedsConfirmation) } ||
         receipts.any { it.state == "unknown" },
     blocked = session?.agentState == AgentState.NeedsYou,
     working = session?.agentState == AgentState.Working,
 )
+
+/**
+ * Blank-page footer status line for [AssistantScreen]: hidden while [FirstMessagePending] already renders the first
+ * message's own sending indicator (`TypingLine`), while keeping the no-bubble fallback when submitting directly to
+ * the main conversation queue or showing a receipt status (processing / unconfirmed).
+ */
+internal fun blankPageStatusLine(
+    active: SessionKey?,
+    viewingMainQueue: Boolean,
+    firstMessage: FirstMessage?,
+    sending: Boolean,
+    pendingClientId: String?,
+    mainReceipts: List<persona.core.contracts.api.MessageSendReceipt>,
+): StatusLineState? {
+    if (active != null || viewingMainQueue) return null
+    if (firstMessage != null && !firstMessage.failed) return null
+    if (!sending && mainReceipts.isEmpty()) return null
+    return assistantStatus(null, emptyList(),
+        submittingId = pendingClientId.takeIf { sending }, receipts = mainReceipts)
+}
+
+/** Whether any pending bubble in [AssistantPendingConversation] already renders [PendingStatus.Sending]. */
+internal fun pendingConversationShowsSendingBadge(
+    messages: List<OutboxMessage>,
+    receipts: List<persona.core.contracts.api.MessageSendReceipt>,
+): Boolean = messages.any { message ->
+    val pending = message.state.pendingStatus()
+    pending == PendingStatus.Sending ||
+        (pending == null && receipts.any { it.clientMessageId == message.clientMessageId && it.state == "sending" })
+}
+
+/**
+ * Top status line for [AssistantPendingConversation]: suppresses [StatusLineState.submitting] once a pending bubble
+ * already renders [PendingStatus.Sending], while preserving [StatusLineState.unconfirmed], [StatusLineState.processing],
+ * session state, and the empty-list fallback.
+ */
+internal fun pendingConversationStatus(
+    session: Session?,
+    messages: List<OutboxMessage>,
+    receipts: List<persona.core.contracts.api.MessageSendReceipt> = emptyList(),
+): StatusLineState {
+    val status = assistantStatus(session, messages, receipts = receipts)
+    return if (pendingConversationShowsSendingBadge(messages, receipts)) status.copy(submitting = false) else status
+}
 
 internal fun conversationTime(at: java.time.Instant?, locale: java.util.Locale,
     zone: java.time.ZoneId = java.time.ZoneId.systemDefault()): String? =

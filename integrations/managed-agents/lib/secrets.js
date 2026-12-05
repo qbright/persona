@@ -38,13 +38,20 @@ export function parseRef(ref, what = 'key') {
   if (scheme === 'env' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(rest)) throw new SecretError(`${what}: env: needs a variable name`, 'bad_reference')
   if (scheme === 'extension' && !/^[a-z][a-z0-9_]{0,31}$/.test(rest)) throw new SecretError(`${what}: extension: needs a secret name`, 'bad_reference')
   if (scheme === 'keychain') {
+    if (/[\r\n\0]/.test(rest)) throw new SecretError(`${what}: keychain: invalid account or service`, 'bad_reference')
     const slash = rest.lastIndexOf('/')
-    return { scheme, ref, service: slash > 0 ? rest.slice(0, slash) : KEYCHAIN_SERVICE, account: slash > 0 ? rest.slice(slash + 1) : rest }
+    const service = slash >= 0 ? rest.slice(0, slash) : KEYCHAIN_SERVICE
+    const account = slash >= 0 ? rest.slice(slash + 1) : rest
+    if (!service || !account || service.startsWith('-') || account.startsWith('-')) {
+      throw new SecretError(`${what}: keychain: needs <account> or <service>/<account>`, 'bad_reference')
+    }
+    return { scheme, ref, service, account }
   }
   return { scheme, ref, name: rest }
 }
 
 const expand = (p) => (p === '~' ? homedir() : p.startsWith('~/') ? join(homedir(), p.slice(2)) : p)
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 /**
  * Resolves references to values. `env` is the environment to read (the process's by default), `run` runs a command
@@ -70,11 +77,17 @@ export function createSecrets({ env = process.env, run = runCommand, platform = 
         } catch {
           throw new SecretError(`cannot read the key file ${r.name}`)
         }
+        if (!st.isFile()) throw new SecretError(`cannot read the key file ${r.name}`)
+        if (st.size > MAX_VALUE) throw new SecretError(`${r.name}: the value is longer than 16 KB`)
         if ((st.mode & 0o077) !== 0 && !warned.has(path)) {
           warned.add(path)
           log(`the key file ${r.name} can be read by other users; chmod 600 it`)
         }
-        return (await readFile(path, 'utf8')).trim()
+        try {
+          return (await readFile(path, 'utf8')).trim()
+        } catch {
+          throw new SecretError(`cannot read the key file ${r.name}`)
+        }
       }
       case 'keychain': {
         if (platform !== 'darwin') throw new SecretError('keychain: references work on macOS only; use file: here')
@@ -91,7 +104,10 @@ export function createSecrets({ env = process.env, run = runCommand, platform = 
         } catch {
           throw new SecretError('PERSONA_EXTENSION_SECRETS is not JSON')
         }
-        const v = all?.[r.name]
+        if (!all || typeof all !== 'object' || Array.isArray(all)) {
+          throw new SecretError('PERSONA_EXTENSION_SECRETS must be a JSON object')
+        }
+        const v = Object.hasOwn(all, r.name) ? all[r.name] : undefined
         if (typeof v !== 'string' || v === '') throw new SecretError(`the extension secret ${r.name} is not set`)
         return v
       }
@@ -120,7 +136,10 @@ export function createSecrets({ env = process.env, run = runCommand, platform = 
     /** Text with every resolved value and anything shaped like a bearer token replaced. */
     redact(text) {
       let out = String(text ?? '')
-      for (const v of known) if (v.length >= 4) out = out.split(v).join('<redacted>')
+      if (known.size > 0) {
+        const pattern = [...known].filter(Boolean).sort((a, b) => b.length - a.length).map(escapeRegExp).join('|')
+        if (pattern) out = out.replace(new RegExp(pattern, 'g'), () => '<redacted>')
+      }
       return out.replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1<redacted>')
     },
   }

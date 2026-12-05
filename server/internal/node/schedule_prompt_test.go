@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantskills"
@@ -83,7 +85,7 @@ func (schedulePromptHub) Tell(string, any) error                                
 func TestScheduledPromptDeliveryThroughNode(t *testing.T) {
 	f := cliTestBash(t)
 	f.n.machineID = "fixture"
-	cwd := t.TempDir()
+	cwd := resolved(t, t.TempDir()) // a picked file carries the cwd the node reported, resolved (macOS: /var -> /private/var)
 	name := "Q&A [review] 資料.txt"
 	file := filepath.Join(cwd, name)
 	selection := fmt.Sprintf(`<persona-context kind="file" path="%s" machine="%s" cwd="%s" launcher="claude">Notes</persona-context>`,
@@ -108,8 +110,10 @@ func TestScheduledPromptDeliveryThroughNode(t *testing.T) {
 	create := func(field, prompt string) string {
 		t.Helper()
 		var res struct{ Task assistant.Task }
+		// Recurring tasks default to quiet push=asked (#21152); request every-run pushes so a follow-up scheduled from
+		// this conversation continues in the same conversation instead of isolating out of a quiet task.
 		request(http.MethodPost, "/api/v1/assistant/tasks", map[string]any{
-			"title": "Review", "repeat": "daily", "time": "09:00", "enabled": true, "cwd": cwd, field: prompt,
+			"title": "Review", "repeat": "daily", "time": "09:00", "enabled": true, "cwd": cwd, "push": "", field: prompt,
 		}, &res)
 		if res.Task.ID == "" || res.Task.Prompt != prompt || res.Task.PromptSelections != (field == "structured_prompt") {
 			t.Fatalf("saved task lost prompt provenance: %+v", res.Task)
@@ -219,6 +223,20 @@ func TestScheduledPromptDeliveryThroughNode(t *testing.T) {
 
 func TestScheduledPromptFirstUseOfDefaultDirectory(t *testing.T) {
 	f := cliTestBash(t)
+	// The preview checks "claude" against the launchers the node lists, which the package caches for a minute. A test
+	// before this one in the same process may have listed another shell's (TestOrcaResumesAnOfflineSession lists the
+	// machine's own, which has no plain claude): list this fixture's shell instead.
+	launcherCache.Lock()
+	at, list := launcherCache.at, launcherCache.list
+	codex, aliases, settings, scripts := launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts
+	launcherCache.at, launcherCache.list = time.Time{}, nil
+	launcherCache.Unlock()
+	t.Cleanup(func() {
+		launcherCache.Lock()
+		launcherCache.at, launcherCache.list = at, list
+		launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts = codex, aliases, settings, scripts
+		launcherCache.Unlock()
+	})
 	f.n.machineID = "remote-fixture"
 	hub := &schedulePromptHub{node: f.n}
 	service := assistant.New(assistant.Options{Hub: hub})
@@ -339,6 +357,107 @@ func TestScheduledPromptFirstUseOfDefaultDirectory(t *testing.T) {
 	}
 }
 
+// A node whose data directory is reached through a symlink: preview and save resolve the default directory, and the run
+// must start in that same form, or the selected skill's id (which includes the cwd) and the selected file's cwd no
+// longer match and every run is refused (#15004). The link is made here, so this holds on any system, not only where
+// the temp directory itself sits behind one (macOS's /var).
+func TestScheduledRunInALinkedDataDirectoryKeepsItsSelections(t *testing.T) {
+	f := cliTestBash(t)
+	// As in TestScheduledPromptFirstUseOfDefaultDirectory: the preview checks "claude" against this fixture's launchers,
+	// not ones an earlier test of the process cached for a minute.
+	launcherCache.Lock()
+	at, list := launcherCache.at, launcherCache.list
+	codex, aliases, settings, scripts := launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts
+	launcherCache.at, launcherCache.list = time.Time{}, nil
+	launcherCache.Unlock()
+	t.Cleanup(func() {
+		launcherCache.Lock()
+		launcherCache.at, launcherCache.list = at, list
+		launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts = codex, aliases, settings, scripts
+		launcherCache.Unlock()
+	})
+	linked := filepath.Join(t.TempDir(), "linked-data")
+	if err := os.Symlink(f.n.dir, linked); err != nil {
+		t.Fatal(err)
+	}
+	f.n.dir = linked // what the node reports, and so the hub's default directory, goes through the link
+	f.n.machineID = "linked-fixture"
+	service := assistant.New(assistant.Options{Hub: &schedulePromptHub{node: f.n}})
+	skillDir := filepath.Join(f.n.home, ".claude", "skills", "fixture-review")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(skillDir, "SKILL.md"), "---\nname: fixture-review\ndescription: Review fixture notes\n---\nRead the notes.\n")
+
+	call := func(method, route string, fields map[string]any) *httptest.ResponseRecorder {
+		t.Helper()
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		service.ServeHTTP(rec, httptest.NewRequest(method, route, bytes.NewReader(raw)).WithContext(t.Context()))
+		return rec
+	}
+	decode := func(rec *httptest.ResponseRecorder, out any) {
+		t.Helper()
+		if err := json.Unmarshal(rec.Body.Bytes(), out); rec.Code != http.StatusOK || err != nil {
+			t.Fatalf("%d %s (%v)", rec.Code, rec.Body, err)
+		}
+	}
+	var preview struct {
+		Execution assistant.TaskExecution
+		Catalog   assistantskills.Catalog
+	}
+	decode(call(http.MethodPost, "/api/v1/assistant/tasks/input-context", map[string]any{
+		"execution_machine_id": f.n.machineID, "launcher": "claude", "cwd": "", "catalog": true,
+	}), &preview)
+	cwd := preview.Execution.Cwd
+	if want := filepath.Join(resolved(t, linked), "assistant"); cwd != want {
+		t.Fatalf("preview cwd = %q, want the resolved default directory %q", cwd, want)
+	}
+	var skill string
+	for _, entry := range preview.Catalog.Skills {
+		if entry.Name == "fixture-review" {
+			skill = entry.ID
+		}
+	}
+	if skill == "" {
+		t.Fatalf("the preview did not list the fixture skill: %+v", preview.Catalog)
+	}
+	file := filepath.Join(cwd, "notes.txt")
+	writeFile(t, file, "Synthetic notes")
+	prompt := fmt.Sprintf(`<persona-context kind="skill" ref="%s">fixture-review</persona-context>`, skill) + "\n" +
+		fmt.Sprintf(`<persona-context kind="file" path="notes.txt" machine="%s" cwd="%s" launcher="claude">Notes</persona-context>`, f.n.machineID, cwd)
+	var saved struct{ Task assistant.Task }
+	decode(call(http.MethodPost, "/api/v1/assistant/tasks", map[string]any{
+		"title": "Review", "repeat": "daily", "time": "09:00", "enabled": true,
+		"execution_machine_id": f.n.machineID, "structured_prompt": prompt,
+	}), &saved)
+	if saved.Task.ID == "" || saved.Task.Cwd != "" || !saved.Task.PromptSelections {
+		t.Fatalf("save did not keep the default-directory binding: %+v", saved.Task)
+	}
+	var run struct {
+		SessionID string `json:"session_id"`
+	}
+	decode(call(http.MethodPost, "/api/v1/assistant/tasks/"+saved.Task.ID+"/run", nil), &run)
+	if run.SessionID == "" {
+		t.Fatal("task did not run")
+	}
+	f.idle(t, run.SessionID)
+	inputs := emptyStartUserInputs(t, f.file("stdin.jsonl"))
+	if len(inputs) != 1 {
+		t.Fatalf("one run, one turn: got %d", len(inputs))
+	}
+	gotFile := false
+	for _, content := range inputs[0].Message.Content {
+		gotFile = gotFile || strings.Contains(content.Text, "file-instructions") && strings.Contains(content.Text, resolved(t, file))
+	}
+	if !gotFile {
+		t.Fatal("the run did not deliver the file selected from the default directory")
+	}
+}
+
 func TestScheduledInboxSourceRefusesSelectedFilesWithoutChangingTask(t *testing.T) {
 	f := cliTestBash(t)
 	f.n.machineID = "inbox-fixture"
@@ -431,6 +550,36 @@ func TestScheduledInboxSourceRefusesSelectedFilesWithoutChangingTask(t *testing.
 	}
 }
 
+type schedulePromptSettingsStore struct {
+	assistant.Store
+	mu       sync.Mutex
+	settings map[string]json.RawMessage
+}
+
+func (s *schedulePromptSettingsStore) Setting(_ context.Context, key string, out any) (bool, error) {
+	s.mu.Lock()
+	raw, ok := s.settings[key]
+	s.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	return true, json.Unmarshal(raw, out)
+}
+
+func (s *schedulePromptSettingsStore) PutSetting(_ context.Context, key string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.settings == nil {
+		s.settings = map[string]json.RawMessage{}
+	}
+	s.settings[key] = raw
+	s.mu.Unlock()
+	return nil
+}
+
 func TestScheduledRuntimeSourceRejectsFileSelection(t *testing.T) {
 	n, hub := runtimeNode(t)
 	n.machineID = "runtime-fixture"
@@ -444,7 +593,15 @@ func TestScheduledRuntimeSourceRejectsFileSelection(t *testing.T) {
 		}
 		return map[string]any{"ok": true}, nil
 	}
-	service := assistant.New(assistant.Options{Hub: schedulePromptHub{node: n}})
+	st := &schedulePromptSettingsStore{}
+	if err := st.PutSetting(t.Context(), "execution.discovered_opt_in", map[string]any{
+		"version":     1,
+		"initialized": true,
+		"enabled":     []map[string]any{{"machine": n.machineID, "launcher": "dsh", "enabled": true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	service := assistant.New(assistant.Options{Hub: schedulePromptHub{node: n}, Store: func() assistant.Store { return st }})
 	source, err := service.Start(t.Context(), assistant.StartParams{Launcher: "dsh", MachineID: n.machineID,
 		Cwd: cwd, Text: "Review the notes later", Untitled: true})
 	if err != nil || source.SessionID != id {

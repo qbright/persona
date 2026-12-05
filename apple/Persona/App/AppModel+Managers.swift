@@ -33,14 +33,22 @@ extension AppModel {
     /// Reads group's roster again. A hub without one (404) has none; one that can't be read now keeps the last.
     func refreshManagerRoster(_ group: String) async {
         guard let api = api(group) else { return }
+        let connection = link(group)
+        let generation = connection?.live.generation
+        let countsKey = connection.flatMap { self.countsKey(for: $0) }
         let read = managerRosterReads[group, default: 0] + 1
         managerRosterReads[group] = read
         let answer = await ManagerRoster.ask(api)
-        guard read == managerRosterReads[group] else { return }
+        guard read == managerRosterReads[group], connection === link(group), generation == connection?.live.generation else { return }
         let wasPick = assistantPick(in: group)
         let roster: ManagerRoster?
+        var countsChanged = false
+        defer { if countsChanged { countBadges() } }
         switch answer {
         case .list(let list):
+            if let connection, let countsKey, self.countsKey(for: connection) == countsKey {
+                countsChanged = navigationCounts.applyRoster(list.managers, for: countsKey)
+            }
             roster = ManagerRoster(list)
             // The inbox counts go beside the roster, which carries none: a count that moved leaves the roster as it was,
             // and nothing that reads the roster is drawn again.
@@ -63,6 +71,7 @@ extension AppModel {
                 followScope()
                 #if os(iOS)
                 refreshStarred(force: false)
+                refreshAssistantNotifications(force: false)
                 #endif
             }
             return
@@ -106,6 +115,7 @@ extension AppModel {
             relistAssistant()
             #if os(iOS)
             refreshStarred(force: false)
+            refreshAssistantNotifications(force: false)
             #endif
         }
     }
@@ -138,10 +148,14 @@ extension AppModel {
         return roster.installed.first { $0.id == id }
     }
 
-    /// Whether the shared sidebar header shows the assistant switcher. This display gate includes a single installed
-    /// assistant; no roster or no installed current assistant keeps the old Persona header. Behavior gates (filtering,
-    /// badges, extra requests, and manager request parameters) remain controlled by `ManagerRoster.isMulti`.
-    var showsAssistantSwitcher: Bool { managerRoster != nil && currentAssistant != nil }
+    /// Whether the shared sidebar header names the current assistant, including a single installed one (a static title).
+    /// No roster or no installed current assistant keeps the old Persona header.
+    var showsAssistantHeader: Bool { managerRoster != nil && currentAssistant != nil }
+
+    /// Whether that header opens the assistant list. One installed assistant is a static title; a second installed one
+    /// reveals the switcher. Adding another stays in Settings › Assistants. Behavior gates (filtering, badges, extra
+    /// requests, and manager request parameters) also remain controlled by `ManagerRoster.isMulti`.
+    var showsAssistantSwitcher: Bool { showsAssistantHeader && managerRoster?.isMulti == true }
 
     /// `assistantManagerID` for group's Persona page.
     func assistantPick(in group: String) -> String? {
@@ -165,7 +179,7 @@ extension AppModel {
         guard let roster = managerRosters[key.group], roster.isMulti else { return nil }
         let manager: String?
         if let s = session(key) {
-            guard s.assistant, !s.isHealth else { return nil }
+            guard s.assistant, !s.inSpace else { return nil }
             manager = s.manager
         } else {
             guard let m = assistantItemManagers[key] else { return nil }
@@ -208,12 +222,8 @@ extension AppModel {
 
     /// Settings, on the page `settingsPath` names, where the caller has no way of its own to it.
     func showSettings() {
-        #if os(macOS)
-        MacShellState.shared.go(.settings, self)
-        #else
         selectedTab = .settings
         if tabRouter != nil { shellSettings = true }
-        #endif
     }
 
     /// Whether `api` was made for the Persona page as it is now (its group and manager): what it read lands.

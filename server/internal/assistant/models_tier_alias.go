@@ -13,6 +13,12 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
+// settingsPrefixStore reads every raw setting under prefix. Model migrations require the complete set, including
+// records whose purpose is not in the current extension catalog.
+type settingsPrefixStore interface {
+	SettingsPrefix(ctx context.Context, prefix string) (map[string]json.RawMessage, error)
+}
+
 // apiTierAliases: the Claude Code tier aliases a model field can hold (the picker offers them for a launcher's CLI,
 // whose node resolves them through ANTHROPIC_DEFAULT_*_MODEL, node/launcherenv.go resolveTier), and which of a
 // launcher's tier fields each runs. As on a computer (node's providerEnv), haiku falls back to the small model and
@@ -200,7 +206,7 @@ func (m *tierAliasMigration) purposes(purposes map[string]ModelBinding, moved ma
 func (m *tierAliasMigration) launcherModels(models LauncherModels, moved map[string]string) (LauncherModels, bool) {
 	out := models
 	changed := false
-	for _, field := range out.fields(nil) {
+	for _, field := range launcherModelFields(&out, nil) {
 		if field.name == "effort" || *field.set == nil {
 			continue
 		}
@@ -215,7 +221,7 @@ func (m *tierAliasMigration) launcherModels(models LauncherModels, moved map[str
 }
 
 func launcherWithModels(l storedLauncher, models LauncherModels) storedLauncher {
-	for _, field := range models.fields(&l.ManagedLauncher) {
+	for _, field := range launcherModelFields(&models, &l.ManagedLauncher) {
 		if *field.set != nil {
 			*field.launcher = **field.set
 		}
@@ -338,27 +344,48 @@ func (s *Service) migrateTierAliases(ctx context.Context, old storedLauncher, ne
 		profiles.Revision++
 		writes[modelProfilesKey] = profiles
 	}
-	if previous := state.Previous; previous != nil {
-		models, hasModels := previous.Launchers[old.Name]
+	migrateImage := func(img *modelProfileImage) (bool, error) {
+		models, hasModels := img.Launchers[old.Name]
 		moved := migration.moved
 		if hasModels {
 			moved = movedTierAliases(launcherWithModels(old, models), launcherWithModels(*next, models), moved)
 		}
-		changed, err := migration.purposes(previous.Purposes, moved)
+		changed, err := migration.purposes(img.Purposes, moved)
 		if err != nil {
-			return migratedTierAliases{}, err
+			return false, err
 		}
 		if hasModels {
 			nextModels, ok := migration.launcherModels(models, moved)
 			if ok {
-				previous.Launchers[old.Name] = nextModels
+				img.Launchers[old.Name] = nextModels
 				changed = true
 			}
 		}
-		if changed {
-			writes[modelProfileStateKey] = state
-			profileChanged = true
+		return changed, nil
+	}
+	stateChanged := false
+	if len(state.Rollbacks) > 0 {
+		for i := range state.Rollbacks {
+			changed, err := migrateImage(&state.Rollbacks[i])
+			if err != nil {
+				return migratedTierAliases{}, err
+			}
+			stateChanged = stateChanged || changed
 		}
+		if stateChanged {
+			top := cloneProfileImage(state.Rollbacks[len(state.Rollbacks)-1])
+			state.Previous = &top
+		}
+	} else if previous := state.Previous; previous != nil {
+		changed, err := migrateImage(previous)
+		if err != nil {
+			return migratedTierAliases{}, err
+		}
+		stateChanged = changed
+	}
+	if stateChanged {
+		writes[modelProfileStateKey] = state
+		profileChanged = true
 	}
 	return migratedTierAliases{settings: writes, profileChanged: profileChanged, active: state.Active}, nil
 }

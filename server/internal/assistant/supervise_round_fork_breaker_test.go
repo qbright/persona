@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -21,7 +23,7 @@ import (
 func TestBackgroundForkedRoundInheritsAuthAndSupervisionTools(t *testing.T) {
 	s, d, f, _ := privacyService(t)
 	st := &memStore{}
-	s.store = func() Store { return st }
+	s.setStore(func() Store { return st })
 	ctx := context.Background()
 	at := time.Now().Add(-time.Hour).UTC()
 	// Use "other" (neither MachineID nor InboxAgentMachine) as BackgroundSupervisorMachineID to verify that moving the
@@ -51,11 +53,6 @@ func TestBackgroundForkedRoundInheritsAuthAndSupervisionTools(t *testing.T) {
 	s.todos.mu.Lock()
 	s.todos.todos[todo.ID] = &todo
 	s.todos.mu.Unlock()
-	s.supervise.mu.Lock()
-	s.supervise.init()
-	s.supervise.hold["bg1"] = time.Now()
-	s.supervise.mu.Unlock()
-
 	// Manager-attested forked round id returned by the node on deliverRelay (claude --fork-session / round branch).
 	const forkFromRelay = "bg1-round-fork-1"
 	f.setSessions("other")
@@ -442,7 +439,7 @@ func TestBackgroundBreakerTripsOnRepeatedNoOpAllStoppedAndResetsOnProgress(t *te
 // Unrelated terminal panes and unrelated headless task agents denied on the same machine during an active round must
 // NOT trip the background supervisor's breaker.
 func TestBackgroundBreakerTripsOnMCPToolsDiscoveryDowngrade(t *testing.T) {
-	s, d, _, _ := privacyService(t)
+	s, d, f, _ := privacyService(t)
 	ctx := context.Background()
 	at := time.Now().Add(-time.Hour).UTC()
 	setSettings(t, s, func(v *Settings) {
@@ -474,9 +471,13 @@ func TestBackgroundBreakerTripsOnMCPToolsDiscoveryDowngrade(t *testing.T) {
 		}
 	}
 
-	// If the actual verified round fork hits mcp.tools discovery denial (e.g. its machine loses personal trust), the
-	// breaker trips with lastDeniedTool == "mcp.tools".
-	d.machines["server"].trust = "work"
+	// If the actual verified round fork hits mcp.tools discovery denial (e.g. machine placement is cleared),
+	// the breaker trips with lastDeniedTool == "mcp.tools".
+	f.setHello(func(h *Hello) { h.Assistant.MachineID = "" })
+	setSettings(t, s, func(v *Settings) {
+		v.MachineID = ""
+		v.BackgroundSupervisorMachineID = ""
+	})
 	downgraded := privacyTools(t, s, "server", verifiedFork, true)
 	if !slices.Contains(downgraded, "report_to_supervisor") {
 		t.Fatalf("expected denied caller to receive agent tools, got %v", downgraded)

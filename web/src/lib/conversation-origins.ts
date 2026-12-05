@@ -13,10 +13,21 @@ import type { AssistantInfo, Item, Session } from "./types";
 export const AUTO_ORIGINS = ["inbox", "task", "lark_agent", "spawned", "extension", "other"] as const;
 export type AutoOrigin = (typeof AUTO_ORIGINS)[number];
 
-/** What "All chats" can be filtered to: everything, the user's own, or one group of automatic ones. */
-export type OriginFilter = "all" | "mine" | AutoOrigin;
+/** What "All chats" can be filtered to: everything, the user's own, one group of automatic ones, or every chat an
+ *  external source opened (`external`: Lark /agent's and other extensions', EXTERNAL_ORIGINS; the phone tab bar's
+ *  Channel chats, lib/phone-nav.ts). */
+export type OriginFilter = "all" | "mine" | "external" | AutoOrigin;
 
 const USER_ORIGINS = new Set(["", "user", "channel"]);
+
+/** The origin of a Persona conversation's side chat (lib/side-chat.ts): read-only, folded under the conversation it was
+ *  asked from, and in no list of conversations (Recent, All chats, search): only in that one's Side sessions panel. */
+export const ASIDE_ORIGIN = "aside";
+
+/** A Persona conversation's side chat (`origin: "aside"`). */
+export function isAside(s: Pick<Session, "origin"> & { assistant?: boolean } | undefined): boolean {
+  return Boolean(s && s.assistant !== false && s.origin === ASIDE_ORIGIN);
+}
 
 /** The automatic group a conversation is in; undefined for the user's own (an older hub says nothing: all are).
  *  `background`: the background supervisor's id (lib/background-supervisor.ts, #5082). That conversation is with the
@@ -87,12 +98,13 @@ export function externalOpening(s: Pick<Session, "origin"> | undefined, items: r
 
 /** The filter of a `/history/<filter>` address; anything else is all of them. */
 export function parseOriginFilter(v: string | undefined): OriginFilter {
-  return v === "mine" || (AUTO_ORIGINS as readonly string[]).includes(v ?? "") ? (v as OriginFilter) : "all";
+  return v === "mine" || v === "external" || (AUTO_ORIGINS as readonly string[]).includes(v ?? "") ? (v as OriginFilter) : "all";
 }
 
 export function matchesOrigin(s: Pick<Session, "origin"> & { session_id?: string }, filter: OriginFilter, background?: string): boolean {
   if (filter === "all") return true;
   const o = autoOrigin(s, background);
+  if (filter === "external") return (EXTERNAL_ORIGINS as readonly string[]).includes(o ?? "");
   return filter === "mine" ? o === undefined : o === filter;
 }
 
@@ -141,7 +153,7 @@ export function recentConversations(conversations: readonly Session[], main: str
  *  anyway (archived, deleted, another space's). Only reading the answer again brings such a conversation into Recent
  *  and All chats with everything it gives one (lib/store.ts does, once for each). */
 export function unlistedConversations(assistant: Pick<AssistantInfo, "main" | "background_supervisor" | "conversations">, rows: readonly Session[]): string[] {
-  const candidates = rows.filter((s) => s.assistant && !s.archived && !s.deleted && !s.space);
+  const candidates = rows.filter((s) => s.assistant && !s.archived && !s.deleted && !s.space && !isAside(s));
   if (!candidates.length) return [];
   const listed = new Set([assistant.main, assistant.background_supervisor, ...assistant.conversations.map((c) => c.session_id)]);
   return candidates.filter((s) => !listed.has(s.session_id)).map((s) => s.session_id);

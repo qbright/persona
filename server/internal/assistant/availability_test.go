@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -10,17 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// availEvents are the details of the availability events of kind the service recorded, oldest first.
-func availEvents(s *Service, kind string) []map[string]any {
-	var out []map[string]any
-	for _, e := range testEvents(s) {
-		if e.Kind == kind {
-			out = append(out, e.Detail)
-		}
-	}
-	return out
-}
 
 // availWaitTimes is the timestamps of the wait for conv on mac.
 func availWaitTimes(s *Service) (at, ended time.Time) {
@@ -231,10 +222,11 @@ func TestAvailabilityReplyWaitWithoutQueue(t *testing.T) {
 	ft, ref, list := availConv(t)
 	s := ft.s
 	oldFor := availInputFor
-	availInputFor = time.Millisecond // the message is noted long before the round it waits behind ends
 	t.Cleanup(func() { availInputFor = oldFor })
 	superviseRound(t, ft, list, "earlier")
+	availInputFor = time.Millisecond // only the owner's input is rushed; expiring supervision's input would misattribute its round
 	s.UserSpoke(t.Context(), ref)
+	availInputFor = oldFor
 	at, _ := availWaitTimes(s)
 	availAfter(t, at.Add(5*time.Millisecond))
 	list(proto.StatusWorking, "Checking the PR.")

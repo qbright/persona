@@ -31,6 +31,9 @@ import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
 import persona.core.domain.answer.*
 import persona.core.domain.sort.NeedsYouRow
+import persona.core.domain.sort.displayTabName
+import persona.core.domain.sort.displayTitle
+import persona.feature.chat.AnswerDeliveryLine
 import java.time.Instant
 
 /** One row inside the Agents page's compact grouped Glass "Needs you" card (matching iOS `InteractionPreviewCard`). */
@@ -123,7 +126,7 @@ internal fun GlassNeedsYouCardRow(
     val type = PersonaTheme.type
     val res = agentResources()
     val expired = request.expired(now)
-    val enabled = online && !readOnly && approvable && !expired && !RequestDeliveries.locks(delivery)
+    val enabled = online && !readOnly && approvable && !expired && !request.answerLocked && !RequestDeliveries.locks(delivery)
     val question = request.quickQuestion()
     val place = if (showsPlace) glassPlaceLine(request.sessionTitle, machine) else ""
     val permissionText = if (request.kind == "permission") request.permissionSummary().text.text() else ""
@@ -200,7 +203,7 @@ internal fun GlassNeedsYouCardRow(
         blockedNote?.let {
             Text(it, style = type.caption, color = palette.cautionText)
         }
-        delivery?.let { RequestDeliveryStatus(it) }
+        if (request.answerDeliveryState == null) delivery?.let { RequestDeliveryStatus(it) }
 
         if (!readOnly) {
             when (request.kind) {
@@ -209,7 +212,7 @@ internal fun GlassNeedsYouCardRow(
                         horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
                         verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
                     ) {
-                        if (request.isSecretRun || request.isSecretHandoff || request.needsFieldValues) {
+                        if (request.isSecretRun || request.isSecretHandoff || request.blocksQuickAllow) {
                             GlassNeedsYouPill(
                                 label = stringResource(R.string.agents_request_view),
                                 prominent = true,
@@ -252,6 +255,7 @@ internal fun GlassNeedsYouCardRow(
                 }
             }
         }
+        AnswerDeliveryLine(request)
     }
 }
 
@@ -260,12 +264,14 @@ internal fun GlassNeedsYouWaitingRow(
     owner: Session?,
     machine: String?,
     sidebar: Boolean,
+    preferHerdrTabName: Boolean = false,
     onClick: () -> Unit,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
     val sessionName = owner?.let {
-        if (sidebar) it.displayTitle else it.title.takeIf(String::isNotBlank) ?: it.sessionId
+        if (sidebar) it.displayTitle(preferHerdrTabName)
+        else it.displayTabName(preferHerdrTabName) ?: it.title.takeIf(String::isNotBlank) ?: it.sessionId
     }
     val place = glassPlaceLine(sessionName, machine)
     Row(

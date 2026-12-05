@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -37,11 +39,16 @@ func TestPlannedTaskAgentKindUsesStartAnswerWithoutChangingStart(t *testing.T) {
 		sess.Agent = "codex"
 		return nil
 	}
+	// The node has reported its empty inventory. A background refresh of its todo marks can use that list
+	// while this test counts every node call the planned start and link make.
+	s.syncTodoTokens("box", time.Time{}, []tokenRow{})
+	tokenSendDone(t, s, "box")
 	before := f.callCount()
 	todo := startAgentKindPlanTask(t, s, PlanTask{
 		Title: "Record the started kind", Prompt: "Inspect the regression", Machine: "box", Cwd: "/code/app",
 		Readonly: true, Permission: "plan", Launcher: "codex", Model: "model-from-plan", Effort: "high",
 	})
+	tokenSendDone(t, s, "box")
 	after := f.callCount()
 	starts := f.started()
 	if len(starts) != 1 {
@@ -202,7 +209,7 @@ func TestTaskSpawnAgentKindComesFromChildStart(t *testing.T) {
 // supervisedAgentKindReview starts an independent reviewer whose node answer reports codex.
 func supervisedAgentKindReview(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 	t.Helper()
-	s, f, todo := newSupervisedServiceOn(t, st)
+	s, f, todo, _ := autoReviewTask(t, st)
 	f.mu.Lock()
 	f.hello.Agents.Review = assistantwire.ReviewConfig{Launcher: "codex-review", Model: "review-model"}
 	f.startReply = func(params map[string]any, sess *proto.Session) *proto.StartInstead {
@@ -212,9 +219,8 @@ func supervisedAgentKindReview(t *testing.T, st Store) (*Service, *fakeHub, Todo
 		return nil
 	}
 	f.mu.Unlock()
-	withReviewNode(f, &reviewNode{change: reviewChangeOf()})
-	agentTurn(s, f, proto.StatusWorking, "", 0)
-	agentTurn(s, f, proto.StatusDone, "修好了", 0)
+	reviewWorkerTurn(s, f, proto.StatusWorking, "")
+	reviewWorkerTurn(s, f, proto.StatusDone, "修好了")
 	waitFor(t, "the reviewer's todo link", func() bool {
 		run := autoReviewOf(s, todo.ID)
 		if run.SessionID == "" {
@@ -247,7 +253,7 @@ func TestAutoReviewAgentKindInMemory(t *testing.T) {
 
 // The same value reaches the persistent todo_agents row rather than only the manager's transient copy.
 func TestAutoReviewAgentKindPersisted(t *testing.T) {
-	database, err := db.Open(context.Background(), newDatabase(t), db.ManagerSet)
+	database, err := db.Open(context.Background(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}

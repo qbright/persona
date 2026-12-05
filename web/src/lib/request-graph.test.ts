@@ -480,6 +480,18 @@ describe("where a to-do stands", () => {
     expect(notesWords("see 原话：x\nKeywords: y\nnotes")).toBe("");
   });
 
+  it("shows the projected request quote and the projected progress summary", () => {
+    const req = graph([todo("projected", {
+      title: "Inspect the release",
+      notes_preview: "The summary is not the owner's words",
+      brief: { request: { at: at(0), text: "Could you check the signed release?" } },
+      supervision: { supervisor: "main", state: "pending_review", reviews: [],
+        progress: { kind: "done", text: "The signature checks out" } },
+    })]).active[0];
+    expect(req.quote).toBe("Could you check the signed release?");
+    expect(req.nodes[0].ask).toBe("The signature checks out");
+  });
+
   it("heads a request with the sentence it was filed under, the owner's words quoted only when they differ", () => {
     expect(requestHeading("Fix the login", "Go ahead")).toEqual({ title: "Fix the login", own: false, quote: "Go ahead" });
     expect(requestHeading("Fix the login", " Fix  the login")).toEqual({ title: "Fix the login", own: false, quote: "" });
@@ -543,11 +555,19 @@ describe("a piece's Agent tree", () => {
     expect([subagentLink({ session_id: "L" }, "L", "a1"), subagentLink({ session_id: "" }, "L", "a1"), subagentLink(undefined, "L", "a1")]).toEqual(["L@a1", "L@a1", "L@a1"]);
   });
 
-  it("keeps a summary row's running subagents from the direction tree when no complete row is there", () => {
+  it("keeps a stopped parent and its running child from the direction tree when no complete row is available", () => {
     const todos = [todo("lead", { agents: [link("L")] })];
-    const tree = dir("lead", [{ machine_id: "mac", session_id: "L", title: "lead", state: "working", children: [{ machine_id: "mac", session_id: "L@a", title: "Explore the API", state: "working" }] }]);
+    const tree = dir("lead", [{ machine_id: "mac", session_id: "L", title: "lead", state: "working", children: [
+      { machine_id: "mac", session_id: "L@a", title: "Explore the API", state: "idle", children: [
+        { machine_id: "mac", session_id: "L@b", title: "Check one endpoint", state: "working" },
+      ] },
+    ] }]);
     const agents = buildGraph({ todos, plans: {}, data: { todos, tree, lookup: makeSessionLookup([session("L")]) } }).active[0].nodes[0].agents;
-    expect(agents.map((a) => [a.key, a.role, a.title, a.ended])).toEqual([["mac/L", "lead", "agent L", false], ["sub:mac/L/a", "subagent", "Explore the API", false]]);
+    expect(agents.map((a) => [a.key, a.role, a.title, a.parent, a.state, a.ended])).toEqual([
+      ["mac/L", "lead", "agent L", undefined, "working", false],
+      ["sub:mac/L/a", "subagent", "Explore the API", "mac/L", "", true],
+      ["sub:mac/L/b", "subagent", "Check one endpoint", "sub:mac/L/a", "working", false],
+    ]);
   });
 
   it("is drawn only when more than one Agent is on the piece, the earlier ones aside", () => {

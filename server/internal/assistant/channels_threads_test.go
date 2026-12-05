@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_channels_ext
+
 package assistant
 
 import (
@@ -14,45 +16,19 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// threadsChannelService is a connected IM plugin channel that keeps a conversation per thread (capabilities.threads)
-// when threads is true, and an existing main conversation. Replies and notes sent to the channel are recorded in sent.
-func threadsChannelService(t *testing.T, threads bool) (*Service, *fakeHub, *[]map[string]any) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.settings = &Settings{MachineID: "server", Main: "m1"}
-	f.setSessions("server", proto.Session{SessionID: "m1", MachineID: "server", Assistant: true})
-	var sent []map[string]any
-	f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
-		return map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindIM,
-			Source: channel.SourcePlugin, Installed: true, State: channel.StateConnected,
-			Capabilities: channel.Capabilities{MaxText: 4000, Threads: threads}}}}, nil
-	})
-	f.answerApp(AppChannels, ChannelsSend, func(p json.RawMessage) (any, error) {
-		var m map[string]any
-		_ = json.Unmarshal(p, &m)
-		sent = append(sent, m) // under the fake's lock
-		return map[string]any{}, nil
-	})
-	return newTestService(t, f), f, &sent
+func (s *Service) setChannelTestClock(now func() time.Time) {
+	s.chans.mu.Lock()
+	defer s.chans.mu.Unlock()
+	s.chans.now = now
 }
 
-// lastSendOnceSession is the conversation the latest session.send_once went to ("" when there was none).
-func lastSendOnceSession(f *fakeHub) string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.sentOnce) == 0 {
-		return ""
+func (s *Service) channelCommand(ctx context.Context, id string, m channel.Message, text string) (bool, string) {
+	binding, v, err := s.threadBindingForTest(ctx, id, m)
+	if err != nil {
+		panic(err)
 	}
-	id, _ := f.sentOnce[len(f.sentOnce)-1]["session_id"].(string)
-	return id
-}
-
-// boundThread is the conversation thread is bound to now ("" when none).
-func boundThread(s *Service, thread string) string {
-	if t := s.channelThreadOf(context.Background(), "examplechat", thread); t != nil {
-		return t.SessionID
-	}
-	return ""
+	handled, rest, _ := s.handleChannelCommand(ctx, &binding, m.ID, text, func() channel.View { return v }, nil)
+	return handled, rest
 }
 
 // A thread's first message starts a conversation of its own and later ones continue it; another thread gets another,
@@ -129,7 +105,7 @@ func TestChannelThreadIgnoredWithoutCapability(t *testing.T) {
 // A thread whose conversation is gone starts a new one and is bound to it.
 func TestChannelThreadWhoseConversationIsGoneStartsAnew(t *testing.T) {
 	s, f, _ := threadsChannelService(t, true)
-	s.bindChannelThread("examplechat", "chat_a:om_1", "server", "deleted")
+	s.seedThreadBinding("examplechat", "chat_a:om_1", "server", "deleted")
 	if err := s.channelForward(context.Background(), "examplechat", channel.Message{ID: "om_2", Text: "hi", Thread: "chat_a:om_1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +118,7 @@ func TestChannelThreadWhoseConversationIsGoneStartsAnew(t *testing.T) {
 // the thread keeps its history for when the computer is back.
 func TestChannelThreadUnreachableKeepsItsConversation(t *testing.T) {
 	s, f, _ := threadsChannelService(t, true)
-	s.bindChannelThread("examplechat", "chat_a:om_1", "server", "s_topic")
+	s.seedThreadBinding("examplechat", "chat_a:om_1", "server", "s_topic")
 	f.answerNode(DeviceSessionGet, func(string, json.RawMessage) (any, error) { return nil, errors.New("the computer did not answer") })
 	if err := s.channelForward(context.Background(), "examplechat", channel.Message{ID: "om_2", Text: "hi", Thread: "chat_a:om_1"}); err == nil {
 		t.Fatal("a thread whose conversation could not be looked up was sent on")
@@ -158,7 +134,7 @@ func TestChannelThreadCommands(t *testing.T) {
 	s, f, sent := threadsChannelService(t, true)
 	ctx := context.Background()
 	say := func(key string) string { return i18n.T(s.botLang(ctx), "assistant-channels_plugin."+key) }
-	s.bindChannelThread("examplechat", "chat_a:om_1", "server", "s_topic")
+	s.seedThreadBinding("examplechat", "chat_a:om_1", "server", "s_topic")
 	f.setSessions("server", proto.Session{SessionID: "m1", MachineID: "server", Assistant: true},
 		proto.Session{SessionID: "s_topic", MachineID: "server", Assistant: true})
 	notes := func() string {
@@ -217,19 +193,23 @@ func TestChannelThreadCommands(t *testing.T) {
 // not followed even before it is pruned.
 func TestChannelThreadsPruned(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-	threads := map[string]*channelThread{"stale": {SessionID: "s0", At: now.Add(-channelThreadsKeepFor - time.Hour)}}
+	threads := map[string]*channelThread{"stale": {SessionID: "stale", At: now.Add(-channelThreadsKeepFor - time.Hour)}}
+	threads["stale-alias"] = threads["stale"]
 	for i := range channelThreadsKeep + 2 {
 		threads[fmt.Sprintf("t%d", i)] = &channelThread{SessionID: fmt.Sprintf("s%d", i), At: now.Add(time.Duration(i) * time.Minute)}
 	}
-	pruneChannelThreads(threads, now)
-	if len(threads) != channelThreadsKeep || threads["stale"] != nil || threads["t0"] != nil || threads["t1"] != nil || threads["t2"] == nil {
-		t.Fatalf("%d kept; stale %v, t0 %v, t1 %v, t2 %v", len(threads), threads["stale"], threads["t0"], threads["t1"], threads["t2"])
+	topics := restoreThreadTopics(threads, newChannelTopicID())
+	staleID := topics.Aliases["stale"]
+	topics.prune(now, channelThreadsKeepFor, func(channelTopicID) bool { return false })
+	if len(topics.Entities) != channelThreadsKeep || topics.Aliases["stale"].present() || topics.Aliases["stale-alias"].present() ||
+		topics.Entities[staleID].Generation != 0 || topics.Aliases["t0"].present() || topics.Aliases["t1"].present() || !topics.Aliases["t2"].present() {
+		t.Fatalf("pruning kept %d entities and %d aliases with an unexpected route", len(topics.Entities), len(topics.Aliases))
 	}
 
 	s, _, _ := threadsChannelService(t, true)
-	s.chans.now = func() time.Time { return now }
-	s.bindChannelThread("examplechat", "old", "server", "s_old")
-	s.chans.now = func() time.Time { return now.Add(channelThreadsKeepFor + time.Minute) }
+	s.setChannelTestClock(func() time.Time { return now })
+	s.seedThreadBinding("examplechat", "old", "server", "s_old")
+	s.setChannelTestClock(func() time.Time { return now.Add(channelThreadsKeepFor + time.Minute) })
 	if boundThread(s, "old") != "" {
 		t.Fatal("a thread quiet for longer than it is kept still has its conversation")
 	}

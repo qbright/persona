@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -31,9 +32,10 @@ func (s *Service) dropSearchIndex(ctx context.Context, st searchStore, machine, 
 }
 
 func (s *Service) finishDeletedConversation(ctx context.Context, machine, id string) error {
+	s.clearConversationOriginDevice(id)
 	s.logicalChanged()
 	s.historyWake()
-	if err := s.dropSearchIndex(ctx, s.searchDB(), machine, id); err != nil {
+	if err := errors.Join(s.dropSearchIndex(ctx, s.searchDB(), machine, id), s.ownerWords().DropConversation(ctx, machine, id)); err != nil {
 		return err
 	}
 	// A deleted conversation takes its user-defined tags and direction filing with it; a missing record is fine.

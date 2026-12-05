@@ -44,6 +44,82 @@ class OnlyLowersTests(unittest.TestCase):
         self.assertEqual(only_lowers({"a": True}, {"a": False}), ["a: true -> false"])
 
 
+class DomainCountsTests(unittest.TestCase):
+    """The domain rules' baseline is text: a count's limit is its line plus one per allowance, and each allowance is an
+    entry of its own, so taking a landed one into the count keeps the limit and nothing adds one."""
+
+    def test_lines_read_as_counts(self):
+        text = (b"# a header\n\ninternal/a core-any 3\ninternal/b app-exported-record 12\n"
+                b"internal/b app-exported-record Seat #4512 #4513\ninternal/c app-named-primitive Kind #9\n")
+        self.assertEqual(lower_baselines.domain_counts(text),
+                         {"internal/a core-any": 3, "internal/b app-exported-record": 13,
+                          "internal/b app-exported-record Seat": 1, "internal/c app-named-primitive": 1,
+                          "internal/c app-named-primitive Kind": 1})
+        for bad in (b"internal/a core-any three\n", b"internal/a core-any 3 #12\n", b"internal/a core-any Seat\n"):
+            with self.subTest(line=bad), self.assertRaises(ValueError):
+                lower_baselines.domain_counts(bad)
+
+    def test_an_allowance_taken_in_keeps_the_limit_and_a_new_one_does_not_pass(self):
+        old = lower_baselines.domain_counts(b"internal/b app-exported-record 12\ninternal/b app-exported-record Seat #4512\n")
+        self.assertEqual(only_lowers(old, lower_baselines.domain_counts(b"internal/b app-exported-record 13\n")), [])
+        self.assertEqual(only_lowers(old, lower_baselines.domain_counts(
+            b"internal/b app-exported-record 12\ninternal/b app-exported-record Desk #4512\n")),
+            ["internal/b app-exported-record Desk: added"])
+
+    def test_a_lowering_passes_and_a_raise_or_a_new_line_does_not(self):
+        old = lower_baselines.domain_counts(b"internal/a core-any 3\ninternal/a core-tag 1\n")
+        self.assertEqual(only_lowers(old, lower_baselines.domain_counts(b"internal/a core-any 2\n")), [])
+        self.assertEqual(only_lowers(old, lower_baselines.domain_counts(b"internal/a core-any 4\ninternal/a core-tag 1\n")),
+                         ["internal/a core-any: 3 -> 4"])
+        self.assertEqual(only_lowers(old, lower_baselines.domain_counts(b"internal/a core-any 3\ninternal/c core-any 1\n")),
+                         ["internal/c core-any: added"])
+
+
+class AssistantRootCountsTests(unittest.TestCase):
+    """The assistant root baseline is "<key> <count>" lines; a lowering passes and a raise or a new key does not."""
+
+    def test_lines_read_as_counts(self):
+        self.assertEqual(lower_baselines.assistant_root_counts(b"# a header\n\nsrc_files  3\nsrc_lines 40  # printed\n"),
+                         {"src_files": 3, "src_lines": 40})
+        for bad in (b"src_files three\n", b"src_files 3 4\n", b"src_files 3\nsrc_files 2\n"):
+            with self.subTest(text=bad), self.assertRaises(ValueError):
+                lower_baselines.assistant_root_counts(bad)
+
+    def test_a_lowering_passes_and_a_raise_does_not(self):
+        old = lower_baselines.assistant_root_counts(b"src_files 3\ntest_files 5\n")
+        self.assertEqual(only_lowers(old, lower_baselines.assistant_root_counts(b"src_files 2\ntest_files 5\n")), [])
+        self.assertEqual(only_lowers(old, lower_baselines.assistant_root_counts(b"src_files 4\ntest_files 5\n")),
+                         ["src_files: 3 -> 4"])
+        self.assertEqual(only_lowers(old, lower_baselines.assistant_root_counts(
+            b"src_files 3\ntest_files 5\nservice_fields 1\n")), ["service_fields: added"])
+
+
+class AssistantRootRatchetTests(unittest.TestCase):
+    """The real update, TestAssistantRootOnlyShrinks with ASSISTANT_ROOT_UPDATE, over the checkout's baseline raised by
+    one (put back afterwards): it comes back down to the counts, and --only assistant-root names it."""
+
+    def test_the_update_lowers_the_baseline_to_the_counts(self):
+        ratchet = next(r for r in lower_baselines.RATCHETS if r.name == "assistant-root")
+        if lower_baselines.missing_needs(ROOT, ratchet):
+            self.skipTest(lower_baselines.missing_needs(ROOT, ratchet))
+        path = ROOT / ratchet.files[0]
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        counts = lower_baselines.assistant_root_counts(original)
+        raised = original.decode("utf-8").replace("src_files        %d" % counts["src_files"],
+                                                  "src_files        %d" % (counts["src_files"] + 1), 1)
+        self.assertNotEqual(raised, original.decode("utf-8"))
+        path.write_text(raised)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = lower_baselines.main(["--only", "assistant-root"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("assistant-root: lowered", out.getvalue())
+        after = lower_baselines.assistant_root_counts(path.read_bytes())
+        self.assertEqual(only_lowers(counts, after), [])  # at the counts: the baseline's own, or lower when main fell
+        self.assertLessEqual(after["src_files"], counts["src_files"])
+
+
 class LowerTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="lower-baselines-")

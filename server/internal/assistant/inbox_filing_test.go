@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -235,7 +237,7 @@ func TestInboxFilingDoesNotDeliverBeforeCommit(t *testing.T) {
 					}
 				}
 			}}
-			h.store = func() Store { return probe }
+			h.setStore(func() Store { return probe })
 			if !filingRequest(h, bulk, it.ID) {
 				t.Fatal("the failed candidate did not surface as a failure")
 			}
@@ -275,8 +277,8 @@ func TestInboxBulkFilingPartialSuccessDeliversOnlyCommittedRows(t *testing.T) {
 			t.Errorf("%s exposed its closure before persistence: %s", id, itemState(it))
 		}
 	}}
-	h.store = func() Store { return probe }
-	closedText := renderNote(inboxNote{Name: prompts.NoteClosed, Text: "user"}, h.owner(context.Background()))
+	h.setStore(func() Store { return probe })
+	closedText := inboxProcessingPrompt("", renderNote(inboxNote{Name: prompts.NoteClosed, Text: "user"}, h.owner(context.Background())))
 	h.f.onSend = func(_ *fakeHub, p map[string]any) {
 		sid := p["session_id"].(string)
 		id := strings.TrimPrefix(sid, "conversation-")
@@ -347,7 +349,7 @@ func TestInboxFilingSuccessPersistsAndTellsOnce(t *testing.T) {
 			h, st := newBulkFailHub(t)
 			it := filingItem(h, "item")
 			filingConversation(h, it, "filing-session")
-			closedText := renderNote(inboxNote{Name: prompts.NoteClosed, Text: tc.why}, h.owner(context.Background()))
+			closedText := inboxProcessingPrompt("", renderNote(inboxNote{Name: prompts.NoteClosed, Text: tc.why}, h.owner(context.Background())))
 			h.f.onSend = func(_ *fakeHub, p map[string]any) {
 				st.imu.Lock()
 				defer st.imu.Unlock()
@@ -394,7 +396,7 @@ func TestInboxFilingSuccessKeepsNewerHandling(t *testing.T) {
 					h.inbox.mu.Unlock()
 				})
 			}}
-			h.store = func() Store { return probe }
+			h.setStore(func() Store { return probe })
 			if filingRequest(h, bulk, it.ID) {
 				t.Fatal("the filing row failed")
 			}
@@ -446,7 +448,7 @@ func TestInboxFilingConcurrentOutcomes(t *testing.T) {
 								waitForItem(t, h, it.ID, nil)
 							})
 						}}
-						h.store = func() Store { return probe }
+						h.setStore(func() Store { return probe })
 						if failed := filingRequest(h, bulk, it.ID); failed != firstFail {
 							t.Fatalf("first failure = %v, want %v", failed, firstFail)
 						}
@@ -535,7 +537,7 @@ func TestInboxFilingCommitsDuringEarlierDelivery(t *testing.T) {
 					waitForItem(t, h, it.ID, func(it *InboxItem) bool { return len(it.Agent.Pending) == 0 && !it.Agent.Wake })
 				})
 			}}
-			h.store = func() Store { return probe }
+			h.setStore(func() Store { return probe })
 			if filingRequest(h, bulk, it.ID) {
 				t.Fatal("filing failed")
 			}
@@ -545,7 +547,7 @@ func TestInboxFilingCommitsDuringEarlierDelivery(t *testing.T) {
 				t.Fatal("the earlier delivery's queued save never finished")
 			}
 			h.deliverNotes(context.Background(), it)
-			closedText := renderNote(inboxNote{Name: prompts.NoteClosed, Text: "user"}, h.owner(context.Background()))
+			closedText := inboxProcessingPrompt("", renderNote(inboxNote{Name: prompts.NoteClosed, Text: "user"}, h.owner(context.Background())))
 			got := h.f.sentToAgents()
 			if len(got) != 2 || got[1] != "filing-session: "+closedText || it.Suggestion != nil || it.Agent.Draft != "" ||
 				it.Agent.Wake || it.Handling.State != HandlingDone || len(it.Agent.Pending) != 0 {

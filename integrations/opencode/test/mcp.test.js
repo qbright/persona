@@ -139,9 +139,61 @@ test('extractShellGates and matchShellGate detect gated commands, shell syntax, 
   assert.equal(matchShellGate('eval "send-mail --draft"', gates)?.name, 'mail_send')
   assert.equal(matchShellGate('echo $(send-mail --to a)', gates)?.name, 'mail_send')
   assert.equal(matchShellGate('echo `send-mail --to a`', gates)?.name, 'mail_send')
+  assert.equal(matchShellGate('echo $(printf ")"; send""-mail --to a)', gates)?.name, 'mail_send')
+  assert.equal(matchShellGate('echo "$(printf \')\'; \\send-mail --to a)"', gates)?.name, 'mail_send')
+  assert.equal(matchShellGate("send$'-'mail --to alice", gates)?.name, 'mail_send')
+  assert.equal(matchShellGate("$'send\\x2dmail' --to alice", gates)?.name, 'mail_send')
   assert.equal(matchShellGate(`${'x'.repeat(16_000)}; send-mail --to alice`, gates)?.name, 'mail_send')
   assert.equal(matchShellGate('echo ok && python3 /opt/scripts/mail.py --draft', gates)?.name, 'mail_send')
   assert.equal(matchShellGate('echo my-send-mail-helper', gates), undefined)
   assert.equal(matchShellGate('ls -la', gates), undefined)
   assert.equal(matchShellGate('', gates), undefined)
 })
+
+test('stale forSession release preserves replaced route and non-object JSON-RPC or array arguments are handled cleanly', async (t) => {
+  const seenCalls = []
+  const proxy = createMcpProxy({
+    tools: async (binding) => (binding.assistant ? [{ name: 'asst_tool', description: 'Asst' }] : [{ name: 'agent_tool', description: 'Agent' }]),
+    call: async (_binding, name, args) => {
+      seenCalls.push({ name, args })
+      return { content: [{ type: 'text', text: 'ok' }], is_error: false }
+    },
+  })
+  t.after(() => proxy.stop())
+
+  const oldRoute = await proxy.forSession({ id: 'ses_reload', assistant: false })
+  const newRoute = await proxy.forSession({ id: 'ses_reload', assistant: true })
+  oldRoute.release()
+
+  const listAfterOldRelease = await postJson(newRoute.url, newRoute.headersObject, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+  assert.equal(listAfterOldRelease.status, 200)
+  assert.deepEqual(listAfterOldRelease.json.result.tools.map((x) => x.name), ['asst_tool'])
+
+  for (const rawBody of ['null', '42', '[]']) {
+    const res = await fetch(newRoute.url, {
+      method: 'POST',
+      headers: { ...newRoute.headersObject, 'Content-Type': 'application/json' },
+      body: rawBody,
+    })
+    assert.equal(res.status, 200, `expected 200 JSON-RPC Invalid Request for ${rawBody}`)
+    assert.deepEqual(await res.json(), {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32600, message: 'Invalid Request' },
+    })
+  }
+
+  const callRes = await postJson(newRoute.url, newRoute.headersObject, {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'asst_tool', arguments: ['bad', 'array'] },
+  })
+  assert.equal(callRes.status, 200)
+  assert.deepEqual(seenCalls, [{ name: 'asst_tool', args: {} }])
+
+  newRoute.release()
+  const afterNewRelease = await postJson(newRoute.url, newRoute.headersObject, { jsonrpc: '2.0', id: 3, method: 'ping' })
+  assert.equal(afterNewRelease.status, 404)
+})
+

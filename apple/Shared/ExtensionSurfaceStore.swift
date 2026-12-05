@@ -82,10 +82,14 @@ nonisolated struct ExtensionSurfaceSnapshot: Codable, Sendable {
 nonisolated enum ExtensionSurfaceLockLease {
     typealias End = @Sendable () -> Void
     typealias Provider = @Sendable () -> End?
-    private static let installed = OSAllocatedUnfairLock<Provider?>(initialState: nil)
+    /// Boxed in a struct so `withLock` does not reabstract a bare optional closure on reads (#12624).
+    private struct Box: Sendable {
+        var provider: Provider?
+    }
+    private static let installed = OSAllocatedUnfairLock(initialState: Box())
     static var provider: Provider? {
-        get { installed.withLock { $0 } }
-        set { installed.withLock { $0 = newValue } }
+        get { installed.withLock { $0.provider } }
+        set { installed.withLock { $0.provider = newValue } }
     }
 }
 
@@ -98,14 +102,6 @@ nonisolated struct ExtensionSurfaceStore: Sendable {
     static var shared: Self {
         #if DEBUG
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return Self(root: nil) }
-        #if os(macOS)
-        if let path = UserDefaults.standard.string(forKey: "macSnapshot") {
-            let directory = URL(fileURLWithPath: path).standardizedFileURL.deletingLastPathComponent()
-            guard directory.path.hasPrefix("/tmp/") || directory.path.hasPrefix("/private/tmp/") else { return Self(root: nil) }
-            // A local snapshot must not replace the user's real Shortcuts/App Group credentials.
-            return Self(root: directory.appendingPathComponent("ExtensionSurfaces", isDirectory: true))
-        }
-        #endif
         #endif
         let name = Bundle.main.object(forInfoDictionaryKey: "PersonaAppGroup") as? String
         let container = name.flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }

@@ -1,6 +1,10 @@
 package assistant
 
-import "time"
+import (
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inboxage"
+)
 
 // Following a matter up (docs/assistant/inbox.md "Following up"): an item stays one matter for as long as it goes on.
 // It says where it happens (InboxItem.Where), who wrote its title (TitleBy), what it waits on and when to look at it
@@ -31,6 +35,7 @@ type InboxFollow struct {
 const (
 	NowConfirmReply   = "confirm_reply"   // a reply suggestion waits for the user
 	NowConfirmAgent   = "confirm_agent"   // an Agent suggestion waits for the user to start it
+	NowConfirmHandoff = "confirm_handoff" // a handoff suggestion waits for the user to hand off to an existing conversation (#13562)
 	NowConfirmTodo    = "confirm_todo"    // a to-do suggestion waits for the user to add it (#6480)
 	NowDecide         = "decide"          // a suggestion handed back: the user decides
 	NowQueued         = "queued"          // queued for the AI
@@ -50,6 +55,7 @@ const (
 	NowDoneDismissed  = "done_dismissed"  // done: the user dismissed it
 	NowDoneMuted      = "done_muted"      // done: muted (done_by read; the newest done entry has By "muted")
 	NowDoneSuperseded = "done_superseded" // done: a newer item took its place
+	NowDoneAgedOut    = "done_aged_out"   // done: folded noise aged out
 )
 
 // inboxFollowUpAskChecks is how many consecutive looks with nothing new send the matter back to the user.
@@ -76,7 +82,7 @@ func (it *InboxItem) nowKey() string {
 			return NowDoneReplied
 		case doneByManager:
 			return NowDoneManager
-		case "user":
+		case "user", bulkTask:
 			return NowDoneUser
 		case "read":
 			return NowDoneRead
@@ -84,6 +90,8 @@ func (it *InboxItem) nowKey() string {
 			return NowDoneDismissed
 		case "superseded":
 			return NowDoneSuperseded
+		case inboxage.Reason:
+			return NowDoneAgedOut
 		default:
 			return ""
 		}
@@ -101,6 +109,8 @@ func (it *InboxItem) nowKey() string {
 			return NowConfirmReply
 		case SuggestAgent:
 			return NowConfirmAgent
+		case SuggestHandoff:
+			return NowConfirmHandoff
 		case SuggestTodo:
 			return NowConfirmTodo
 		}

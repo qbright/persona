@@ -192,11 +192,11 @@ func wireSamples(t *testing.T) map[string][]wireSample {
 	hello := h.hello()
 	// Replace the random client ID, and the hub's feature list with the samples' fixed one (wireFeatures), leaving
 	// every other protocol field from hello intact.
-	hello["client_id"] = "000000000001"
-	if got, _ := hello["features"].([]string); !slices.Equal(got, h.features()) {
-		t.Fatalf("hello no longer carries features() under features: %v", hello["features"])
+	hello.ClientID = "000000000001"
+	if !slices.Equal(hello.Features, h.features()) {
+		t.Fatalf("hello no longer carries features() under features: %v", hello.Features)
 	}
-	hello["features"] = wireFeatures
+	hello.Features = wireFeatures
 	add("connection", "hello_features", "The hello lists the hub's features; the sample carries a fixed list with one flag no client knows, which decoders keep reading past.", "event", ws(hello),
 		map[string]any{"/type": "hello", "/features": wireFeatures}, "server/internal/hub/hello.go: Hub.hello", "server/internal/hub/hello_features_test.go: TestHelloAndHealthCarryTheHubsFeatures",
 		"apple/Shared/LiveConnection.swift: ServerEvent.decode", "docs/protocol/protocol.md: Health check and feature flags")
@@ -511,7 +511,7 @@ func wireSamples(t *testing.T) map[string][]wireSample {
 	unread.Loop = nil
 	// The fleet as the manager works it out (assistant/fleet_live.go buildFleet) from these three agents and the first card.
 	fleet := FleetState{Phase: "needsYou", NeedsYou: 1, Working: 1, Unread: 1, WorkingSince: float64(now.Unix()), Details: true, Items: []FleetItem{
-		{ID: "m1/s1", Title: sessions[0].Title, Place: "示例电脑 · 示例空间 › 示例任务", Kind: ixs[0].Kind, Detail: ixs[0].Questions[0].Question,
+		{ID: "m1/s1", Title: sessions[0].Title, Place: "示例电脑 · 示例空间 › 示例任务", Kind: assistantwire.FleetItemKind(ixs[0].Kind), Detail: ixs[0].Questions[0].Question,
 			Interaction: ixs[0].ID, Since: float64(ixs[0].CreatedAt.Unix())},
 		{ID: "m1/s_working", Title: working.Title, Place: "示例电脑 · 示例空间 › 示例任务", Kind: "working", Since: float64(now.Unix())},
 		{ID: "m1/s_unread", Title: unread.Title, Place: "示例电脑 · 示例空间 › 示例任务", Kind: "unread", Since: float64(unread.UpdatedAt.Unix())},
@@ -683,7 +683,7 @@ func wireErrors(t *testing.T, add wireAdder) {
 			data = json.RawMessage(`{"delivered":"none","draft":"❯ 示例草稿","clearable":"示例草稿"}`)
 		}
 		w := httptest.NewRecorder()
-		callErr(w, &rpc.Error{Code: code, Message: "请先处理示例终端状态。", Data: data})
+		callErr(w, httptest.NewRequest(http.MethodGet, "/", nil), &rpc.Error{Code: code, Message: "请先处理示例终端状态。", Data: data})
 		fields := map[string]any{"/error": "请先处理示例终端状态。", "/code": code, "/delivered": "none"}
 		if code == "input_draft" {
 			fields["/draft"] = "❯ 示例草稿"

@@ -233,9 +233,19 @@ func (s *Service) refreshExternalDirectory(ctx context.Context, d Device, refres
 	if !d.ExternalInventory {
 		return
 	}
+	_, fromRequest := ctx.Value(requestDeviceMemoKey{}).(*requestDeviceMemo)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), launcherSyncTimeout+5*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(withoutRequestDeviceMemo(ctx)), launcherSyncTimeout+5*time.Second)
 		defer cancel()
+		if fromRequest {
+			// Recheck the node's advertisement using a snapshot owned by this refresh and its save.
+			ctx = withRequestDeviceMemo(ctx)
+			fresh, ok := s.device(ctx, d.ID)
+			if !ok {
+				return
+			}
+			d = fresh
+		}
 		_ = s.syncExternalDirectory(ctx, d, refresh)
 	}()
 }
@@ -309,7 +319,7 @@ func externalModel(e *proto.ExternalLauncher, model string) (string, error) {
 func (s *Service) externalMainScope(ctx context.Context, machine, sid string) bool {
 	cfg, known := s.savedSettings(ctx)
 	cfg = s.effective(ctx, cfg)
-	if !known || sid == "" || cfg.Main != sid || cfg.mainRouteMachine() != machine || s.isWorkMachine(machine) {
+	if !known || sid == "" || cfg.Main != sid || cfg.mainRouteMachine() != machine {
 		return false
 	}
 	return s.externalSessionScope(ctx, machine, sid)
@@ -345,7 +355,7 @@ type externalMainStart struct {
 // The persisted handoff, not a client's main flag or session ID, proves the cleared choice.
 func (s *Service) externalMainStartScope(ctx context.Context, machine, sid string, pick modelPick) bool {
 	start, ok := ctx.Value(externalMainStartKey{}).(externalMainStart)
-	if !ok || start.session != sid || start.pick != pick || pick.MachineID != machine || sid == "" || s.isWorkMachine(machine) {
+	if !ok || start.session != sid || start.pick != pick || pick.MachineID != machine || sid == "" {
 		return false
 	}
 	cfg, known := s.savedSettings(ctx)
@@ -495,12 +505,19 @@ func (s *Service) externalLauncherSet(machine string) map[string]bool {
 // launchersChanged consumes the generic node event without blocking its read loop.
 // Model caches are machine-scoped; the existing snapshot refresher owns persistence.
 func (s *Service) launchersChanged(machine string) {
+	s.invalidateLauncherListCache(machine)
 	c := &s.models
 	c.cacheMu.Lock()
 	for key := range c.cacheAt {
 		if strings.HasPrefix(key, machine+"\x00") {
 			delete(c.cacheAt, key)
 			delete(c.have, key)
+		}
+	}
+	for key := range c.rowsAt {
+		if strings.HasPrefix(key, machine+"\x00") {
+			delete(c.rowsAt, key)
+			delete(c.rows, key)
 		}
 	}
 	c.cacheMu.Unlock()

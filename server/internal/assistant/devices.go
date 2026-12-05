@@ -38,6 +38,8 @@ type Devices interface {
 	// another one absorbed: that one), its sessions as its node listed them, when its node's connection began, the
 	// token usage.
 	List() []devices.Summary
+	// ConnectedNodeIDs excludes a warm or suspended connection that cannot receive a call now.
+	ConnectedNodeIDs() []string
 	// Summary is List's entry for the machine id names (Canonical(id)'s), false when List has none: one machine,
 	// without building the others.
 	Summary(id string) (devices.Summary, bool)
@@ -64,6 +66,16 @@ type Devices interface {
 	// subscription accounts of each upstream provider are schedulable now and when the nearest one recovers.
 	// Read-only, from the manager's in-memory caches; the zero value when no pool is configured.
 	CapacitySnapshot(ctx context.Context) proto.CapacitySnapshot
+	// UsageAccounts is the merged subscription accounts with their 5 h / 7 d windows (proto.UsageAccount), for the
+	// pace-based headroom a tier's candidates are scored by (candidate_headroom.go). Read-only, from the same cache as
+	// CapacitySnapshot; nil when nothing is known.
+	UsageAccounts(ctx context.Context) []proto.UsageAccount
+	// UsageGatewayAccounts is the account-pool gateways' account list as last read (proto.GatewayAccounts), for a
+	// gateway pool's headroom when its accounts carry no window numbers (candidate_headroom.go). Never reads a gateway.
+	UsageGatewayAccounts() proto.GatewayAccounts
+	// UsageGatewaySourceForURL returns the unique enabled gateway usage source id whose configured URL matches
+	// baseURL, for mapping launchers with custom ANTHROPIC_BASE_URL to their gateway pool without exposing URLs/keys.
+	UsageGatewaySourceForURL(baseURL string) (string, bool)
 	// GatewayRetryAt uses a bound, complete gateway inventory with fresh account observations. Zero means no hold.
 	GatewayRetryAt(source, provider string, now time.Time) time.Time
 	// Follow has the node send the manager a session's items and text as they are made (on), or stop.
@@ -83,6 +95,10 @@ type Devices interface {
 	// found is false when no machine holds such a message; err is an *rpc.Error coded for the app otherwise.
 	HeldRetry(ctx context.Context, sid, msg string) (found bool, err error)
 	HeldDelete(ctx context.Context, sid, msg string) (found bool, err error)
+	// AgentTransfer moves a file or a folder from one computer to another for file_transfer (devices agent_transfer.go,
+	// file_transfer.go here), answering once the target has it; the error is a *devices.AgentTransferError when it
+	// did not happen.
+	AgentTransfer(ctx context.Context, t devices.AgentTransfer) (devices.AgentTransferResult, error)
 }
 
 // localDeviceCall is a device.call the manager answers itself: a node's method on a machine it has. The hub still
@@ -121,38 +137,54 @@ func (s *Service) nodeAnswer(ctx context.Context, machine, method string, params
 		return nil, true, err
 	}
 	var p struct {
-		SessionID string                           `json:"session_id"`
-		Ack       []assistantwire.ViewErrorReceipt `json:"ack"`
+		SessionID       string                           `json:"session_id"`
+		Cwd             string                           `json:"cwd"`
+		RecoveryID      string                           `json:"recovery_id"`
+		RecoveryOnly    bool                             `json:"recovery_only"`
+		PrepareRecovery bool                             `json:"prepare_recovery"`
+		Query           string                           `json:"query"`
+		Ack             []assistantwire.ViewErrorReceipt `json:"ack"`
 	}
 	switch method {
-	case assistantwire.MethodDecisionRaise:
-		var p struct {
-			Decision assistantwire.OutsideDecisionRequest `json:"decision"`
-			Source   string                               `json:"source"`
+	case assistantwire.MethodDeploymentFailure:
+		var failure assistantwire.DeploymentFailure
+		if err := json.Unmarshal(params, &failure); err != nil {
+			return nil, true, err
 		}
+		status, err := s.reportDeploymentFailure(ctx, machine, failure, time.Now().UTC())
+		return map[string]string{"status": status}, true, err
+	case assistantwire.DecisionRaiseMethod.Name:
+		var p assistantwire.OutsideDecisionRaiseParams
 		if err := json.Unmarshal(params, &p); err != nil {
-			return assistantwire.OutsideDecisionReply{Code: "invalid_decision", Error: err.Error()}, true, nil
+			// The legacy decoder ignored cwd and used its original shape in JSON type errors.
+			type legacyRaiseJSON = struct {
+				Decision assistantwire.OutsideDecisionRequest `json:"decision"`
+				Source   string                               `json:"source"`
+			}
+			var legacy legacyRaiseJSON
+			if err := json.Unmarshal(params, &legacy); err != nil {
+				return assistantwire.OutsideDecisionReply{Code: "invalid_decision", Error: err.Error()}, true, nil
+			}
+			p.Decision, p.Source = legacy.Decision, legacy.Source
 		}
-		caller := &outsideCaller{key: "node:" + machine, kind: "script", name: p.Source}
+		caller := &outsideCaller{key: "node:" + machine, kind: assistantwire.OutsideDecisionSourceKindScript, name: p.Source}
 		rec, inserted, err := s.raiseOutsideDecision(ctx, caller, p.Decision)
 		if err != nil {
 			return outsideErrorReply(err), true, nil
 		}
 		return outsideReply(rec, inserted), true, nil
-	case assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
-		var p struct {
-			ID string `json:"id"`
-		}
+	case assistantwire.DecisionGetMethod.Name, assistantwire.DecisionWithdrawMethod.Name:
+		var p assistantwire.OutsideDecisionIDParams
 		if err := json.Unmarshal(params, &p); err != nil || p.ID == "" {
 			return assistantwire.OutsideDecisionReply{Code: "invalid_decision", Error: "a decision id is required"}, true, nil
 		}
-		caller := &outsideCaller{key: "node:" + machine, kind: "script", name: machine}
+		caller := &outsideCaller{key: "node:" + machine, kind: assistantwire.OutsideDecisionSourceKindScript, name: machine}
 		var rec *outsideDecision
 		var err error
-		if method == assistantwire.MethodDecisionGet {
-			rec, err = s.outsideForCaller(ctx, caller, p.ID)
+		if method == assistantwire.DecisionGetMethod.Name {
+			rec, err = s.outsideForCaller(ctx, caller, string(p.ID))
 		} else {
-			rec, err = s.withdrawOutsideDecision(ctx, caller, p.ID)
+			rec, err = s.withdrawOutsideDecision(ctx, caller, string(p.ID))
 		}
 		if err != nil {
 			return outsideErrorReply(err), true, nil
@@ -187,7 +219,7 @@ func (s *Service) nodeAnswer(ctx context.Context, machine, method string, params
 		if !s.assistantCaller(ctx, machine, p.SessionID) {
 			return ContextResult{}, true, nil
 		}
-		return s.Context(ctx, ContextParams{SessionID: p.SessionID, MachineID: machine, Ack: p.Ack}), true, nil
+		return s.Context(ctx, ContextParams{SessionID: p.SessionID, MachineID: machine, Cwd: p.Cwd, Ack: p.Ack, RecoveryID: p.RecoveryID, RecoveryOnly: p.RecoveryOnly, PrepareRecovery: p.PrepareRecovery, Query: p.Query}), true, nil
 	}
 	return nil, false, nil
 }

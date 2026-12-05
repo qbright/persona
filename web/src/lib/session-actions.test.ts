@@ -39,7 +39,7 @@ describe("modes", () => {
     expect(modeTitle("plan")).toBe("计划模式");
     expect(modeTitle("weird")).toBe("weird");
     expect(modeTitle(undefined)).toBe("");
-    expect(effortTitle("xhigh")).toBe("很高");
+    expect(effortTitle("xhigh")).toBe("XHigh");
   });
 
   it("never offers 完全访问 on a running session that can't reach it", () => {
@@ -107,8 +107,8 @@ describe("modes", () => {
     expect(hasModes(live)).toBe(false);
     expect(hasEffortOnly(live)).toBe(true);
     expect(effortOptions(live).map((m) => m.id)).toEqual(["low", "high", "ultra"]);
-    expect(effortOptions(live).map((m) => m.title)).toEqual(["低", "高", "极高"]);
-    expect(effortTitle("minimal")).toBe("极低");
+    expect(effortOptions(live).map((m) => m.title)).toEqual(["Low", "High", "Ultra"]);
+    expect(effortTitle("minimal")).toBe("Minimal");
     // A herdr pane joined on the app-server: no source, the node's levels say it.
     expect(hasEffortOnly(s({ agent: "codex", efforts: ["medium"] }))).toBe(true);
     // A level this app does not know yet keeps its id.
@@ -140,5 +140,17 @@ describe("rename", () => {
 
   it("ignores empty names", () => {
     expect(renameBody(s(), "", "")).toBeNull();
+  });
+
+  it.each(["agy", "gemini", "kimi"])("only sends a tab rename for a terminal %s session", (agent) => {
+    expect(renameBody(s({ agent }), "auth", "New title")).toEqual({ tab_name: "auth" });
+    expect(renameBody(s({ agent }), "login", "New title")).toBeNull();
+    expect(renameBody(s({ agent, slot_id: undefined }), "auth", "New title")).toBeNull();
+  });
+
+  it("keeps title renames for Codex and for runtimes that declare support", () => {
+    expect(renameBody(s({ agent: "codex" }), "auth", "New title")).toEqual({ tab_name: "auth", title: "New title" });
+    expect(renameBody(s({ agent: "opencode", source_kind: "runtime", slot_id: undefined, capabilities: { rename: true } }), "", "New title"))
+      .toEqual({ title: "New title" });
   });
 });

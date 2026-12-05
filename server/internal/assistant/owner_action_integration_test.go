@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -5,76 +7,12 @@ import (
 	"encoding/json"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// ownerActionConnector executes through the same AskCard boundary as the real
-// extensions. The side effect is only an in-memory record in this test.
-type ownerActionConnector struct {
-	guestExt
-	svc  *Service
-	mu   sync.Mutex
-	sent []string
-}
-
-func (e *ownerActionConnector) ConnectorTool(name string) bool {
-	return name == "mail_send" || e.guestExt.ConnectorTool(name)
-}
-
-func (e *ownerActionConnector) ToolAccess(name string) (bool, bool) {
-	if name == "mail_send" {
-		return true, false
-	}
-	return e.guestExt.ToolAccess(name)
-}
-
-func (e *ownerActionConnector) CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (proto.ToolResult, bool) {
-	if name != "mail_send" {
-		return e.guestExt.CallTool(ctx, machine, session, name, args, assistant)
-	}
-	r, err := e.svc.AskCard(ctx, proto.Interaction{MachineID: machine, SessionID: session, Kind: proto.IxPermission,
-		ToolName: name, ToolInput: args, Summary: "send this exact message"})
-	if err != nil {
-		return proto.TextResult(err.Error(), true), true
-	}
-	if r.Allow == nil || !*r.Allow {
-		return proto.TextResult("not approved", true), true
-	}
-	e.mu.Lock()
-	e.sent = append(e.sent, string(args))
-	e.mu.Unlock()
-	return proto.TextResult("sent", false), true
-}
-
-func (e *ownerActionConnector) executions() []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return append([]string(nil), e.sent...)
-}
-
-func ownerActionPoll(t *testing.T, timeout time.Duration, check func() bool) bool {
-	t.Helper()
-	timer := time.NewTimer(timeout)
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer timer.Stop()
-	defer ticker.Stop()
-	for {
-		if check() {
-			return true
-		}
-		select {
-		case <-t.Context().Done():
-			t.Fatalf("owner-action poll: %v", t.Context().Err())
-			return false
-		case <-timer.C:
-			return check()
-		case <-ticker.C:
-		}
-	}
-}
 
 func waitOwnerActionCards(t *testing.T, s *Service, count int) []proto.Interaction {
 	t.Helper()
@@ -89,7 +27,7 @@ func waitOwnerActionCards(t *testing.T, s *Service, count int) []proto.Interacti
 	return nil
 }
 
-func waitOrdinaryOwnerActionCards(t *testing.T, s *Service, count int) []proto.Interaction {
+func waitOrdinaryOwnerActionCards(t *testing.T, s *Service, count int, executions func() []string) []proto.Interaction {
 	t.Helper()
 	var ordinary []proto.Interaction
 	if ownerActionPoll(t, 3*time.Second, func() bool {
@@ -103,7 +41,7 @@ func waitOrdinaryOwnerActionCards(t *testing.T, s *Service, count int) []proto.I
 	}) {
 		return ordinary
 	}
-	t.Fatalf("ordinary pending cards = %+v, want %d", s.pendingInteractions(), count)
+	t.Fatalf("ordinary pending cards = %+v, want %d (connector executions so far: %d)", s.pendingInteractions(), count, len(executions()))
 	return nil
 }
 
@@ -122,6 +60,74 @@ func prepareOwnerIntegrationBatch(t *testing.T, s *Service, args json.RawMessage
 	}
 	t.Fatalf("preparation has no batch card: %+v", cards)
 	return proto.Interaction{}, nil
+}
+
+type pausedOwnerBook struct {
+	*ownerActionTestStore
+	beforeRead func()
+}
+
+func (st *pausedOwnerBook) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == ownerActionBookKey && st.beforeRead != nil {
+		st.beforeRead()
+	}
+	return st.ownerActionTestStore.Setting(ctx, key, out)
+}
+
+func TestOwnerReplyWhileBatchIsAnnouncedWakesOriginalTool(t *testing.T) {
+	hub, _ := feishuHub("ou_owner", time.Unix(100, 0))
+	on := true
+	hub.settings = &Settings{MachineID: "server", Main: "m1", OwnerReplyApproval: &on, PersistentOwnerActionCards: &on}
+	store := &pausedOwnerBook{ownerActionTestStore: &ownerActionTestStore{}}
+	s := newServiceOn(t, hub, store)
+	connector := &ownerActionConnector{svc: s}
+	s.SetExtensions(connector)
+	projecting, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	var paused atomic.Bool
+	store.beforeRead = func() {
+		if paused.Load() {
+			return
+		}
+		s.fleet.mu.Lock()
+		published := false
+		for _, p := range s.fleet.interactions {
+			if p.ix.ToolName == ownerActionBatchTool {
+				published = true
+				break
+			}
+		}
+		s.fleet.mu.Unlock()
+		if published && paused.CompareAndSwap(false, true) {
+			close(projecting)
+			<-resume
+		}
+	}
+	args := json.RawMessage(`{"items":[{"tool":"mail_send","input":{"to":[{"email":"a@example.test"}],"subject":"one","body":"first"}}]}`)
+	card, prepared := prepareOwnerIntegrationBatch(t, s, args)
+	select {
+	case <-projecting:
+	case <-time.After(3 * time.Second):
+		t.Fatal("tool did not read the approval book after publishing its batch")
+	}
+	out, err := s.SendParams(t.Context(), SendParams{MachineID: "machine-1", SessionID: "session-1", Human: true,
+		Params: map[string]any{"text": "发", "client_msg_id": "quick-approval", "approval_reply_to": card.ID}})
+	if err != nil || out[ownerApprovalHandledParam] != card.ID {
+		t.Fatalf("owner reply was not accepted for this batch: %v", err)
+	}
+	unblock()
+	select {
+	case err := <-prepared:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("original tool did not receive the resolved batch")
+	}
+	if len(connector.executions()) != 0 || len(s.pendingInteractions()) != 0 {
+		t.Fatal("preparing the batch executed a connector or reopened a finished card")
+	}
 }
 
 func TestOwnerActionPrepareReplyAndConnectorExecuteExactlyOnce(t *testing.T) {
@@ -280,7 +286,7 @@ func TestOwnerActionNegativeCasesGetFreshCardAndExecuteNothing(t *testing.T) {
 				defer close(called)
 				_, _ = ext.CallTool(context.Background(), "machine-1", "session-1", "mail_send", json.RawMessage(tc.callInput), true)
 			}()
-			fresh := waitOrdinaryOwnerActionCards(t, s, 1)[0]
+			fresh := waitOrdinaryOwnerActionCards(t, s, 1, ext.executions)[0]
 			if fresh.OwnerProposal || fresh.ToolName != "mail_send" {
 				t.Fatalf("negative case did not get an ordinary fresh card: %+v", fresh)
 			}
@@ -341,7 +347,7 @@ func TestOwnerActionConcurrentConnectorCallsExecuteOnce(t *testing.T) {
 			_, _ = ext.CallTool(context.Background(), "machine-1", "session-1", "mail_send", json.RawMessage(`{"to":"a@example.test","body":"once"}`), true)
 		}()
 	}
-	fresh := waitOrdinaryOwnerActionCards(t, s, callers-1)
+	fresh := waitOrdinaryOwnerActionCards(t, s, callers-1, ext.executions)
 	if got := len(ext.executions()); got != 1 {
 		t.Fatalf("concurrent calls executed %d times before fresh decisions, want 1", got)
 	}

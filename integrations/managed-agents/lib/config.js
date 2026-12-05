@@ -6,10 +6,17 @@
 import { readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { stateDir } from '../../runtime-sdk/lib/identity.js'
 import { parseRef } from './secrets.js'
 
-export const DEFAULT_CONFIG = join(homedir(), '.persona', 'managed-agents.json')
 export const RUNTIME_ID = 'managed-agents'
+export const RUNTIME_NAME = 'Managed Agents'
+
+export function defaultConfigPath(home = homedir(), env = process.env) {
+  return join(stateDir(home, env), 'managed-agents.json')
+}
+
+export const DEFAULT_CONFIG = defaultConfigPath()
 
 // What each API family needs besides the key. `ark` is Volcengine Ark's Managed Agents, `claude` the API it follows
 // (Claude Managed Agents); a self-hosted server speaks one of the two.
@@ -31,19 +38,21 @@ const FLAVORS = {
 }
 
 const PROFILE_ID = /^[a-z0-9][a-z0-9-]{0,23}$/
+const REGION = /^[a-z0-9][a-z0-9-]{0,31}$/
 const MA_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$/
 const HEADER = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/
+const PREFIXED_HEADER = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/
 const SECRET_HEADER = /^(authorization|x-api-key|api-key|proxy-authorization|cookie)$/i
 
 export class ConfigError extends Error {}
 
 /** Reads and checks the file; an absent file is no profiles (the companion waits and rereads). */
-export async function loadConfig(path = DEFAULT_CONFIG, { log = () => {} } = {}) {
+export async function loadConfig(path = defaultConfigPath(), { log = () => {} } = {}) {
   let text
   try {
     text = await readFile(path, 'utf8')
   } catch (err) {
-    if (err.code === 'ENOENT') return { profiles: [], problems: [`no config at ${path}`] }
+    if (err.code === 'ENOENT') return { runtime: RUNTIME_ID, name: RUNTIME_NAME, profiles: [], problems: [`no config at ${path}`] }
     throw new ConfigError(`cannot read ${path}: ${err.code ?? err.message}`)
   }
   try {
@@ -77,7 +86,7 @@ export function parseConfig(raw) {
   }
   return {
     runtime: typeof raw.runtime === 'string' && /^[a-z0-9][a-z0-9_.-]{0,31}$/.test(raw.runtime) ? raw.runtime : RUNTIME_ID,
-    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 40) : 'Managed Agents',
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 40) : RUNTIME_NAME,
     profiles,
     problems,
   }
@@ -90,6 +99,12 @@ function parseProfile(p) {
   const flavorName = p.api ?? 'ark'
   const flavor = FLAVORS[flavorName]
   if (!flavor) throw new ConfigError('api: "ark" or "claude"')
+  if (p.region !== undefined && (typeof p.region !== 'string' || !REGION.test(p.region))) {
+    throw new ConfigError('region: lowercase letters, digits and -, at most 32')
+  }
+  if (p.beta !== undefined && (typeof p.beta !== 'string' || !p.beta.trim() || /[\r\n\0]/.test(p.beta))) {
+    throw new ConfigError('beta: not a valid header value')
+  }
   // An inline key is refused outright: "api_key" must be a reference. The text is not echoed back.
   if (p.api_key === undefined) throw new ConfigError('api_key: a reference to your key is required (env:, file:, keychain: or extension:)')
   parseRef(p.api_key, 'api_key')
@@ -117,9 +132,17 @@ function parseProfile(p) {
     if (SECRET_HEADER.test(k)) throw new ConfigError(`headers.${k}: credentials go in api_key or model_headers, never in headers`)
     headers[k] = v
   }
+  const modelHeaderPrefix = p.model_header_prefix === undefined ? flavor.modelHeaderPrefix : p.model_header_prefix
+  if (typeof modelHeaderPrefix !== 'string' || (modelHeaderPrefix !== '' && !HEADER.test(modelHeaderPrefix))) {
+    throw new ConfigError('model_header_prefix: not a valid header prefix')
+  }
+  const authHeader = auth === 'bearer' ? 'authorization' : 'x-api-key'
   const modelHeaders = {}
   for (const [k, ref] of Object.entries(p.model_headers ?? {})) {
-    if (!HEADER.test(k)) throw new ConfigError(`model_headers.${k}: not a header name`)
+    if (!HEADER.test(k) || !PREFIXED_HEADER.test(modelHeaderPrefix + k)) throw new ConfigError(`model_headers.${k}: not a header name`)
+    if ((modelHeaderPrefix + k).toLowerCase() === authHeader) {
+      throw new ConfigError(`model_headers.${k}: collides with the profile's ${authHeader} header`)
+    }
     parseRef(ref, `model_headers.${k}`)
     modelHeaders[k] = ref
   }
@@ -145,7 +168,7 @@ function parseProfile(p) {
     apiKey: p.api_key,
     headers,
     modelHeaders,
-    modelHeaderPrefix: typeof p.model_header_prefix === 'string' ? p.model_header_prefix : flavor.modelHeaderPrefix,
+    modelHeaderPrefix,
     project: typeof p.project === 'string' ? p.project : undefined,
     listPath: normalizePrefix(list.path ?? '/sessions'),
     listEnabled: list.enabled !== false,

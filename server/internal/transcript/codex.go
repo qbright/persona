@@ -3,6 +3,7 @@ package transcript
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -18,9 +19,8 @@ import (
 // Codex rollouts (~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl) are a different JSONL: every line is
 // {timestamp, type, payload}. The conversation lives in event_msg/item_completed (UserMessage, AgentMessage,
 // Reasoning, CommandExecution, FileChange, McpToolCall, ImageView, Extension, SubAgentActivity, CollabAgentToolCall,
-// ContextCompaction); response_item lines repeat the same content in the model's wire format and are skipped. They map
-// onto the same items as Claude's transcript, with Claude's tool names (Bash, Edit, Read, mcp__server__tool) so the
-// apps render them alike.
+// ContextCompaction). A confirmed update_plan call can also arrive in the response_item wire records. Items map
+// onto the same tools as Claude's transcript (Bash, Edit, Read, TodoWrite, mcp__server__tool).
 
 type codexLine struct {
 	Timestamp time.Time       `json:"timestamp"`
@@ -52,6 +52,18 @@ type codexPayload struct {
 	Reason     string              `json:"reason"`
 	Info       *tokenuse.CodexInfo `json:"info"`        // token_count
 	RateLimits *codexRateLimits    `json:"rate_limits"` // token_count: the account's limits as the last response gave them
+	// thread_settings_applied: the settings the thread runs its next turn with, written when a turn starts and when they
+	// change during the session (the TUI's /model, thread/settings/update)
+	ThreadSettings *CodexThreadSettings `json:"thread_settings"`
+}
+
+// CodexThreadSettings is the part of a rollout's thread_settings_applied that says what the thread runs with (Codex
+// 0.169): its model, service tier, and reasoning effort, null when the model takes none (node/codex_terminal_modes.go
+// confirms a typed /model by it).
+type CodexThreadSettings struct {
+	Model           string          `json:"model"`
+	ServiceTier     json.RawMessage `json:"service_tier"`
+	ReasoningEffort *string         `json:"reasoning_effort"`
 }
 
 // codexRateLimits is a token_count's rate_limits (node/usagewindows.go reads the same for the usage windows).
@@ -121,9 +133,9 @@ type codexItem struct {
 		} `json:"content"`
 		IsError bool `json:"isError"`
 	} `json:"result"`
-	Error json.RawMessage `json:"error"`
-	// ImageView
-	Path string `json:"path"`
+	Error     json.RawMessage `json:"error"`
+	Path      string          `json:"path"`      // ImageView
+	SavedPath string          `json:"savedPath"` // Extension (image_gen.generation)
 	// Extension (kind web.search): what was searched or opened, and what came back
 	Kind   string `json:"kind"`
 	Query  string `json:"query"`
@@ -149,6 +161,40 @@ type codexItem struct {
 	ReceiverThreadIDs []string        `json:"receiver_thread_ids"`
 	ReceiverAgents    json.RawMessage `json:"receiver_agents"`
 	AgentsStates      json.RawMessage `json:"agents_states"`
+}
+
+type codexChatItem struct {
+	codexItem
+}
+
+func (it *codexChatItem) UnmarshalJSON(data []byte) error {
+	var typed codexItem
+	err := json.Unmarshal(data, &typed)
+	if err == nil {
+		it.codexItem = typed
+		return nil
+	}
+	var mismatch *json.UnmarshalTypeError
+	if !errors.As(err, &mismatch) || mismatch.Value != "string" || mismatch.Field != "result" {
+		return err
+	}
+	var extension struct {
+		codexItem
+		Result json.RawMessage `json:"result"`
+	}
+	if retryErr := json.Unmarshal(data, &extension); retryErr != nil {
+		return retryErr
+	}
+	if extension.Type != "Extension" || extension.Kind != "image_gen.generation" || len(extension.Result) == 0 || extension.Result[0] != '"' {
+		return err
+	}
+	it.codexItem = extension.codexItem
+	return nil
+}
+
+type codexChatPayload struct {
+	codexPayload
+	Item *codexChatItem `json:"item"`
 }
 
 // isCodexLine tells a rollout line from a Claude transcript line: only rollouts wrap everything in "payload" under a
@@ -245,8 +291,9 @@ func skipJSONSpace(line []byte, i int) int {
 // display_completions, each holding an item shaped like event_msg/item_completed's. The rest of the line (the model
 // context, up to a megabyte after a compaction) is not needed.
 type historyMutation struct {
+	TurnID             string `json:"turn_id"`
 	DisplayCompletions []struct {
-		Item *codexItem `json:"item"`
+		Item *codexChatItem `json:"item"`
 	} `json:"display_completions"`
 }
 
@@ -263,13 +310,16 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 		var out []proto.Item
 		for _, c := range h.DisplayCompletions {
 			if c.Item != nil {
-				out = append(out, codexItemLines(seq, l.Timestamp, c.Item, meta)...)
+				out = append(out, codexItemLines(seq, l.Timestamp, h.TurnID, &c.Item.codexItem, meta)...)
 			}
 		}
 		meta.codexWorked(out)
 		return meta.codexModel(out)
 	}
-	var p codexPayload
+	if l.Type == "response_item" {
+		return meta.codexPlanResponse(seq, l)
+	}
+	var p codexChatPayload
 	if json.Unmarshal(l.Payload, &p) != nil {
 		return nil
 	}
@@ -282,7 +332,7 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return nil
 	case "turn_context":
 		if p.Model != "" {
-			meta.Model, meta.ModelAt = p.Model, l.Timestamp
+			meta.observeCodexSettings(CodexThreadSettings{Model: p.Model}, l.Timestamp)
 		}
 		meta.codexTurnModel = p.Model
 		meta.PermissionMode, meta.CodexSandbox, meta.ModeAt = p.ApprovalPolicy, p.SandboxPolicy.Type, l.Timestamp
@@ -301,14 +351,47 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return proto.Item{ID: fmt.Sprintf("%s#%d", id, idx), Seq: seq, TS: l.Timestamp, Role: role, Kind: kind}
 	}
 	switch p.Type {
+	case "plan_update":
+		return meta.codexPlanEvent(seq, l.Timestamp, l.Payload)
+	case "thread_settings_applied":
+		// What the thread runs its next turn with, as soon as it changes (a /model typed mid-turn, #12572), not only at
+		// the next turn_context; the turn already running keeps its own (codexTurnModel). No effort leaves the last one,
+		// as a turn_context without one does.
+		if p.ThreadSettings == nil {
+			return nil
+		}
+		previous := meta.Model
+		meta.observeCodexSettings(*p.ThreadSettings, l.Timestamp)
+		if previous != "" && p.ThreadSettings.Model != "" && previous != meta.Model {
+			it := mk(0, "", "system", "model_change")
+			it.Text, it.Model = previous, meta.Model
+			return []proto.Item{it}
+		}
+		return nil
 	case "token_count":
 		if p.Info != nil {
-			meta.ContextTokens, meta.OutputTokens = int(p.Info.Last.Input), int(p.Info.Total.Output)
+			meta.OutputTokens = int(p.Info.Total.Output)
 			if p.Info.ModelContextWindow > 0 {
 				meta.ContextWindow = p.Info.ModelContextWindow
 			}
-			meta.codexRequest(p.Info.Total.Total, p.Info.Last)
+			newRequest := meta.codexRequest(p.Info.Total.Total, p.Info.Last)
+			tokens := int(p.Info.Last.Input)
+			if newRequest && tokens > 0 && PlausibleContext(tokens, int64(meta.ContextWindow)) {
+				meta.ContextTokens, meta.ContextCompacted = tokens, false
+				meta.ContextAt = l.Timestamp
+				meta.CodexContextTotal = p.Info.Total.Total
+			} else if p.Info.Total.Total <= 0 {
+				// Preserve older records' context, without claiming a request time.
+				meta.ContextTokens = tokens
+				meta.ContextAt, meta.CodexContextTotal = time.Time{}, 0
+			} else if !meta.ContextCompacted && meta.CodexContextTotal == 0 {
+				// A window seed can report tokens without proving a new request.
+				meta.ContextTokens = tokens
+				meta.ContextAt = time.Time{}
+			}
+
 		}
+
 		if p.RateLimits != nil { // none: the provider gave none this time, the last ones stand
 			if until, ok := p.RateLimits.fullUntil(); ok {
 				meta.codexLimitFull = until
@@ -317,17 +400,20 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 		return nil
 	case "task_started":
 		meta.TurnOpen, meta.TurnClosed = true, false
+		meta.CodexClosedTurnID = ""
 		meta.codexTurnID, meta.codexUserID, meta.codexTurnModel = p.TurnID, "", ""
 		meta.codexUsage = proto.TokenUsage{}
 		meta.clearTurnError()
-		meta.turnWorked = false
+		meta.turnWorked, meta.turnErrorCounted = false, false
 		meta.turnParts = nil
 		meta.codexSeen = nil // an item repeats only within its turn: a long rollout keeps no ids of the turns before
 		return nil
 	case "task_complete":
 		meta.endTurn(seq, l.Timestamp)
+		meta.CodexClosedTurnID = p.TurnID
 		// A turn the model service failed writes no answer: its error is here (Codex 0.166, #2185).
 		meta.clearTurnError()
+		var out []proto.Item
 		if meta.TurnError, meta.TurnErrorKind = CodexTurnError(p.Error); meta.TurnError != "" {
 			meta.TurnErrorAfterWork = meta.turnWorked
 			// A usage limit lifts when the windows the rollout last saw full reset; one that reset before this turn
@@ -335,19 +421,26 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 			if meta.TurnErrorKind == proto.TurnErrorUsageLimit && meta.codexLimitFull.After(l.Timestamp) {
 				meta.TurnErrorResetsAt = meta.codexLimitFull
 			}
+			meta.noteUpstreamTurnError(meta.TurnError, meta.TurnErrorKind, p.TurnID)
+			errItem := mk(0, "", "assistant", proto.KindText)
+			errItem.Text = formatCodexTurnError(meta.TurnError)
+			errItem.IsError = true
+			out = append(out, errItem)
+		} else if meta.turnWorked {
+			meta.resetUpstreamStreak()
 		}
-		meta.turnWorked = false
+		meta.turnWorked, meta.turnErrorCounted = false, false
 		usage := meta.codexTurnUsage()
-		ms, ok := recordedMilliseconds(p.DurationMS)
-		if !ok || strings.TrimSpace(p.TurnID) == "" || (meta.codexTurnID != "" && meta.codexTurnID != p.TurnID) {
-			return nil
+		if ms, ok := recordedMilliseconds(p.DurationMS); ok && strings.TrimSpace(p.TurnID) != "" && (meta.codexTurnID == "" || meta.codexTurnID == p.TurnID) {
+			it := mk(len(out), "", "system", "turn_duration")
+			it.TurnDuration = &proto.TurnDuration{DurationMS: ms, Source: "codex_task_complete", TurnID: p.TurnID, UserItemID: meta.codexUserID}
+			it.Usage = usage // the turn's requests, summed (item_usage.go)
+			out = append(out, it)
 		}
-		it := mk(0, "", "system", "turn_duration")
-		it.TurnDuration = &proto.TurnDuration{DurationMS: ms, Source: "codex_task_complete", TurnID: p.TurnID, UserItemID: meta.codexUserID}
-		it.Usage = usage // the turn's requests, summed (item_usage.go)
-		return []proto.Item{it}
+		return out
 	case "turn_aborted":
 		meta.endTurn(seq, l.Timestamp)
+		meta.CodexClosedTurnID = p.TurnID
 		meta.clearTurnError() // stopped by the user: no failure
 		meta.turnWorked = false
 		it := mk(0, "", "system", proto.KindNotice)
@@ -357,7 +450,7 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 	case "thread_goal_updated":
 		return meta.codexGoalUpdated(p.Goal, l.Timestamp, func() proto.Item { return mk(0, "", "system", proto.KindNotice) })
 	case "context_compacted", "compacted":
-		meta.ContextTokens, meta.ContextCompacted = 0, true
+		meta.ContextTokens, meta.ContextCompacted, meta.ContextAt = 0, true, time.Time{}
 		meta.ContextStats.ResetCompacted()
 		return nil
 	case "item_completed":
@@ -367,9 +460,32 @@ func parseCodexLine(seq int, line []byte, meta *Meta) []proto.Item {
 	if p.Item == nil {
 		return nil
 	}
-	out := codexItemLines(seq, l.Timestamp, p.Item, meta)
+	out := codexItemLines(seq, l.Timestamp, p.TurnID, &p.Item.codexItem, meta)
 	meta.codexWorked(out)
 	return meta.codexModel(out)
+}
+
+// formatCodexTurnError ensures Codex task_complete failures parse cleanly in client APIErrorCard renderers
+// without duplicating existing API error prefixes that parseAPIError already recognizes.
+func formatCodexTurnError(msg string) string {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" {
+		return ""
+	}
+	if hasAPIErrorCardPrefix(trimmed) {
+		return trimmed
+	}
+	return "API Error: " + trimmed
+}
+
+func hasAPIErrorCardPrefix(trimmed string) bool {
+	if strings.HasPrefix(trimmed, "API Error:") || strings.HasPrefix(trimmed, APIErrorPrefix) {
+		return true
+	}
+	const sealedPrefix = "this conversation was compacted natively by "
+	return len(trimmed) >= len(sealedPrefix) &&
+		strings.EqualFold(trimmed[:len(sealedPrefix)], sealedPrefix) &&
+		proto.UnrecoverableTurnErrorCode(trimmed) != ""
 }
 
 // codexModel marks the agent's items with the model of the turn they came in (Item.Model): none before the turn's
@@ -392,13 +508,27 @@ func (m *Meta) codexWorked(items []proto.Item) {
 	for _, it := range items {
 		if it.Role == "assistant" {
 			m.turnWorked = true
+			m.resetUpstreamStreak()
 			return
 		}
 	}
 }
 
 // codexItemLines maps one finished item (UserMessage, AgentMessage, CommandExecution…) to chat items, once per id.
-func codexItemLines(seq int, ts time.Time, it *codexItem, meta *Meta) []proto.Item {
+func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *Meta) (items []proto.Item) {
+	// A command can finish after its turn, with no new prompt or reply. Keep
+	// the chat items, but do not move the time used for unseen and triage.
+	// Older rollouts can omit the next start marker; a different turn id is
+	// evidence that its command belongs to a new exchange instead.
+	lateCommand := it.Type == "CommandExecution" && meta.TurnClosed &&
+		(turnID == "" || meta.CodexClosedTurnID == "" || turnID == meta.CodexClosedTurnID)
+	if !lateCommand {
+		defer func() {
+			for _, item := range items {
+				meta.observeActivity(item)
+			}
+		}()
+	}
 	if it.Type == "CommandExecution" { // its call and result can be on two lines (backgrounded, then its end)
 		return codexCommandLines(seq, ts, it, meta)
 	}
@@ -419,6 +549,11 @@ func codexItemLines(seq int, ts time.Time, it *codexItem, meta *Meta) []proto.It
 	}
 	switch it.Type {
 	case "UserMessage":
+		sameTurn := turnID == "" || meta.codexTurnID == "" || turnID == meta.codexTurnID
+		if !sameTurn && meta.TurnOpen {
+			meta.codexTurnID, meta.codexUserID = turnID, ""
+		}
+		midTurn := meta.TurnOpen && meta.codexUserID != "" && sameTurn
 		var parts, images []string
 		for _, c := range it.Content {
 			switch {
@@ -435,14 +570,22 @@ func codexItemLines(seq int, ts time.Time, it *codexItem, meta *Meta) []proto.It
 				u := mk(0, it.ID, "user", proto.KindText)
 				u.Source = &proto.MessageSource{Kind: proto.SourceScheduledTask}
 				u.Text = clip(prompt)
+				u.Queued = midTurn
 				if meta.codexUserID == "" {
 					meta.codexUserID = u.ID
 				}
 				return []proto.Item{u}
 			}
 		}
+		var quoted []proto.QuestionReply
+		visibleParts := 0
 		for i := range parts {
-			parts[i] = codexUserText(parts[i])
+			text, replies := codexUserPart(parts[i])
+			parts[i] = text
+			if text != "" {
+				visibleParts++
+				quoted = replies
+			}
 		}
 		text := strings.TrimSpace(strings.Join(parts, "\n"))
 		items, paseo := paseoInput(func(n int, role, kind string) proto.Item { return mk(n, it.ID, role, kind) }, 0, text)
@@ -450,6 +593,13 @@ func codexItemLines(seq int, ts time.Time, it *codexItem, meta *Meta) []proto.It
 			meta.observeUserText(text, false)
 			if len(images) > 0 {
 				meta.ContextStats.ConversationBytes += int64(len(images)) * imageTokenBytesEstimate
+			}
+			if midTurn {
+				for i := range items {
+					if items[i].Role == "user" {
+						items[i].Queued = true
+					}
+				}
 			}
 			if meta.codexUserID == "" && len(items) > 0 { // it started the turn: its notices woke the agent
 				markWake(items)
@@ -469,7 +619,11 @@ func codexItemLines(seq int, ts time.Time, it *codexItem, meta *Meta) []proto.It
 			meta.ContextStats.ConversationBytes += int64(len(images)) * imageTokenBytesEstimate
 		}
 		u := mk(0, it.ID, "user", proto.KindText)
-		u.Text = clip(fullText)
+		u.Queued = midTurn
+		clipUserText(&u, fullText)
+		if visibleParts == 1 {
+			u.QuestionReplies = quoted
+		}
 		if meta.codexUserID == "" {
 			meta.codexUserID = u.ID
 		}
@@ -492,7 +646,7 @@ func codexItemLines(seq int, ts time.Time, it *codexItem, meta *Meta) []proto.It
 			return nil
 		}
 		// AgentMessage is what Codex said, including narration between tool calls; only Reasoning is thinking.
-		if t := withoutBotmuxSentinel(text); t != "" {
+		if t := WithoutBotmuxSentinel(text); t != "" {
 			meta.LastText = t
 			meta.turnSaid(t)
 		}
@@ -584,10 +738,13 @@ func codexItemLines(seq int, ts time.Time, it *codexItem, meta *Meta) []proto.It
 		}
 		return items
 	case "ImageView":
-		input, _ := json.Marshal(map[string]string{"file_path": strings.TrimPrefix(it.Path, "file://")})
-		return codexTool(meta, mk, it.ID, "Read", input, "", false)
+		return codexImageRead(meta, mk, it.ID, it.Path)
 	case "Extension":
 		switch it.Kind {
+		case "image_gen.generation":
+			if it.Status == "completed" && it.SavedPath != "" {
+				return codexImageRead(meta, mk, it.ID, it.SavedPath)
+			}
 		case "web.search":
 			return codexWebSearch(meta, mk, it)
 		case "clock.sleep":
@@ -602,7 +759,7 @@ func codexItemLines(seq int, ts time.Time, it *codexItem, meta *Meta) []proto.It
 		return codexCollabCall(meta, mk, it)
 	case "ContextCompaction":
 		meta.Compactions++
-		meta.ContextTokens, meta.ContextCompacted = 0, true
+		meta.ContextTokens, meta.ContextCompacted, meta.ContextAt = 0, true, time.Time{}
 		meta.ContextStats.ResetCompacted()
 		n := mk(0, it.ID, "system", proto.KindNotice)
 		n.Text = CompactedNotice
@@ -614,6 +771,11 @@ func codexItemLines(seq int, ts time.Time, it *codexItem, meta *Meta) []proto.It
 	n := mk(0, it.ID, "system", proto.KindNotice)
 	n.Text = "Codex 事件：" + it.Type + "（完整记录在原会话中）"
 	return []proto.Item{n}
+}
+
+func codexImageRead(meta *Meta, mk func(int, string, string, string) proto.Item, id, path string) []proto.Item {
+	input, _ := json.Marshal(map[string]string{"file_path": strings.TrimPrefix(path, "file://")})
+	return codexTool(meta, mk, id, "Read", input, "", false)
 }
 
 // codexPendingKept bounds the backgrounded command ids a Meta keeps: a rollout that starts commands and never records
@@ -761,29 +923,37 @@ func attachImages(items []proto.Item, images []string) bool {
 	return false
 }
 
-// codexUserText cleans what Codex records as the user's message: ambient context (and Persona's) goes, and the answer to a question
-// Codex asked (request_user_input, stored as JSON) reads as the answer itself ("question: answer", with a full-width colon, when several).
-func codexUserText(s string) string {
+// codexUserPart keeps the legacy plain answer for all clients. Only a standalone reply
+// envelope supplies a quoted question: prose quoting the same XML is not a reply.
+func codexUserPart(s string) (string, []proto.QuestionReply) {
 	s = StripInterject(s)
-	s = legacyLarkAgent(strings.TrimSpace(ContextRe.ReplaceAllString(dropTagged(ViewErrorsRe, "<persona-view-errors", codexAmbientRe.ReplaceAllString(s, "")), "")))
-	return strings.TrimSpace(CodexReplyRe.ReplaceAllStringFunc(s, func(block string) string {
-		var replies []struct {
-			Question string `json:"question"`
-			Answer   string `json:"answer"`
-		}
-		m := CodexReplyRe.FindStringSubmatch(block)
-		if json.Unmarshal([]byte(m[1]), &replies) != nil || len(replies) == 0 {
+	s = codexAmbientRe.ReplaceAllString(s, "")
+	s = dropTagged(ViewErrorsRe, "<persona-view-errors", s)
+	s = strings.TrimSpace(legacyLarkAgent(strings.TrimSpace(StripSnapshot(s))))
+	var quotes []proto.QuestionReply
+	text := CodexReplyRe.ReplaceAllStringFunc(s, func(block string) string {
+		replies := codexReplies(CodexReplyRe.FindStringSubmatch(block)[1])
+		if len(replies) == 0 {
 			return block
 		}
 		if len(replies) == 1 {
+			q := strings.TrimSpace(replies[0].Question)
+			if block == s && q != "" {
+				quotes = []proto.QuestionReply{{Question: q}}
+			}
 			return replies[0].Answer
 		}
-		var lines []string
+		lines := make([]string, 0, len(replies))
 		for _, r := range replies {
-			lines = append(lines, strings.TrimSpace(r.Question)+"："+r.Answer)
+			q := strings.TrimSpace(r.Question)
+			lines = append(lines, q+"："+r.Answer)
+			if block == s {
+				quotes = append(quotes, proto.QuestionReply{Question: q, Answer: r.Answer})
+			}
 		}
 		return strings.Join(lines, "\n")
-	}))
+	})
+	return strings.TrimSpace(text), quotes
 }
 
 // codexWebSearch shows a web search (or a page it opened) the way Claude's WebSearch / WebFetch calls look: the query or

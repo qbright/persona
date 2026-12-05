@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -8,9 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -51,7 +53,7 @@ func TestRuntimeTaskPlanDeliversCompletionToCompatibleSupervisor(t *testing.T) {
 				return slices.ContainsFunc(f.sends, func(p map[string]any) bool {
 					text, _ := p["text"].(string)
 					return p["session_id"] == reviewer && strings.Contains(text, report) &&
-						p["supervision_instructions"] == prompts.RenderSupervisionInstructions()
+						p["supervision_instructions"] == mustSupervisionRole(t, supervisionrole.RoleMain())
 				})
 			})
 			if f.sentTo(side.SessionID) != 0 || s.queuedFor(side.SessionID) != 0 {
@@ -85,12 +87,13 @@ func TestRuntimeScheduledLeaderAcceptsOwnerFollowUp(t *testing.T) {
 	}
 }
 
-func TestRuntimeTaskPlanWithoutCompatibleReviewerStaysOpen(t *testing.T) {
+func TestRuntimeTaskPlanReportsMissingReviewerAndRetries(t *testing.T) {
 	ctx := context.Background()
 	s, f := newQuietService(t)
 	side := proto.Session{SessionID: "runtime-side", MachineID: "server", Assistant: true, SourceKind: proto.SourceRuntime}
 	main := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, SourceKind: proto.SourceRuntime}
 	f.setSessions("server", main, side)
+	f.setItems(proto.Item{ID: "check-build", Seq: 1, TS: time.Now().UTC(), Role: "user", Kind: proto.KindText, Text: "Check the build."})
 	_, err := s.toolTaskPlan(ctx, side.SessionID, json.RawMessage(runtimePlan))
 	if invalid, ok := err.(planInvalid); !ok || !strings.Contains(i18n.Localize(invalid.error, i18n.En), "Claude Code or Codex") {
 		t.Fatalf("dispatch without a reviewer = %v", err)
@@ -98,22 +101,21 @@ func TestRuntimeTaskPlanWithoutCompatibleReviewerStaysOpen(t *testing.T) {
 	if todoCount(s) != 0 {
 		t.Fatal("a task started without a reviewer")
 	}
-	s.tasks.mu.Lock()
-	var planID string
-	for id, plan := range s.tasks.plans {
-		if plan.Conversation == side.SessionID && plan.State == planOpen {
-			planID = id
-		}
+	items, err := s.rawFeed(ctx, side.SessionID, time.Time{})
+	if err != nil || len(items) != 1 || items[0].Kind != feedPlan {
+		t.Fatalf("expected one plan failure card: %+v, %v", items, err)
 	}
-	s.tasks.mu.Unlock()
-	if planID == "" {
-		t.Fatal("the plan did not remain open")
+	failed := dispatchedCardPlan(t, items[0])
+	wantReason := i18n.T(s.lang(ctx), "assistant-conversations.supervision_reviewer_required")
+	if failed.State != planStarted || failed.Start != nil || len(failed.Tasks) != 1 ||
+		failed.Tasks[0].TodoID != "" || failed.Tasks[0].Error != wantReason {
+		t.Fatalf("missing reviewer did not settle the automatic attempt: %+v", failed)
 	}
 	main.SourceKind, main.Agent = "", "claude"
 	f.setSessions("server", main, side)
-	started, err := s.startPlan(ctx, planID, nil, false)
-	if err != nil || started.State != planStarted {
-		t.Fatalf("retry with compatible reviewer = %+v, %v", started, err)
+	started, err := s.toolTaskPlan(ctx, side.SessionID, json.RawMessage(runtimePlan))
+	if err != nil || planID(t, started) != failed.ID {
+		t.Fatalf("retry with compatible reviewer = %q, %v", started, err)
 	}
 	waitFor(t, "the retried plan's worker", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	if task := onlyTodo(s); task.Supervision == nil || task.Supervision.Supervisor != main.SessionID {
@@ -236,8 +238,10 @@ func TestRuntimeSupervisedStockTaskGoesToOwnSupervisor(t *testing.T) {
 					t.Fatal(err)
 				}
 				reviewer := persona.SessionID
+				reviewerRole := supervisionrole.RoleMain()
 				if !useMain {
 					reviewer = background.SessionID
+					reviewerRole = supervisionrole.RoleBackground()
 				}
 				if delivery == "queued" {
 					f.setSessions("server", persona, background, func() proto.Session { w := side; w.Status = proto.StatusWorking; return w }())
@@ -253,7 +257,7 @@ func TestRuntimeSupervisedStockTaskGoesToOwnSupervisor(t *testing.T) {
 					return slices.ContainsFunc(f.sends, func(p map[string]any) bool {
 						text, _ := p["text"].(string)
 						return p["session_id"] == reviewer && strings.Contains(text, report) &&
-							p["supervision_instructions"] == prompts.RenderSupervisionInstructions()
+							p["supervision_instructions"] == mustSupervisionRole(t, reviewerRole)
 					})
 				})
 				if f.sentTo(side.SessionID) != 0 || s.queuedFor(side.SessionID) != 0 {
@@ -402,7 +406,7 @@ func TestCapableRuntimeSideChatSurvivesRehome(t *testing.T) {
 	}
 	waitFor(t, "the worker to link before rehome", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	task := onlyTodo(s)
-	s.rehomeSupervisedTodos(ctx)
+	s.backfillPlanSupervisors(ctx)
 	if got := todoNow(s, task.ID).Supervision; got == nil || got.Supervisor != side.SessionID {
 		t.Fatalf("rehome rewrote the explicit capable-runtime topology: %+v", got)
 	}
@@ -461,7 +465,7 @@ func TestCapableRuntimeSideChatSupervisesOwnTasks(t *testing.T) {
 		return slices.ContainsFunc(f.sends, func(p map[string]any) bool {
 			text, _ := p["text"].(string)
 			return p["session_id"] == side.SessionID && strings.Contains(text, report) &&
-				p["supervision_instructions"] == prompts.RenderSupervisionInstructions()
+				p["supervision_instructions"] == mustSupervisionRole(t, supervisionrole.RoleSide())
 		})
 	})
 	if _, err := runJSON(t, s, side.SessionID, "task_review", map[string]any{
@@ -509,12 +513,12 @@ func TestCapableRuntimeLeaderAndBackgroundSupervisor(t *testing.T) {
 		t.Fatal("non-capable runtime background supervisor was treated as valid")
 	}
 	// Main keeps its policy for new main-supervised work (#5732); background and leader receive their own policies too.
-	if got := mustSupervisionInstructions(t, s, ctx, "server", main.SessionID); got != prompts.RenderSupervisionInstructions() {
-		t.Fatalf("main chat lost its supervision policy (%d bytes)", len(got))
-	}
-	for _, id := range []string{bg.SessionID, lead.SessionID} {
-		if got := mustSupervisionInstructions(t, s, ctx, "server", id); got != prompts.RenderSupervisionInstructions() {
-			t.Fatalf("%s did not receive supervision policy", id)
+	// Use real owner dispatches: a policy-only lookup cannot manufacture a compact baseline the node has not accepted.
+	for id, role := range map[string]supervisionrole.Role{
+		main.SessionID: supervisionrole.RoleMain(), bg.SessionID: supervisionrole.RoleBackground(), lead.SessionID: supervisionrole.RoleLeader(),
+	} {
+		if got := dispatchedPolicy(t, s, id); got != mustSupervisionRole(t, role) {
+			t.Fatalf("%s did not receive its %s supervision policy", id, supervisionRoleWord(role))
 		}
 	}
 	// Leader task stays with the capable leader; background supervisor does not usurp it.

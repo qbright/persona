@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 import argparse
+import concurrent.futures
 import collections
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/test"))
-import go_partitions  # noqa: E402  (internal/node's and internal/assistant's partitions, shared with the release build)
+import go_partitions  # noqa: E402  (the partitioned packages' split, shared with the release build)
 SHARDS = ("node", "managers", "other")
+# scripts/ci/affected.sh: the packages a change affects (--packages-file), not a fixed shard.
+AFFECTED = "affected"
 
 
 def shard_for(package):
-    for name in ("node", "hub", "voice", "assistant"):
+    # modules/voice: the voice module (#13431), in the managers shard as internal/voice was.
+    for name in ("node", "hub", "voice", "modules/voice", "assistant"):
         suffix = "/internal/" + name
         if package.endswith(suffix) or suffix + "/" in package:
             return "node" if name == "node" else "managers"
@@ -27,23 +33,72 @@ def select_packages(packages, shard):
     return [package for package in packages if shard_for(package) == shard]
 
 
-def commands(packages, shard, database_file, partitions=None):
-    """The go test processes a shard runs at once: one for its other packages, and one more per partition of each
-    partitioned package it has (go_partitions: internal/node in the node shard, internal/assistant in the managers
-    shard; the same split as the release build). partitions maps such a package to its -run patterns. Each process
-    keeps -p and -timeout."""
-    workers = {"node": 1, "managers": 3, "other": 2}[shard]
-    prefix = [sys.executable, str(ROOT / "scripts/test/server_test_env.py"), "--database-file", database_file,
-              "--", "go", "test", "-json", "-p", str(workers), "-count=1", "-timeout=10m"]
+def server_test_env(database_file):
+    """The server_test_env.py wrapper shared by partition listing and partition go test runs so both use the exact
+    same cleaned environment and GOFLAGS (including -trimpath) and share GOCACHE (#14633)."""
+    return [sys.executable, str(ROOT / "scripts/test/server_test_env.py"), "--database-file", database_file, "--"]
+
+
+def list_patterns(package, database_file, race=False):
+    """List one partitioned package's tests through server_test_env.py so GOCACHE is warmed with the matching build
+    action ID before the shard fans out its partition workers."""
+    flags = ("-race",) if race else ()
+    return go_partitions.list_patterns(ROOT / "server", package, prefix=server_test_env(database_file), flags=flags)
+
+
+def warm_packages(packages, shard, database_file, race=False):
+    """Pre-compile a large non-partitioned package set with go test -list ^$ through server_test_env.py so
+    cold-GOCACHE runs do not duplicate dependency builds or thrash parallel compilers across concurrent rest batches."""
+    workers = {"node": 1, "managers": 3, "other": 4, AFFECTED: 3}[shard]
+    race_flags = ["-race"] if race else []
+    subprocess.run(
+        server_test_env(database_file) + ["go", "test", *race_flags, "-p", str(workers), "-list", "^$", *packages],
+        cwd=ROOT / "server", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=600,
+    )
+
+
+def go_test(shard, database_file, race=False):
+    """The go test command line a shard's processes start with, before their packages."""
+    workers = {"node": 1, "managers": 3, "other": 4, AFFECTED: 3}[shard]
+    command = [sys.executable, str(ROOT / "scripts/test/server_test_env.py"), "--database-file", database_file,
+               "--", "go", "test", "-json", "-p", str(workers), "-count=1", "-timeout=10m"]
+    if race:
+        command.append("-race")
+    return command
+
+
+REST_BATCHES = 4
+REST_BATCH_MIN = 24
+
+
+def rest_batches(packages):
+    """Split a large non-partitioned package list round-robin so slow rest packages run across concurrent go test
+    processes instead of serializing behind one -p queue."""
+    if not packages:
+        return []
+    if len(packages) < REST_BATCH_MIN:
+        return [packages]
+    return [packages[i::REST_BATCHES] for i in range(REST_BATCHES)]
+
+
+def commands(packages, shard, database_file, partitions=None, race=False):
+    """The go test processes a shard runs at once: one or more batches for its other packages, and one more per
+    partition of each partitioned package it has (go_partitions: internal/node in the node shard, internal/assistant
+    and internal/hub in the managers shard, internal/devices, internal/extmgr and internal/db in the other shard; the
+    same split as the release build). partitions maps such a package to its -run patterns. Each process keeps -p and
+    -timeout."""
+    prefix = go_test(shard, database_file, race=race)
     rest, parts = go_partitions.split(packages)
     if not parts:
-        return [prefix + packages]
+        return [prefix + batch for batch in rest_batches(packages)]
     partitions = partitions or {}
     for package in parts:
         if not partitions.get(package):
             raise ValueError(f"{package} needs its partitions")
-    return ([prefix + rest] if rest else []) + [prefix + ["-run", pattern, package]
-                                                 for package in parts for pattern in partitions[package]]
+    return [prefix + batch for batch in rest_batches(rest)] + [
+        prefix + ["-run", pattern, package]
+        for package in parts for pattern in partitions[package]
+    ]
 
 
 class Results:
@@ -124,53 +179,134 @@ class Results:
         return lines
 
 
+def guard_lists(check_fast=ROOT / "scripts/test/check-fast.sh"):
+    """check-fast's repo-wide guards (#12842): the packages that run whole and (packages, -run pattern) for the guard
+    tests of the others. One list for both, read from check-fast.sh, which scripts/test/test_check_fast_guards.py
+    keeps in step with the tests. Only read: nothing here runs check-fast or takes a heavy-build slot, so there is no
+    PERSONA_HEAVY_SLOTS=0 to set."""
+    text = check_fast.read_text()
+
+    def array(name):
+        body = re.search(name + r"=\(([^)]*)\)", text).group(1)
+        return [word for word in body.split() if word.startswith("./")]
+    pattern = "".join(re.findall(r"'([^']*)'", re.search(r"GO_GUARD_TESTS=((?:'[^']*'\\?\n?)+)", text).group(1)))
+    return array("GO_GUARD_PKGS"), array("GO_GUARD_TEST_PKGS"), pattern
+
+
+def affected_commands(packages, database_file, partitions, guards, race=False):
+    """affected.sh's go test processes: the affected packages as commands() runs a shard, then the guard packages
+    that are not among them, whole, and the guard tests of the guard test packages that are not."""
+    runs = commands(packages, AFFECTED, database_file, partitions, race=race) if packages else []
+    if guards:
+        whole, tested, pattern = guard_lists()
+        prefix = go_test(AFFECTED, database_file, race=race)
+        listed = set(packages)
+        module = "github.com/nwverse/persona/server/"
+        whole = [p for p in whole if module + p[2:] not in listed]
+        tested = [p for p in tested if module + p[2:] not in listed]
+        runs += [prefix + whole] if whole else []
+        runs += [prefix + ["-run", pattern] + tested] if tested else []
+    return runs
+
+
+def run_commands(runs, results, max_procs=0):
+    """Execute go test command lines, streaming JSON events into results. max_procs=0 runs all commands at once; a
+    positive value caps concurrent go test processes (useful for high-partition -race runs on shared hosts)."""
+    if not runs:
+        return 0
+    lock = threading.Lock()
+    active = set()
+    popen_kwargs = {"cwd": ROOT / "server", "stdout": subprocess.PIPE, "text": True}
+    if os.name == "posix":
+        # Detach any controlling TTY so interactive subshell tests (internal/node) never stall on SIGTTIN.
+        popen_kwargs["start_new_session"] = True
+
+    def execute(item):
+        index, command = item
+        process = subprocess.Popen(command, **popen_kwargs)
+        with lock:
+            active.add(process)
+        try:
+            for line in process.stdout:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    with lock:
+                        print(line, end="", flush=True)
+                    continue
+                with lock:
+                    text = results.take(event, index)
+                    if text is not None:
+                        print(text, end="", flush=True)
+            return process.wait()
+        finally:
+            process.stdout.close()
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+            with lock:
+                active.discard(process)
+
+    workers = len(runs) if max_procs <= 0 else min(max_procs, len(runs))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            codes = list(pool.map(execute, enumerate(runs)))
+        return next((code for code in codes if code), 0)
+    finally:
+        with lock:
+            remaining = list(active)
+        for process in remaining:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("shard", choices=SHARDS)
+    parser.add_argument("shard", choices=SHARDS + (AFFECTED,))
     parser.add_argument("--database-file", required=True)
+    parser.add_argument("--packages-file", help="affected: the import paths to test, one per line")
+    parser.add_argument("--guards", action="store_true", help="affected: also run check-fast's repo-wide guards")
+    parser.add_argument("--race", action="store_true",
+                        help="run go test with -race on the command line (never via GOFLAGS) and auto-scale partitions")
+    parser.add_argument("--max-procs", type=int, default=0,
+                        help="cap concurrent go test processes (0: run all shard processes at once)")
     args = parser.parse_args()
-    listed = subprocess.check_output(["go", "list", "./..."], cwd=ROOT / "server", text=True, timeout=120)
-    packages = select_packages(listed.splitlines(), args.shard)
-    if not packages:
+    if args.max_procs < 0:
+        parser.error("--max-procs must be >= 0")
+    if args.shard == AFFECTED:
+        if not args.packages_file:
+            parser.error("affected needs --packages-file")
+        packages = [line.strip() for line in Path(args.packages_file).read_text().splitlines() if line.strip()]
+        if not packages and not args.guards:
+            print("Server affected: no Go package to test", flush=True)
+            return 0
+    else:
+        listed = subprocess.check_output(["go", "list", "./..."], cwd=ROOT / "server", text=True, timeout=120)
+        packages = select_packages(listed.splitlines(), args.shard)
+    if not packages and args.shard != AFFECTED:
         parser.error(f"No packages in server shard {args.shard}")
+    rest, listed = go_partitions.split(packages)
+    if len(rest) >= REST_BATCH_MIN:
+        warm_packages(packages, args.shard, args.database_file, race=args.race)
     try:
-        partitions = {package: go_partitions.list_patterns(ROOT / "server", package)
-                      for package in go_partitions.split(packages)[1]}
+        # Listing compiles each partitioned package's tests; after a change most of them compile from scratch, so they
+        # are listed at once rather than one after another (an affected run reaching five of them: 161 s in turn, 113 s
+        # at once, on a busy CI machine).
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(listed), 1)) as pool:
+            patterns = list(pool.map(lambda package: list_patterns(package, args.database_file, race=args.race), listed))
+        partitions = dict(zip(listed, patterns))
     except subprocess.CalledProcessError as error:
         # Listing a partitioned package's tests compiles it; a compile error ends the shard here, before any test.
         print(f"Server shard {args.shard}: could not list the tests of a partitioned package "
               f"(go test -list exit {error.returncode}); its build errors are printed above.", flush=True)
         return error.returncode or 1
-    runs = commands(packages, args.shard, args.database_file, partitions)
-    results, lock = Results(), threading.Lock()
-
-    def follow(index, process):
-        for line in process.stdout:
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                with lock:
-                    print(line, end="", flush=True)
-                continue
-            with lock:
-                text = results.take(event, index)
-                if text is not None:
-                    print(text, end="", flush=True)
-
-    processes = [subprocess.Popen(command, cwd=ROOT / "server", stdout=subprocess.PIPE, text=True) for command in runs]
-    readers = [threading.Thread(target=follow, args=(index, process)) for index, process in enumerate(processes)]
-    try:
-        for reader in readers:
-            reader.start()
-        for reader in readers:
-            reader.join()
-        status = next((code for code in [process.wait() for process in processes] if code), 0)
-    finally:
-        for process in processes:
-            process.stdout.close()
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=10)
+    if args.shard == AFFECTED:
+        runs = affected_commands(packages, args.database_file, partitions, args.guards, race=args.race)
+    else:
+        runs = commands(packages, args.shard, args.database_file, partitions, race=args.race)
+    results = Results()
+    status = run_commands(runs, results, max_procs=args.max_procs)
     print("\n".join(results.report(args.shard, len(packages), len(runs), status)))
     return status
 

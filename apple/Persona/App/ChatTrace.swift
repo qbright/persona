@@ -107,15 +107,10 @@ final class ChatTrace {
         case .placeMap: "map"
         case .day: "day"
         case .viewed(_, let images): "viewed\(images.count)"
+        case .turnChanges(_, let changes): "changes\(changes.files.count)"
+        case .toolViews(_, let views): "toolViews\(views.count)"
         case .modeChange(_, let c): "mode:\(c.kind)"
         case .modelChange: "model"
-        }
-    }
-
-    private static func seqOf(_ row: ChatRow) -> String {
-        switch row {
-        case .user(let i), .assistant(let i), .thinking(let i), .notice(let i), .image(let i), .recap(let i): "\(i.seq)"
-        case .tools: "tools"
         }
     }
 

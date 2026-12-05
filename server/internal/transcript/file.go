@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -38,9 +39,11 @@ type File struct {
 	refs map[int]lineRef
 	// A big file opened cold is parsed from a window at its end (window.go): lines 1..base are not parsed yet, win
 	// says where they are, and meta covers only the parsed lines (partialMeta) until Meta works it out for the file.
-	base        int
-	win         *window
-	partialMeta bool
+	base           int
+	win            *window
+	partialMeta    bool
+	coldInputs     *coldInputStructure
+	coldHighlights *coldHighlightStructure
 }
 
 type lineRef struct {
@@ -83,9 +86,9 @@ func (f *File) history() string {
 	if f.lines == 0 {
 		return "" // nothing read yet: no identity to compare
 	}
-	version := ""
+	version := ".items2" // Re-read Codex pages whose user replies omitted the quoted question.
 	if !f.meta.Codex {
-		version = ".items3" // Model-only interjection items are removed; reload older client history.
+		version = ".items6" // Reload Claude folds whose latest command description was omitted.
 	}
 	return fmt.Sprintf("%x.%08x.%d", f.ino, f.firstHash, f.gen) + version + f.branchToken()
 }
@@ -126,6 +129,8 @@ func (f *File) refreshSpan(strict bool) ([]proto.Item, Span, error) {
 	}
 	f.offset, f.lines, f.partial, f.items, f.refs, f.meta = 0, 0, nil, nil, nil, Meta{Sidechain: f.meta.Sidechain}
 	f.base, f.win, f.partialMeta, f.firstHash = 0, nil, false, 0
+	f.coldInputs = nil
+	f.coldHighlights = nil
 	f.tree = &branchTree{manual: manual, marked: f.tree.marked}
 	f.gen++
 	return f.refresh(strict)
@@ -154,7 +159,7 @@ func (f *File) Changed() bool {
 	if revoked {
 		return true
 	}
-	st, err := os.Stat(path)
+	st, err := statTranscript(path)
 	return err != nil || !unchanged(st, offset, ino)
 }
 
@@ -165,8 +170,9 @@ func unchanged(st os.FileInfo, offset int64, ino uint64) bool {
 
 func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 	// A file with nothing new is the common case of a watched session at rest (a refresh four times a second): a stat
-	// says so, without the open, fstat and close below. A stat that fails goes on to the open, which reports it.
-	if st, err := os.Stat(f.Path); strict {
+	// says so without parsing. Windows also reads the file index through a metadata handle. A failed stat goes on
+	// to the open, which reports it, unless an export requires a readable regular file immediately.
+	if st, err := statTranscript(f.Path); strict {
 		if err != nil {
 			return nil, Span{}, err
 		}
@@ -176,12 +182,12 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 	} else if err == nil && unchanged(st, f.offset, f.ino) {
 		return nil, Span{f.history(), f.lines, f.lines}, nil
 	}
-	fh, err := os.Open(f.Path)
+	fh, err := openTranscript(f.Path)
 	if err != nil {
 		return nil, Span{}, err
 	}
 	defer fh.Close()
-	st, err := fh.Stat()
+	st, err := statOpenedTranscript(fh)
 	if err != nil {
 		return nil, Span{}, err
 	}
@@ -193,6 +199,8 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 	if edited || st.Size() < f.offset || (f.ino != 0 && ino != 0 && ino != f.ino) { // rewritten or replaced: start over
 		f.offset, f.lines, f.partial, f.items, f.refs, f.meta, f.tree = 0, 0, nil, nil, nil, Meta{Sidechain: f.meta.Sidechain}, nil
 		f.base, f.win, f.partialMeta = 0, nil, false
+		f.coldInputs = nil
+		f.coldHighlights = nil
 		f.firstHash = 0
 		f.readMtime = time.Time{}
 		f.gen++
@@ -205,7 +213,7 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 	}
 	if f.offset == 0 && st.Size() > 2*windowBytes {
 		// A big file read cold: its end only (the batch continues from the lines not parsed).
-		fresh, ok, err := f.openWindow(fh, st.Size())
+		fresh, ok, err := f.openWindow(fh, st, strict)
 		if err != nil {
 			return nil, Span{}, err
 		}
@@ -280,11 +288,7 @@ func (f *File) before(beforeSeq int) int {
 	if beforeSeq <= 0 {
 		return len(f.items)
 	}
-	end := 0
-	for end < len(f.items) && f.items[end].Seq < beforeSeq {
-		end++
-	}
-	return end
+	return sort.Search(len(f.items), func(i int) bool { return f.items[i].Seq >= beforeSeq })
 }
 
 // pageSpan is the span of items[start:end] counted back from beforeSeq. Callers hold f.mu.
@@ -356,6 +360,7 @@ func (f *File) Full(id string) (proto.Item, error) {
 	if !found { // an item in lines not parsed yet: parse back to it (window.go)
 		it, found, err = f.findOlder(id)
 	}
+	path := f.Path
 	ref, reread := f.refs[it.Seq]
 	scratch := Meta{Sidechain: f.meta.Sidechain, Codex: f.meta.Codex,
 		agentCalls: maps.Clone(f.meta.agentCalls), taskCalls: maps.Clone(f.meta.taskCalls)}
@@ -375,7 +380,7 @@ func (f *File) Full(id string) (proto.Item, error) {
 		}
 		return it, nil
 	}
-	parsed, err := f.reparse(it.Seq, ref, &scratch)
+	parsed, err := f.reparse(path, it.Seq, ref, &scratch)
 	if it.SourceFingerprint != "" && err != nil && !errors.Is(err, io.EOF) {
 		return it, err
 	}
@@ -387,6 +392,7 @@ func (f *File) Full(id string) (proto.Item, error) {
 		return it, fmt.Errorf("item %s: line %d of the transcript changed, reload the chat", id, it.Seq)
 	}
 	it.Text, it.FullSize, it.Image = full.Text, 0, full.Image
+	it.QuestionReplies, it.QuestionRepliesCut = full.QuestionReplies, false
 	return it, nil
 }
 
@@ -409,6 +415,7 @@ func (f *File) WithImages(items []proto.Item) []proto.Item {
 			continue
 		}
 		f.mu.Lock()
+		path := f.Path
 		ref, cut := f.refs[it.Seq]
 		scratch := Meta{Sidechain: f.meta.Sidechain, Codex: f.meta.Codex}
 		f.mu.Unlock()
@@ -416,7 +423,7 @@ func (f *File) WithImages(items []proto.Item) []proto.Item {
 			continue
 		}
 		if parsed[it.Seq] == nil {
-			parsed[it.Seq], _ = f.reparse(it.Seq, ref, &scratch)
+			parsed[it.Seq], _ = f.reparse(path, it.Seq, ref, &scratch)
 		}
 		if full, ok := parsed[it.Seq][it.ID]; ok && full.Image != nil {
 			if out == nil {
@@ -431,9 +438,9 @@ func (f *File) WithImages(items []proto.Item) []proto.Item {
 	return out
 }
 
-// reparse reads line seq again and returns its items by id.
-func (f *File) reparse(seq int, ref lineRef, scratch *Meta) (map[string]proto.Item, error) {
-	fh, err := os.Open(f.Path)
+// reparse reads line seq again from path and returns its items by id.
+func (f *File) reparse(path string, seq int, ref lineRef, scratch *Meta) (map[string]proto.Item, error) {
+	fh, err := openTranscript(path)
 	if err != nil {
 		return nil, err
 	}
@@ -492,6 +499,20 @@ func (f *File) End() Span {
 	return Span{History: f.history(), To: f.lines}
 }
 
+// LoadedItems returns the items already read from the current history without opening older pages.
+func (f *File) LoadedItems() ([]proto.Item, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]proto.Item(nil), f.items...), f.history()
+}
+
+// TurnClosedAfter reports whether a non-hidden turn close occurred after seq in the lines f has parsed.
+func (f *File) TurnClosedAfter(seq int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.meta.TurnClosed && f.meta.turnEndSeq > seq && (f.tree == nil || !f.tree.hidden[f.meta.turnEndLine])
+}
+
 // CoversClosedTurnAfter reports whether the checked end still covers every line after seq in history and the latest
 // turn ended after the send. An open turn or a closing record on a discarded branch cannot establish that.
 func (f *File) CoversClosedTurnAfter(end Span, history string, seq int, sentAt time.Time) bool {
@@ -504,7 +525,7 @@ func (f *File) CoversClosedTurnAfter(end Span, history string, seq int, sentAt t
 	if history == "" || history != end.History || end.History != f.history() || end.To != f.lines || f.base > seq || seq > f.lines || len(f.partial) != 0 {
 		return false
 	}
-	fh, err := os.Open(f.Path)
+	fh, err := openTranscript(f.Path)
 	if err != nil {
 		return false
 	}
@@ -514,6 +535,6 @@ func (f *File) CoversClosedTurnAfter(end Span, history string, seq int, sentAt t
 	if err != nil || crc32.ChecksumIEEE(first[:len(first)-1]) != f.firstHash {
 		return false
 	}
-	st, err := os.Stat(f.Path)
+	st, err := statTranscript(f.Path)
 	return err == nil && unchanged(st, f.offset, f.ino)
 }

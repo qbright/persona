@@ -163,6 +163,18 @@ class PathTests(unittest.TestCase):
         self.assertTrue(paths.select([".github/workflows/release.yml"])["image"])
         self.assertTrue(paths.select([".github/workflows/hub-image.yml"])["image"])
 
+    def test_cross_client_tracking_yaml_selects_scripts_only_while_spec_fixtures_keep_platform_lanes(self):
+        tracking_only = paths.select(["spec/cross-client-tracking.yaml"])
+        self.assertTrue(tracking_only["scripts"])
+        for lane in ("server", "web", "android", "apple", "core", "runtimes", "desktop", "image"):
+            self.assertFalse(tracking_only[lane], lane)
+
+        fixture = paths.select(["spec/fixtures/input-clip/cases.json"])
+        for lane in ("server", "android", "apple", "runtimes", "scripts", "image"):
+            self.assertTrue(fixture[lane], lane)
+
+        self.assertTrue(all(paths.select(["spec/cross-client-tracking.yaml"], all_platforms=True).values()))
+
 
 class PullRequestBaseTests(unittest.TestCase):
     """A PR is compared with the base branch as it is now, not where the PR was opened.
@@ -268,6 +280,18 @@ class ManualWorkflowTests(unittest.TestCase):
                     self.assertEqual(set(triggers['pull_request']), {'types'})
                     self.assertCountEqual(triggers['pull_request']['types'],
                                           ['opened', 'synchronize', 'reopened', 'ready_for_review', 'edited'])
+                elif workflow.name == 'harmony-native.yml':
+                    self.assertEqual(set(triggers), {'workflow_dispatch', 'pull_request'})
+                    self.assertEqual(set(triggers['pull_request']), {'types'})
+                    self.assertCountEqual(triggers['pull_request']['types'],
+                                          ['opened', 'labeled', 'synchronize', 'reopened'])
+                    jobs = yaml.load(workflow.read_text(), Loader=yaml.BaseLoader)['jobs']
+                    self.assertTrue(jobs)
+                    for job_name, job in jobs.items():
+                        with self.subTest(job=job_name):
+                            self.assertIn("github.event_name == 'workflow_dispatch'", job.get('if', ''))
+                            self.assertIn("contains(github.event.pull_request.labels.*.name, 'harmony-native')",
+                                          job.get('if', ''))
                 else:
                     self.assertIn('workflow_dispatch', triggers)
                     automatic = {event: value for event, value in triggers.items()
@@ -584,8 +608,13 @@ class AppleWorkflowTests(unittest.TestCase):
     def test_reusable_lane_uses_quoted_environment_not_script_interpolation(self):
         root = Path(__file__).resolve().parents[2]
         workflow = (root / '.github/workflows/apple-test.yml').read_text()
-        self.assertIn('options: [ios, ios18, ios-build, packages, ios-focused, ios-regressions, ios-ipad-diagnostic]', workflow)
+        self.assertIn('options: [ios, ios18, ios-build, ios-core-only, packages, ios-focused, ios-regressions, ios-model-picker, ios-ipad-diagnostic, vision]', workflow)
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.lane == 'ios18'", workflow)
+        # The PersonaVision smoke (#19557) runs only when its lane is picked: never in the main job, nor for CI's ios lane.
+        self.assertIn("\n  apple:\n    if: inputs.lane != 'ios18' && inputs.lane != 'ios-build' && inputs.lane != 'ios-core-only' && inputs.lane != 'vision'\n", workflow)
+        vision = workflow.split('\n  vision:\n', 1)[1].split('\n  ios-core-only:\n', 1)[0]
+        self.assertIn("    if: inputs.lane == 'vision'\n", vision)
+        self.assertIn('run: scripts/ci/apple.sh vision', vision)
         floor = workflow.split('\n  ios18:\n', 1)[1]
         for required in ('runs-on: macos-15', '/Applications/Xcode_26.3.app/Contents/Developer',
                          'run: scripts/ci/apple.sh ios18', 'timeout-minutes: 150'):
@@ -623,7 +652,8 @@ class PostgresCleanupTests(unittest.TestCase):
                 shutil.copyfile(Path(__file__).with_name("server.sh"), root / "server.sh")
                 copy_go_trimpath(root)
                 # Run the real entrypoint and EXIT trap without starting Docker or Go tests.
-                (root / "common.sh").write_text("""ci_run() {
+                (root / "common.sh").write_text("""ci_run() { ci_run_step "$@"; }
+ci_run_step() {
   local label="$1"
   shift 2
   case "$label" in
@@ -654,6 +684,36 @@ if [ "$1" = run ]; then exit "$FIXTURE_RUN_STATUS"; fi
                 self.assertEqual(list(fixtures.iterdir()), [])
 
 
+class ServerShardBudgetTests(unittest.TestCase):
+    def test_isolated_lanes_initialize_ordinary_and_core_budgets(self):
+        cases = [(lane, lane.removeprefix("core-"), "900" if "managers" in lane else "600", lane.startswith("core-"))
+                 for lane in ("node", "managers", "other", "core-node", "core-managers", "core-other")]
+        for lane, shard, seconds, core in cases:
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                fixtures = root / "fixtures"
+                fixtures.mkdir()
+                shutil.copyfile(Path(__file__).with_name("server.sh"), root / "server.sh")
+                copy_go_trimpath(root)
+                log = root / "steps"
+                (root / "common.sh").write_text("""ci_run() {
+  printf '%s|%s|%s\n' "$1" "$2" "$GOFLAGS" >> "$FIXTURE_STEPS"
+}
+""")
+                docker = root / "docker"
+                docker.write_text("#!/bin/sh\nexit 0\n")
+                docker.chmod(0o755)
+                environment = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
+                                   TMPDIR=str(fixtures), FIXTURE_STEPS=str(log), GOFLAGS="-mod=readonly")
+                result = subprocess.run(["bash", str(root / "server.sh"), lane], cwd=root,
+                                        env=environment, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                label = f"Server {shard} tests with Postgres" + (", core only" if core else "")
+                steps = [line.split("|", 2) for line in log.read_text().splitlines()]
+                flags = "-mod=readonly -trimpath" + (" -tags=persona_core_only" if core else "")
+                self.assertEqual([step for step in steps if step[0] == label], [[label, seconds, flags]])
+
+
 def copy_go_trimpath(root):
     """server.sh composes GOFLAGS with scripts/test/go_trimpath.sh, relative to the repository root it runs from."""
     (root / "scripts/test").mkdir(parents=True)
@@ -669,7 +729,8 @@ class ServerGoFlagsTests(unittest.TestCase):
             shutil.copyfile(Path(__file__).with_name("server.sh"), root / "server.sh")
             copy_go_trimpath(root)
             log = root / "steps"
-            (root / "common.sh").write_text("""ci_run() {
+            (root / "common.sh").write_text("""ci_run() { ci_run_step "$@"; }
+ci_run_step() {
   printf '%s|%s|%s\\n' "$1" "$GOFLAGS" "$*" >> "$FIXTURE_STEPS"
 }
 """)

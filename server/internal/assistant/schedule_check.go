@@ -18,6 +18,18 @@ type routineCheck struct {
 	OnError string `json:"on_error,omitempty"`
 }
 
+func canonicalRoutineCheck(check *routineCheck) ([]byte, error) {
+	// Marshaling the complete struct includes every execution-affecting field.
+	// A nil check stays "null" and can never compare equal to a non-nil one.
+	return json.Marshal(check)
+}
+
+func sameRoutineCheck(a, b *routineCheck) bool {
+	aKey, aErr := canonicalRoutineCheck(a)
+	bKey, bErr := canonicalRoutineCheck(b)
+	return aErr == nil && bErr == nil && bytes.Equal(aKey, bKey)
+}
+
 func parseRoutineCheck(raw json.RawMessage) (*routineCheck, error) {
 	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return nil, nil
@@ -42,20 +54,21 @@ func parseRoutineCheck(raw json.RawMessage) (*routineCheck, error) {
 }
 
 func (s *Service) approveRoutineCheck(ctx context.Context, machine, self string, check *routineCheck) (bool, error) {
-	now := time.Now().UTC()
-	input, err := json.Marshal(check)
+	input, err := canonicalRoutineCheck(check)
 	if err != nil {
 		return false, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, settingCardWait)
-	defer cancel()
-	reply, err := s.ask(ctx, proto.Interaction{
-		ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
-		ToolName: "schedule_routine", ToolInput: input, SessionTitle: "Persona",
-		Summary:   i18n.T(s.lang(ctx), "assistant-schedule.run_if_approval"),
-		CreatedAt: now, ExpiresAt: now.Add(settingCardWait),
+	return s.routineChecks.Wait(ctx, machine, self, string(input), settingCardWait, func(ctx context.Context) (bool, error) {
+		now := time.Now().UTC()
+		reply, err := s.ask(ctx, proto.Interaction{
+			ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, Kind: proto.IxPermission,
+			ToolName: "schedule_routine", ToolInput: input, SessionTitle: "Persona",
+			DecisionClass: proto.DecisionDirection,
+			Summary:       i18n.T(s.lang(ctx), "assistant-schedule.run_if_approval"),
+			CreatedAt:     now, ExpiresAt: now.Add(settingCardWait),
+		})
+		return reply.UserAllowed(), err
 	})
-	return reply.UserAllowed(), err
 }
 
 // checkRoutine returns the log entry and whether the scheduled run should be skipped.

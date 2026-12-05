@@ -12,18 +12,22 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type logicalConversationStore interface {
 	LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error)
 	LogicalConversations(context.Context) ([]db.LogicalConversation, error)
 	AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error
-	WithConversationEpoch(context.Context, string, string, int64, func(*db.LogicalConversation) error) error
-	WithDrainedConversationEpoch(context.Context, string, string, int64, func(*db.LogicalConversation) error) error
+	// Execution authority (#18578): short transactions only, never a callback held open across I/O.
+	AcquireConversationLease(context.Context, db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error)
+	RenewConversationLease(context.Context, *db.ConversationLease, time.Duration) (time.Time, error)
+	ReleaseConversationLease(context.Context, *db.ConversationLease) error
+	CheckConversationEpoch(context.Context, string, string, int64) (*db.LogicalConversation, error)
 	BeginConversationSwitch(context.Context, string, string, db.ConversationSwitch) error
-	PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, int) error
+	PrepareConversationSegment(context.Context, string, string, string, conversationlog.Segment, db.SegmentRoute, int) error
 	ActivateConversationSegment(context.Context, string, string, string, int64) error
-	ResolveConversationSwitch(context.Context, string, string, string, string, string) error
 	ConversationSwitch(context.Context, string, string, string) (*db.ConversationSwitch, error)
 	ObserveConversationSource(context.Context, string, string, string) error
 	ObserveConversationRevision(context.Context, string, string, int64) error
@@ -43,9 +47,18 @@ type logicalSwitchStore interface {
 	logicalConversationStore
 	PutConversationHandoff(context.Context, string, string, string, json.RawMessage) error
 	ConversationPreparation(context.Context, string, string, string) (json.RawMessage, bool, error)
-	ClaimConversationPreparation(context.Context, string, string, string) (bool, error)
+	ConversationPendingHandoff(context.Context, string, string, string) (json.RawMessage, error)
+	ClearConversationPreparedSupervision(context.Context, string, string, string) error
+	ClaimConversationPreparation(context.Context, string, string, string, string) (bool, error)
+	ConversationPreparedSession(context.Context, string, string, string, string, int64) (string, error)
+	ResolveConversationPreparation(context.Context, string, string, string, string, string) error
 	ConversationUnresolvedInput(context.Context, string, string) (*db.ConversationInput, error)
 	ConversationInputPending(context.Context, string, string) (bool, error)
+	// ConversationsWithPendingInput is ConversationInputPending for every conversation at once (logicalSweep, #22290).
+	ConversationsWithPendingInput(context.Context) (map[[2]string]bool, error)
+	AcceptIdleConversationSwitch(context.Context, string, string, string, int64) (bool, error)
+	CancelConversationSwitch(context.Context, string, string, string, int64, string) (bool, error)
+	NoteConversationSwitchError(context.Context, string, string, string, string) error
 	ConversationClosures(context.Context) ([][2]string, error)
 	ConversationClosureDone(context.Context, string, string) error
 }
@@ -57,16 +70,17 @@ type logicalSourceKey struct{}
 type logicalHistoryOnlyKey struct{}
 
 type logicalDeviceState struct {
-	mu      sync.Mutex
-	at      time.Time
-	rows    []db.LogicalConversation
-	index   map[[2]string]*db.LogicalConversation
-	running map[[2]string]bool
-	watches map[[2]string]json.RawMessage
+	mu         sync.Mutex
+	at         time.Time
+	rows       []db.LogicalConversation
+	index      map[[2]string]*db.LogicalConversation
+	running    map[[2]string]bool
+	sweepAfter [2]string
+	watches    map[[2]string]json.RawMessage
 }
 
 // Reads may use a short-lived projection index. Authority and execution never do:
-// logicalCall and logicalCaller always consult Postgres and its epoch locks.
+// logicalCall and logicalCaller always consult Postgres and its execution leases.
 func (s *Service) logicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	st, ok := s.store().(logicalConversationStore)
 	if !ok {
@@ -100,6 +114,76 @@ func (s *Service) logicalChanged() {
 	s.logical.mu.Lock()
 	s.logical.at = time.Time{}
 	s.logical.mu.Unlock()
+}
+
+// logicalIndexCached returns the in-memory logical conversation projection without touching
+// Postgres. Used by transaction-boundary guards (taskCloseWorkSnapshot, ownerResultDelivery)
+// that must never re-enter the DB pool (#18578).
+func (s *Service) logicalIndexCached() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation) {
+	b := &s.logical
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rows, b.index
+}
+
+// refreshLogicalIndex warms the in-memory logical conversation projection before entering a
+// DB transaction whose commit-boundary guard reads live device/session state.
+func (s *Service) refreshLogicalIndex() {
+	_, _, _ = s.logicalIndex()
+}
+
+// deviceSummaryNoDB reads a machine's live online summary strictly from memory, consulting the
+// cached logical index instead of querying Postgres when s.devs is a *logicalDevices wrapper.
+func (s *Service) deviceSummaryNoDB(machine string) (devices.Summary, bool) {
+	if s.devs == nil {
+		return devices.Summary{}, false
+	}
+	ld, ok := s.devs.(*logicalDevices)
+	if !ok {
+		return s.devs.Summary(machine)
+	}
+	if m, found := ld.Devices.Summary(machine); found {
+		m.ID = ld.Canonical(machine)
+		if !m.Online {
+			if _, live := ld.liveTarget(machine); live {
+				m.Online = true
+			}
+		}
+		return m, true
+	}
+	rows, _ := s.logicalIndexCached()
+	for _, c := range rows {
+		if c.MachineID == machine {
+			if a, active := c.Active(); active {
+				m, found := ld.Devices.Summary(a.MachineID)
+				m.ID = machine
+				return m, found
+			}
+		}
+	}
+	return devices.Summary{}, false
+}
+
+// nodeSessionNoDB reads a session's live state strictly from memory, consulting the cached
+// logical index instead of querying Postgres when s.devs is a *logicalDevices wrapper.
+func (s *Service) nodeSessionNoDB(machine, session string) (proto.Session, bool) {
+	if s.devs == nil {
+		return proto.Session{}, false
+	}
+	ld, ok := s.devs.(*logicalDevices)
+	if !ok {
+		return s.devs.Session(machine, session)
+	}
+	_, index := s.logicalIndexCached()
+	if index != nil {
+		if c, err := s.physicalLogicalIndex(index, machine, session); err == nil && c != nil {
+			if machine != c.MachineID || session != c.SessionID {
+				return proto.Session{}, false
+			}
+			return ld.logicalRow(c, false)
+		}
+	}
+	return ld.Devices.Session(machine, session)
 }
 
 // logicalDevices is s.devs when the store keeps logical conversations. Embedding the Devices interface promotes only
@@ -242,6 +326,169 @@ func (d *logicalDevices) ConnectedAt(machine string) time.Time {
 	return time.Time{}
 }
 
+// logicalConversationSpace recovers the authoritative space of logical conversation c from the
+// conversation-space registry across its logical root and segments. Returns known=false when no space
+// has been recorded or the store cannot be read so callers fail closed instead of treating an unknown
+// space as the default empty space.
+func (s *Service) logicalConversationSpace(ctx context.Context, c *db.LogicalConversation) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	ids := make([]string, 0, 1+len(c.Segments))
+	seen := make(map[string]struct{}, 1+len(c.Segments))
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	add(c.SessionID)
+	for _, seg := range c.Segments {
+		add(seg.SessionID)
+	}
+	return s.notedSpaceForIDs(ctx, ids, "")
+}
+
+// logicalRowSpace recovers the authoritative space of a LogicalPlaceholder row, consulting both the
+// logical conversation's segment ids (when present in the logical index) and any explicit non-empty Space
+// already carried on the row. Returns known=false when the space cannot be determined or the store fails.
+func (s *Service) logicalRowSpace(ctx context.Context, row proto.Session) (string, bool) {
+	ids := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	add(row.SessionID)
+	_, index, err := s.logicalIndex()
+	if err != nil {
+		return "", false
+	}
+	if index != nil && row.SessionID != "" {
+		if c := index[[2]string{row.MachineID, row.SessionID}]; c != nil {
+			add(c.SessionID)
+			for _, seg := range c.Segments {
+				add(seg.SessionID)
+			}
+		}
+	}
+	return s.notedSpaceForIDs(ctx, ids, row.Space)
+}
+
+// isLogicalOfflineRow reports whether row represents an offline logical placeholder with no physical Cwd/Space,
+// either in-process (LogicalPlaceholder) or after JSON decoding (where LogicalPlaceholder's json:"-" tag is
+// stripped but the row still matches a logical conversation with empty Cwd and Space).
+func (s *Service) isLogicalOfflineRow(row proto.Session) bool {
+	if row.LogicalPlaceholder {
+		return true
+	}
+	if !row.Assistant || row.Cwd != "" || row.Space != "" || row.SessionID == "" {
+		return false
+	}
+	_, index, err := s.logicalIndex()
+	if err != nil {
+		return true
+	}
+	if index == nil {
+		return false
+	}
+	return index[[2]string{row.MachineID, row.SessionID}] != nil
+}
+
+// conversationRowSpace returns row's authoritative space and whether it is known. Physical rows keep
+// spaceOf(row); offline logical placeholders never equate an empty Cwd/Space to the default space unless
+// their space is affirmatively known.
+func (s *Service) conversationRowSpace(ctx context.Context, row proto.Session) (string, bool) {
+	if !s.isLogicalOfflineRow(row) {
+		return spaceOf(row), true
+	}
+	return s.logicalRowSpace(ctx, row)
+}
+
+func (s *Service) notedSpaceForIDs(ctx context.Context, ids []string, existingSpace string) (string, bool) {
+	if len(ids) == 0 && existingSpace == "" {
+		return "", false
+	}
+	lookupCtx := ctx
+	var cancel context.CancelFunc
+	if lookupCtx == nil {
+		lookupCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+	} else if _, hasDeadline := lookupCtx.Deadline(); !hasDeadline {
+		lookupCtx, cancel = context.WithTimeout(lookupCtx, 2*time.Second)
+		defer cancel()
+	}
+	var noted map[string]string
+	if len(ids) > 0 {
+		var err error
+		noted, err = s.readNotedSpaces(lookupCtx, ids)
+		if err != nil {
+			return "", false
+		}
+	}
+	found := false
+	best := ""
+	bestRank := -1
+	consider := func(sp string) {
+		rank := 0
+		if sp != "" {
+			rank = 1 + s.trackPolicy(lookupCtx, sp).strictness()
+		}
+		if !found || rank > bestRank || (rank == bestRank && sp < best) {
+			found, best, bestRank = true, sp, rank
+		}
+	}
+	for _, id := range ids {
+		if sp, ok := noted[id]; ok {
+			consider(sp)
+		}
+	}
+	if existingSpace != "" {
+		consider(existingSpace)
+	}
+	return best, found
+}
+
+func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool) (proto.Session, bool) {
+	a, ok := c.Active()
+	if !ok {
+		return proto.Session{}, false
+	}
+	row, found := d.Devices.Session(a.MachineID, a.SessionID)
+	if !found {
+		row = proto.Session{Status: proto.StatusOffline, Assistant: true, LogicalPlaceholder: true}
+	}
+	row.MachineID, row.SessionID = c.MachineID, c.SessionID
+	if a.MachineID != "" && !d.s.physicalSameMachine(a.MachineID, c.MachineID) {
+		execMachine := a.MachineID
+		if canonical := d.Devices.Canonical(a.MachineID); canonical != "" {
+			execMachine = canonical
+		}
+		row.SetExecutionMachineID(wireids.MachineID(execMachine))
+	} else {
+		row.SetExecutionMachineID("")
+	}
+	if c.Epoch > 1 {
+		row.Rev = c.Revision
+	}
+	if resolveSpace && row.LogicalPlaceholder {
+		if sp, known := d.s.logicalConversationSpace(context.Background(), c); known && sp != "" {
+			row.Space = sp
+		}
+	}
+	return row, true
+}
+
 func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) {
 	_, index, err := d.s.logicalIndex()
 	if err != nil {
@@ -255,18 +502,7 @@ func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) 
 		if machine != c.MachineID || session != c.SessionID {
 			return proto.Session{}, false
 		}
-		if a, ok := c.Active(); ok {
-			row, found := d.Devices.Session(a.MachineID, a.SessionID)
-			if !found {
-				row = proto.Session{Status: proto.StatusOffline, Assistant: true}
-			}
-			row.MachineID, row.SessionID = c.MachineID, c.SessionID
-			if c.Epoch > 1 {
-				row.Rev = c.Revision
-			}
-			return row, true
-		}
-		return proto.Session{}, false
+		return d.logicalRow(c, true)
 	}
 	return d.Devices.Session(machine, session)
 }
@@ -284,9 +520,10 @@ func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
 			out = append(out, row)
 		}
 	}
-	for _, c := range rows {
+	for i := range rows {
+		c := &rows[i]
 		if c.MachineID == machine {
-			if row, ok := d.Session(machine, c.SessionID); ok {
+			if row, ok := d.logicalRow(c, true); ok {
 				out = append(out, row)
 				known = true
 			}
@@ -435,4 +672,177 @@ func (d *logicalDevices) liveTarget(machine string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+type logicalSegmentInputStore interface {
+	ConversationSegmentDispatched(context.Context, string, string, string) (bool, error)
+	MarkConversationSegmentDispatched(context.Context, string, string, string) error
+}
+
+type currentConnectionListState interface {
+	CurrentConnectionListed(string) bool
+}
+
+func isMissingTranscriptErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var re *rpc.Error
+	if errors.As(err, &re) && re.Code == codeSessionNotFound {
+		return true
+	}
+	code, coded := relayErrCode(err)
+	return coded && code == codeSessionNotFound
+}
+
+// Empty runtime generations are not model turns. Recovery needs explicit
+// first-message/preparation evidence, zero durable coverage and no dispatch.
+func (s *Service) isZeroTurnPreparedSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
+	if c == nil || seg.Ordinal <= 1 || seg.State != "active" || seg.FrozenEnd != nil {
+		return false
+	}
+	hs, ok := s.store().(conversationHistoryStore)
+	if !ok {
+		return false
+	}
+	h, err := hs.ConversationHistory(ctx, seg.MachineID, seg.SessionID)
+	if err != nil {
+		return false
+	}
+	var state struct {
+		Awaiting *bool    `json:"awaiting_first_message"`
+		Inputs   []string `json:"segment_inputs"`
+	}
+	_, err = s.store().Setting(ctx, "node_model."+seg.MachineID+"."+seg.SessionID, &state)
+	if err != nil || len(state.Inputs) != 0 || state.Awaiting != nil && !*state.Awaiting {
+		return false
+	}
+	if h != nil {
+		// A read of agy items creates revision 1/history even before a turn.
+		// Revision alone is never sufficient evidence for rebuilding a segment.
+		if state.Awaiting == nil || !*state.Awaiting || h.TailSeq == nil || *h.TailSeq != 0 || h.Summary != "" || seg.SourceRevision > h.Revision || seg.SourceHistory != "" && seg.SourceHistory != h.History {
+			return false
+		}
+		for _, r := range h.Coverage {
+			if r.From != 0 || r.Through != 0 {
+				return false
+			}
+		}
+	} else if seg.SourceHistory != "" || seg.SourceRevision != 0 {
+		return false
+	}
+	// A pristine segment with no observed generation is also proven prepared
+	// by its durable activation switch (the DB predicate fails closed otherwise).
+	inputs, ok := s.store().(logicalSegmentInputStore)
+	if !ok {
+		return false
+	}
+	dispatched, err := inputs.ConversationSegmentDispatched(ctx, c.MachineID, c.SessionID, seg.ID)
+	return err == nil && !dispatched
+}
+
+// isFirstTranscriptPendingSegment: the active segment of a switched conversation whose runtime has not written a
+// transcript yet. Its first message may already be dispatched (so it is no longer the zero-turn placeholder of
+// isZeroTurnPreparedSegment), but no generation of its source was ever observed: the runtime is still starting that
+// first turn (Claude Code writes its transcript a few seconds after the input arrives). Until then the segment holds
+// nothing readable, and the earlier segments are intact. Only while its physical session is listed live: a dispatched
+// segment whose session is gone (or not known to be there) lost real history and stays refused.
+func (s *Service) isFirstTranscriptPendingSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
+	if c == nil || seg.Ordinal <= 1 || seg.State != "active" || seg.FrozenEnd != nil || seg.SourceHistory != "" || seg.SourceRevision != 0 {
+		return false
+	}
+	if a, ok := c.Active(); !ok || a.ID != seg.ID {
+		return false
+	}
+	physical := s.physicalDevices()
+	if physical == nil {
+		return false
+	}
+	if _, live := physical.Session(seg.MachineID, seg.SessionID); !live {
+		return false
+	}
+	hs, ok := s.store().(conversationHistoryStore)
+	if !ok {
+		return false
+	}
+	h, err := hs.ConversationHistory(ctx, seg.MachineID, seg.SessionID)
+	if err != nil {
+		return false
+	}
+	if h == nil {
+		return true
+	}
+	if h.Summary != "" || h.TailSeq != nil && *h.TailSeq != 0 {
+		return false
+	}
+	for _, r := range h.Coverage {
+		if r.From != 0 || r.Through != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// isUnwrittenSegmentReadable is what a history read (pages, windows, the input index) asks of a segment whose source
+// answered with no transcript or no generation: true reads it as an empty span instead of refusing the whole
+// conversation with missing_generation / not_found, which clients show as a failed sync while its first message is
+// being delivered. Switch and recovery decisions keep isZeroTurnPreparedSegment's stricter proof.
+func (s *Service) isUnwrittenSegmentReadable(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
+	return s.isZeroTurnPreparedSegment(ctx, c, seg) || s.isFirstTranscriptPendingSegment(ctx, c, seg)
+}
+
+// physicalSessionUnlisted reports that a live machine's current-connection
+// inventory is known and contains neither session nor one of its aliases. Any
+// match, including ambiguous alias forks, makes the worker live and fail-closed.
+// It performs no I/O, so a transaction guard can use it to reject a session that
+// has reappeared or a machine whose replacement connection has not supplied a list yet.
+func physicalSessionUnlisted(physical Devices, machine, session string) bool {
+	if physical == nil {
+		return false
+	}
+	list, known := physical.Sessions(machine)
+	if !known {
+		return false
+	}
+	for _, row := range list {
+		if sessionNamesID(row, session) {
+			return false
+		}
+	}
+	if live, ok := physical.(currentConnectionListState); ok {
+		return live.CurrentConnectionListed(machine)
+	}
+	sum, known := physical.Summary(machine)
+	if !known || !sum.Online {
+		return false
+	}
+	shown, ok := physical.Shown(machine)
+	return ok && shown.Listed && shown.Until.IsZero()
+}
+
+const physicalSessionProbeBudget = 8 * time.Second
+
+func (s *Service) physicalSessionMissing(ctx context.Context, machine, session string) bool {
+	return s.probeUnlistedSession(ctx, machine, session, false) == sessionPresenceMissing
+}
+
+func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlog.Segment) bool {
+	return s.physicalSessionMissing(ctx, seg.MachineID, seg.SessionID)
+}
+
+func (s *Service) isVanishedZeroTurnSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
+	return s.isZeroTurnPreparedSegment(ctx, c, seg) && s.physicalSegmentMissing(ctx, seg)
+}
+
+func (s *Service) isZeroTurnPlaceholderConversation(ctx context.Context, machine, session string) bool {
+	st, ok := s.store().(logicalConversationStore)
+	if !ok {
+		return false
+	}
+	c, err := s.physicalLogicalConversation(ctx, st, machine, session)
+	if err != nil || c == nil || c.Deleted || c.MachineID != machine || c.SessionID != session {
+		return false
+	}
+	a, ok := c.Active()
+	return ok && s.isZeroTurnPreparedSegment(ctx, c, a)
 }

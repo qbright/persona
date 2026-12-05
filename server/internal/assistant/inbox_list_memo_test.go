@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -7,8 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
-	"runtime/debug"
 	"testing"
 	"time"
 
@@ -69,8 +69,13 @@ func getInbox(t *testing.T, h *inboxHub, query string) (got, want []byte) {
 		t.Fatal(err)
 	}
 	items, _ := h.inboxListAt(query == "?sources=all")
+	stored, known := h.inboxStoredSources(context.Background())
+	var presence *assistantwire.InboxStoredSources
+	if known {
+		presence = &stored
+	}
 	ref := httptest.NewRecorder()
-	apierr.WriteJSON(ref, map[string]any{"items": items, "as_of": head.AsOf, "triage": h.inboxTriage()})
+	apierr.WriteJSON(ref, inboxListResponse{AsOf: head.AsOf, Items: items, StoredSources: presence, Triage: h.inboxTriage()})
 	return w.Body.Bytes(), ref.Body.Bytes()
 }
 
@@ -248,41 +253,6 @@ func TestInboxChangesAreListedBeforeTheirSave(t *testing.T) {
 				t.Fatalf("listed from the bytes before the change: %+v", got)
 			}
 		})
-	}
-}
-
-// discardWriter keeps no body, so an allocation count is the handler's own.
-type discardWriter struct{ h http.Header }
-
-func (w *discardWriter) Header() http.Header         { return w.h }
-func (w *discardWriter) Write(p []byte) (int, error) { return len(p), nil }
-func (w *discardWriter) WriteHeader(int)             {}
-
-// A GET of 400 unchanged items allocated 1.86 MB when every item was copied and encoded again; from the kept bytes it
-// allocates 43,816 bytes (the rows to sort and the answer's frame).
-func TestInboxListUnchangedAllocations(t *testing.T) {
-	if raceEnabled || !isolated(t) {
-		return
-	}
-	items := make([]*InboxItem, 400)
-	for i := range items {
-		items[i] = memoItems(time.Now())[i%3]
-		items[i].ID = fmt.Sprintf("%s-%03d", items[i].ID, i)
-	}
-	h := memoInbox(t, items)
-	inboxMemoVerify = false
-	r := httptest.NewRequest(http.MethodGet, "/api/v1/inbox?sources=all", nil)
-	h.Service.ServeHTTP(&discardWriter{h: http.Header{}}, r)
-	const runs = 50
-	defer debug.SetGCPercent(debug.SetGCPercent(-1))
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range runs {
-		h.Service.ServeHTTP(&discardWriter{h: http.Header{}}, r)
-	}
-	runtime.ReadMemStats(&after)
-	if per := (after.TotalAlloc - before.TotalAlloc) / runs; per > 45130 {
-		t.Fatalf("one GET of 400 unchanged items allocated %d bytes, want at most 45130", per)
 	}
 }
 

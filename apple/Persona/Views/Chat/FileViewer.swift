@@ -187,7 +187,7 @@ struct FileViewer: View {
                         SheetClose(id: "file-close") { dismiss() }
                     }
                     #if os(iOS)
-                    if page?.kind != .directory {
+                    if page?.kind != .directory, page?.missing != true { // a file that is gone has nothing to save
                         ToolbarItem(placement: .primaryAction) { download }
                     }
                     #endif
@@ -226,23 +226,12 @@ struct FileViewer: View {
         .environment(\.viewImages, nil)
         .environment(\.openURL, OpenURLAction { url in
             guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
-                #if os(macOS)
-                return LinkPolicy.system(url)
-                #else
                 return .systemAction
-                #endif
             }
             openLink(url)
             return .handled
         })
-        #if os(macOS)
-        .macLinkPanel($link, key: key)
-        // Outside the panel: its GeometryReader takes any size, so a minimum inside it never reached the sheet and the
-        // sheet opened at its toolbar's 470 × 80 (#1502). The stack's bars are the sheet window's, still on top of this.
-        .macLargeSheet(bars: true)
-        #else
         .sheet(item: $link) { target in LinkSheet(target: target, key: key) }
-        #endif
     }
 
     private func openLink(_ url: URL) {
@@ -336,11 +325,24 @@ struct FileViewer: View {
                 EmptyStateView(symbol: Theme.Icon.missingFile, title: String(localized: "Can't Preview"),
                                message: "\(file.mime ?? String(localized: "Binary file")) · \(file.size.storageText)")
             }
-        } else if let error = page?.error {
-            EmptyStateView(symbol: Theme.Icon.error, title: String(localized: "Can't Open This File"), message: error)
+        } else if let page, let error = page.error {
+            EmptyStateView(symbol: page.missing ? Theme.Icon.missingFile : Theme.Icon.error, title: String(localized: "Can't Open This File"),
+                           message: page.missing ? missingText : error)
         } else {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    /// What a file that is gone says (#18227): that it is gone, then the computer and the path it was at (against the
+    /// conversation's folder when the message gave it relative); never a failure to try again.
+    private var missingText: String {
+        var path = ref.path
+        if let cwd = ref.cwd, !cwd.isEmpty, !path.hasPrefix("/"), !path.hasPrefix("~") {
+            path = (cwd as NSString).appendingPathComponent(path)
+        }
+        let machine = model.machine(ref.machineRef)
+        return String(localized: "This file isn’t there anymore. It may have been deleted or moved.")
+            + "\n" + "\(machine?.name ?? ref.machineID) · \(Fmt.path(path, home: machine?.home))"
     }
 
     #if os(iOS)
@@ -383,7 +385,6 @@ struct FileViewer: View {
         } primaryAction: {
             save(FileSaveKind.defaultTarget(name))
         }
-        .arrowlessMenu()
         .disabled(saver.busy)
         .accessibilityLabel("Download")
         .accessibilityHint("Touch and hold for more ways to save")
@@ -470,7 +471,6 @@ struct FileViewer: View {
                 ShareLink(item: local) { Label("Share", systemImage: Theme.Icon.share) }
             }
         } label: { ThemedIcon(Theme.Icon.moreMenu) }
-        .arrowlessMenu()
         .accessibilityLabel("More")
         .accessibilityIdentifier("file-menu")
     }
@@ -589,6 +589,9 @@ final class FileViewerModel {
     @ObservationIgnored private let stream: Bool
     private(set) var file: FileContent?
     private(set) var error: String?
+    /// The hub said the file, or a folder above it, is not on the computer (404 not_found, #18227): the page says it is
+    /// gone and where it was, not the hub's words.
+    private(set) var missing = false
     private(set) var kind: Kind = .code
     private(set) var video: VideoFileModel?
     private(set) var preview: QuickLookFileModel?
@@ -660,7 +663,7 @@ final class FileViewerModel {
         do {
             f = try await api.file(machine: ref.machineID, path: ref.path, cwd: ref.cwd, stream: stream)
         } catch {
-            self.error = error.shown
+            failed(error)
             return
         }
         perf.mark("fetched", bytes: f.text?.utf8.count ?? 0)
@@ -681,7 +684,7 @@ final class FileViewerModel {
             f = try await resolveText(f, api: api)
         } catch {
             file = nil
-            self.error = error.shown
+            failed(error)
             return
         }
         file = f
@@ -773,6 +776,11 @@ final class FileViewerModel {
     }
 
     private static let maxTextFallbackBytes: Int64 = 2 << 20
+
+    private func failed(_ error: Error) {
+        self.error = error.shown
+        missing = (error as? APIError).map { $0.status == 404 && $0.code == "not_found" } ?? false
+    }
 
     /// Opened at a line (a message's `path:12`): the source, read up to that line, with the line marked. Rendered
     /// Markdown, a JSON outline, a table have no lines to go to.
@@ -890,7 +898,6 @@ final class FileViewerModel {
     }
 }
 
-#if os(iOS) || os(visionOS)
 struct PDFKitView: UIViewRepresentable {
     var document: PDFDocument
     func makeUIView(context: Context) -> PDFView {
@@ -901,18 +908,6 @@ struct PDFKitView: UIViewRepresentable {
     }
     func updateUIView(_ v: PDFView, context: Context) {}
 }
-#else
-struct PDFKitView: NSViewRepresentable {
-    var document: PDFDocument
-    func makeNSView(context: Context) -> PDFView {
-        let v = PDFView()
-        v.autoScales = true
-        v.document = document
-        return v
-    }
-    func updateNSView(_ v: PDFView, context: Context) {}
-}
-#endif
 
 /// Images in a markdown file on a computer: relative paths load from that machine, web URLs as usual.
 struct MachineImageProvider: ImageProvider {

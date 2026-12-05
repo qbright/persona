@@ -12,6 +12,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import persona.core.domain.sort.PaneOrder
+import persona.core.domain.engines.canRenameTab
 import persona.core.domain.sort.SessionRename
 import persona.core.domain.sort.SessionRenamer
 import persona.core.domain.sort.launcherOf
@@ -24,7 +25,7 @@ internal fun spaceCompanions(session: Session?, sessions: List<Session>): List<S
     return sessions.filter { other ->
         other.machineId == session.machineId && other.key != session.key && !other.assistant &&
             other.spaceId?.takeIf(String::isNotBlank) == space &&
-            other.foldedUnder?.takeIf(String::isNotBlank)?.let { SessionKey(other.machineId, it) in listed } != true
+            other.foldedUnderKey?.let { it in listed } != true
     // tab by tab, a tab's agents together by their place in it (#2515, as the web's tab groups): the launcher first
     }.sortedWith(compareBy<Session> { it.slotIndex ?: Int.MAX_VALUE }.thenBy { it.slotId.orEmpty() }.then(PaneOrder))
 }
@@ -74,14 +75,37 @@ internal class ChatChromeState(
     val available get() = actions != null && !busy && pending == null
     val canRename get() = renamer != null && !busy && pending == null
 
-    fun rename(session: Session, title: String?, tabName: String?) {
+    fun rename(
+        session: Session,
+        title: String?,
+        tabName: String?,
+        canRenameTab: Boolean = session.canRenameTab(),
+    ) {
         val service = renamer ?: return
-        val edit = SessionRename.changes(session, title, tabName)
+        val edit = SessionRename.changes(session, title, tabName, canRenameTab = canRenameTab)
         if (!canRename || !edit.changed) return
         busy = true
         scope.launch {
             try {
-                if (service.rename(session, edit.title, edit.tabName)) notice = res.getString(R.string.chat_action_renamed)
+                if (service.rename(session, edit.title, edit.tabName, canRenameTab = canRenameTab)) notice = res.getString(R.string.chat_action_renamed)
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { notice = operationFeedback(error).text.resolve(res) }
+            finally { busy = false }
+        }
+    }
+
+    fun renameUnified(
+        session: Session,
+        name: String,
+        canRenameTab: Boolean = session.canRenameTab(),
+    ) {
+        val service = renamer ?: return
+        val edit = SessionRename.unifiedChanges(session, name, canRenameTab = canRenameTab)
+        if (!canRename || !edit.changed) return
+        busy = true
+        scope.launch {
+            try {
+                if (service.renameUnified(session, name, canRenameTab = canRenameTab)) notice = res.getString(R.string.chat_action_renamed)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { notice = operationFeedback(error).text.resolve(res) }
             finally { busy = false }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_launcher
+
 package assistant
 
 import (
@@ -13,13 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// terminalRefusal is the node's refusal of a start whose new tab's shell had no launcher (node/shellmiss.go, #1642).
-func terminalRefusal(code, launcher string) *rpc.Error {
-	data, _ := json.Marshal(map[string]string{"delivered": "none", "launcher": launcher, "missing": launcher, "kind": "not_found",
-		"where": "terminal", "pane_shell": "bash", "launcher_shell": "zsh", "rc_file": "~/.zshrc", "line": "bash: " + launcher + ": command not found"})
-	return &rpc.Error{Code: code, Message: "the new tab's shell (bash) has no command " + launcher, Data: data}
-}
 
 func checkedNow(f *fakeHub) []string {
 	f.mu.Lock()
@@ -118,10 +113,33 @@ func TestLauncherHealthRecordsAppStarts(t *testing.T) {
 	if h := healthState(s, "l4", "work"); h.State != healthOK {
 		t.Fatalf("a start that worked: %+v", h)
 	}
+	// A successful follow-up can clear the failed start as soon as it is recorded. Read both states in order.
+	checking := make(chan struct{})
+	release := make(chan struct{})
+	f.checkWait = func(ctx context.Context) error {
+		select {
+		case <-checking:
+		default:
+			close(checking)
+		}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	s.StartEnded(ctx, StartEnded{MachineID: "box", Error: "claude exited before showing its input box"})
+	<-checking
 	if h := healthState(s, "box", "claude"); h.State != healthFailing || h.Source != healthSourceStart {
 		t.Fatalf("an app start of claude that failed: %+v", h)
 	}
+	close(release)
+	f.checkWait = nil
+	waitFor(t, "the passing recheck of the failed app start", func() bool {
+		checked := healthState(s, "box", "claude")
+		return checked.State == healthOK && checked.Source == healthSourceCheck
+	})
 	s.StartEnded(ctx, StartEnded{MachineID: "server", Launcher: "work", Error: "directory /nope does not exist"})
 	if _, ok := s.launcherHealth(ctx, "server", "work"); ok {
 		t.Fatal("a refused request counted")

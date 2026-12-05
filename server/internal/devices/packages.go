@@ -2,6 +2,7 @@ package devices
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"debug/buildinfo"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -54,6 +56,13 @@ const (
 	packageDownload = 10 * time.Minute
 )
 
+// packageLookupBudget is the active timeout used by lookupShared and readPackageManifest (overridden in tests).
+// packageDownloadIdle bounds stalls without response progress while downloading a node package (overridden in tests).
+var (
+	packageLookupBudget = packageLookup
+	packageDownloadIdle = 2 * time.Minute
+)
+
 // nodePackage is a node build for a platform.
 type nodePackage struct {
 	// Version is what a node running it reports: the hub's version for its own builds, the release's otherwise.
@@ -62,14 +71,18 @@ type nodePackage struct {
 	// Fallback: not of the hub's version (the newest release this manager drives).
 	Fallback   bool
 	goos, arch string
-	path       string // a file on this machine; "" until fetched
+	// edition is the expected edition of a fetched release or Manager build.
+	edition nodeproto.Edition
+	path    string // a file on this machine; "" until fetched
 	// A fetched one: <base>/<dir>/<file.Name>, of release build; dir also names its cache directory.
 	base, dir string
 	// flat: listed in <base>/latest.json, so also served at <base>/<file.Name>, where hub self-update fetches it. A
 	// source without per-version directories has it only there: a GitHub repository's releases/latest/download.
-	flat  bool
-	file  update.File
-	build int64
+	development *devicewire.DevelopmentTarget
+	preflight   json.RawMessage // the authenticated manifest's declaration, used only for the Manager program
+	flat        bool
+	file        update.File
+	build       int64
 	// The release's node protocol range and capabilities (a fetched one), kept with it in the cache so a cached
 	// fallback is judged again before it is used.
 	nodeProtocol, nodeProtocolMin int
@@ -78,7 +91,17 @@ type nodePackage struct {
 	stale bool
 }
 
-type packageKey struct{ goos, arch, program, hub, base string }
+type packageKey struct {
+	goos, arch, program, hub, base string
+	// edition is the edition of the node the build is for (nodeproto.EditionFull or EditionCore; "" for a node that
+	// said a word this manager does not know): only a build of that edition is ever sent to it.
+	edition nodeproto.Edition
+	// own is this manager's edition (Devices.edition): the edition of every build it fetches and keeps in its cache.
+	own         nodeproto.Edition
+	development devicewire.DevelopmentTarget
+	published   devicewire.DevelopmentTarget
+	hold        bool
+}
 
 type packageResult struct {
 	pkg nodePackage
@@ -87,6 +110,18 @@ type packageResult struct {
 	// local is localStamp(k) as the lookup began: a lookup remembered under another one is not fresh, so a build
 	// put in place afterwards (deploy.sh, a person, a hub update) is taken at once, not packageFoundTTL later.
 	local string
+	// localRecent means that stamp included a file too new for size/mtime alone to identify a rapid replacement.
+	localRecent bool
+}
+
+// packageLookupCall tracks one in-flight shared package lookup and its active waiters.
+type packageLookupCall struct {
+	done      chan struct{}
+	cancel    context.CancelFunc
+	waiters   int
+	abandoned bool
+	pkg       nodePackage
+	err       error
 }
 
 // nodePackages remembers lookups, makes one lookup per platform and kind at a time (the others wait for it) and one
@@ -94,9 +129,9 @@ type packageResult struct {
 type nodePackages struct {
 	mu       sync.Mutex
 	results  map[packageKey]packageResult
-	looking  map[packageKey]chan struct{} // closed when that lookup is done
-	fetching map[string]*sync.Mutex       // by the cache file a download goes to
-	scans    map[string]versionScan       // carriesVersion's answers, by path
+	looking  map[packageKey]*packageLookupCall
+	fetching map[string]*sync.Mutex // by the cache file a download goes to
+	scans    map[string]versionScan // carriesVersion's answers, by path
 	// httpClient replaces netproxy's client (tests); nil: netproxy.HTTPClient.
 	httpClient func(proxy *url.URL, timeout time.Duration) *http.Client
 	now        func() time.Time
@@ -122,25 +157,45 @@ func localNodeDirs() []string {
 var safeVersion = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 func (d *Devices) packageKey(goos, arch, program string) packageKey {
+	return d.editionKey(goos, arch, program, nodeproto.EditionFull)
+}
+
+// infoKey is packageKey for the node that reported info: its platform, its kind of program and its edition (a node
+// from before editions says none and is a full build).
+func (d *Devices) infoKey(info proto.NodeInfo) packageKey {
+	edition, _ := nodeproto.ParseEdition(string(info.Edition)) // an unknown word stays "", for which there is no build
+	return d.editionKey(info.OS, info.Arch, info.Program, edition)
+}
+
+func (d *Devices) editionKey(goos, arch, program string, edition nodeproto.Edition) packageKey {
 	cfg := d.config()
 	if program != nodeproto.ProgramPersonaNode {
 		program = nodeproto.ProgramPersonad // personad, or an older node that does not say
 	}
-	return packageKey{goos: goos, arch: arch, program: program, hub: cfg.HubVersion, base: cfg.NodePackagesURL}
+	key := packageKey{goos: goos, arch: arch, program: program, edition: edition, own: d.edition(), hub: cfg.HubVersion, base: cfg.NodePackagesURL, hold: cfg.DevelopmentHold}
+	if cfg.DevelopmentTarget != nil {
+		key.development = *cfg.DevelopmentTarget
+		key.hold = key.hold || !key.development.Valid() || key.development.Version != cfg.HubVersion
+	}
+	if cfg.PublishedTarget != nil && cfg.PublishedTarget.ValidPublished() && cfg.PublishedTarget.Version == key.hub {
+		key.published = *cfg.PublishedTarget
+	}
+	return key
 }
 
 // cachedPackage is the lookup remembered for k, if it is still fresh.
 func (d *Devices) cachedPackage(k packageKey) (packageResult, bool) {
-	r, fresh, ok := d.rememberedPackage(k)
+	r, fresh, ok := d.rememberedPackage(k, false)
 	return r, ok && fresh
 }
 
 // rememberedPackage is the lookup remembered for k however old (ok), and whether it is still fresh. A result that
 // stands in for the site (stale) or says the site is away is looked up again after a minute; what the site said,
-// found or not, after ten.
-func (d *Devices) rememberedPackage(k packageKey) (r packageResult, fresh, ok bool) {
-	local := localStamp(k)
+// found or not, after ten. allowRecent is only for a caller that already waited on this lookup generation; later,
+// independent cache decisions keep it false.
+func (d *Devices) rememberedPackage(k packageKey, allowRecent bool) (r packageResult, fresh, ok bool) {
 	p := &d.packages
+	local, localRecent := p.localStamp(k)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	r, ok = p.results[k]
@@ -151,17 +206,15 @@ func (d *Devices) rememberedPackage(k packageKey) (r packageResult, fresh, ok bo
 	if r.pkg.stale || (r.err != nil && siteAway(r.err)) {
 		ttl = packageMissTTL
 	}
-	return r, p.clock().Sub(r.at) <= ttl && r.local == local, true
+	return r, p.clock().Sub(r.at) <= ttl && (allowRecent || !localRecent && !r.localRecent) && r.local == local, true
 }
 
-func (d *Devices) remember(k packageKey, pkg nodePackage, err error, local string) {
+func (d *Devices) rememberLocked(k packageKey, pkg nodePackage, err error, local string, localRecent bool) {
 	p := &d.packages
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.results == nil {
 		p.results = map[packageKey]packageResult{}
 	}
-	p.results[k] = packageResult{pkg: pkg, err: err, at: p.clock(), local: local}
+	p.results[k] = packageResult{pkg: pkg, err: err, at: p.clock(), local: local, localRecent: localRecent}
 }
 
 // standIn marks pkg as standing in for what the site would say (stale): remembered for a minute only.
@@ -186,41 +239,85 @@ func (d *Devices) lastFound(k packageKey) (nodePackage, bool) {
 }
 
 // nodePackageFor looks the build up (manifests over the network when the hub has none of its own), and remembers it.
+// edition is the edition this manager was built as (Options.Edition; the full build when nothing says).
+func (d *Devices) edition() nodeproto.Edition { return d.opts.Edition.OrFull() }
+
 func (d *Devices) nodePackageFor(ctx context.Context, goos, arch, program string) (nodePackage, error) {
 	return d.lookupShared(ctx, d.packageKey(goos, arch, program))
 }
 
+// nodePackageForInfo is nodePackageFor for the node that reported info, of its edition (infoKey).
+func (d *Devices) nodePackageForInfo(ctx context.Context, info proto.NodeInfo) (nodePackage, error) {
+	return d.lookupShared(ctx, d.infoKey(info))
+}
+
 // lookupShared looks k up and remembers it, or waits for the lookup of k that is running already and takes its
-// result: the machines of one platform make one lookup between them.
+// result: the machines of one platform make one lookup between them. Canceling one caller detaches only that waiter;
+// the underlying lookup is canceled (without caching the cancellation) only if all waiters give up or the manager stops.
 func (d *Devices) lookupShared(ctx context.Context, k packageKey) (nodePackage, error) {
+	if err := ctx.Err(); err != nil {
+		return nodePackage{}, i18n.Err("devices-deploy.package_unreachable", i18n.Args{"os": k.goos, "arch": k.arch, "err": err.Error()})
+	}
+	deployCtx := d.deployContext()
 	p := &d.packages
 	p.mu.Lock()
-	if ch, ok := p.looking[k]; ok {
+	call, ok := p.looking[k]
+	if ok {
+		call.waiters++
 		p.mu.Unlock()
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return nodePackage{}, i18n.Err("devices-deploy.package_unreachable", i18n.Args{"os": k.goos, "arch": k.arch, "err": ctx.Err().Error()})
+	} else {
+		lctx, lcancel := context.WithTimeout(deployCtx, packageLookupBudget)
+		call = &packageLookupCall{done: make(chan struct{}), cancel: lcancel, waiters: 1}
+		if p.looking == nil {
+			p.looking = map[packageKey]*packageLookupCall{}
 		}
-		if r, ok := d.cachedPackage(k); ok {
-			return r.pkg, r.err
+		p.looking[k] = call
+		p.mu.Unlock()
+		go func() {
+			defer lcancel()
+			var (
+				pkg         nodePackage
+				err         error
+				local       string
+				localRecent bool
+				completed   bool
+			)
+			defer func() {
+				p.mu.Lock()
+				if completed && !call.abandoned && deployCtx.Err() == nil {
+					d.rememberLocked(k, pkg, err, local, localRecent)
+				}
+				if !completed && err == nil {
+					err = errors.New("package lookup failed")
+				}
+				call.pkg, call.err = pkg, err
+				if p.looking[k] == call {
+					delete(p.looking, k)
+				}
+				close(call.done)
+				p.mu.Unlock()
+			}()
+			local, localRecent = p.localStamp(k)
+			pkg, err = d.lookupPackage(lctx, k)
+			completed = true
+		}()
+	}
+	select {
+	case <-call.done:
+		return call.pkg, call.err
+	case <-ctx.Done():
+		p.mu.Lock()
+		call.waiters--
+		if call.waiters == 0 {
+			call.abandoned = true
+			if p.looking[k] == call {
+				delete(p.looking, k)
+			}
+			call.cancel()
 		}
-		return d.lookupShared(ctx, k) // forgotten already (a test's clock): look it up again
+		p.mu.Unlock()
+		return nodePackage{}, i18n.Err("devices-deploy.package_unreachable", i18n.Args{"os": k.goos, "arch": k.arch, "err": ctx.Err().Error()})
 	}
-	ch := make(chan struct{})
-	if p.looking == nil {
-		p.looking = map[packageKey]chan struct{}{}
-	}
-	p.looking[k] = ch
-	p.mu.Unlock()
-	local := localStamp(k)
-	pkg, err := d.lookupPackage(ctx, k)
-	d.remember(k, pkg, err, local)
-	p.mu.Lock()
-	delete(p.looking, k)
-	close(ch)
-	p.mu.Unlock()
-	return pkg, err
 }
 
 // lookupSoon looks k up in the background (once at a time) and says the machines may have changed when done.
@@ -233,30 +330,104 @@ func (d *Devices) lookupSoon(k packageKey) {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(d.deployContext(), packageLookup)
-		defer cancel()
-		_, _ = d.lookupShared(ctx, k)
+		_, _ = d.lookupShared(d.deployContext(), k)
 		d.changed()
 	}()
 }
 
 // nodeTarget is the build the node with info should run: the version of the build its platform resolves to once
 // that is known (the hub's own, or the fallback's), the hub's version until then and when there is none. Never
-// blocks: an unknown platform is looked up in the background.
+// blocks: an unknown platform is looked up in the background. When the resolved build is a fallback older than what
+// the node already runs (or the node already runs the hub's build), keep the node's current build so it is not
+// flagged for a downgrade.
 func (d *Devices) nodeTarget(info proto.NodeInfo) string {
 	hub := d.hubVersion()
 	if info.OS == "" || info.Arch == "" {
 		return hub
 	}
-	k := d.packageKey(info.OS, info.Arch, info.Program)
-	r, fresh, ok := d.rememberedPackage(k)
+	k := d.infoKey(info)
+	r, fresh, ok := d.rememberedPackage(k, false)
 	if !fresh {
 		d.lookupSoon(k) // what was remembered stands until the lookup lands, so a node does not flip out of date meanwhile
 	}
 	if !ok || r.err != nil {
 		return hub
 	}
+	if fallbackWouldDowngrade(hub, info, r.pkg) {
+		return info.Version
+	}
 	return r.pkg.Version
+}
+
+// buildTimestampOf extracts a trailing 12-digit UTC build timestamp (YYYYMMDDHHMM) from a version string, if present.
+func buildTimestampOf(version string) (int64, bool) {
+	if i := strings.LastIndexByte(version, '-'); i >= 0 && len(version)-i-1 == 12 {
+		if n, err := update.ParseNumber(version[i+1:]); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// fallbackWouldDowngrade reports whether deploying a fallback package would downgrade a node that already runs
+// the hub's own build or a strictly newer build than pkg.
+func fallbackWouldDowngrade(hub string, info proto.NodeInfo, pkg nodePackage) bool {
+	if !pkg.Fallback || info.Version == "" || info.Version == "dev" || info.Version == pkg.Version {
+		return false
+	}
+	if hub != "" && hub != "dev" && info.Version == hub {
+		return true
+	}
+	if update.NewerVersion(info.Version, pkg.Version) {
+		return true
+	}
+	if nodeBuild, ok := buildTimestampOf(info.Version); ok {
+		pkgBuild := pkg.build
+		if pkgBuild <= 0 {
+			pkgBuild, _ = buildTimestampOf(pkg.Version)
+		}
+		if pkgBuild > 0 && nodeBuild > pkgBuild {
+			return true
+		}
+	}
+	return false
+}
+
+func fallbackDowngradeErr(info proto.NodeInfo, pkg nodePackage) error {
+	return fmt.Errorf("node already runs %s; refusing to downgrade to fallback build %s", info.Version, pkg.Version)
+}
+
+// publishedPackageManifestVersion reads the version recorded by PublishPackages (package-manifest.json) or a
+// symlinked release publisher directory (manifest.json) in dir. Returns "" when no valid manifest is present.
+func publishedPackageManifestVersion(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, update.PackageIndex))
+	if errors.Is(err, os.ErrNotExist) {
+		if info, statErr := os.Lstat(dir); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			b, err = os.ReadFile(filepath.Join(dir, "manifest.json"))
+		}
+	}
+	if err != nil {
+		return ""
+	}
+	var m struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(b, &m) != nil {
+		return ""
+	}
+	return strings.TrimSpace(m.Version)
+}
+
+// hostPersonadPath returns the hub's own <dataDir>/bin/personad path when k targets same-platform ProgramPersonad.
+func hostPersonadPath(k packageKey) string {
+	if k.program != nodeproto.ProgramPersonad || k.goos != runtime.GOOS || k.arch != runtime.GOARCH {
+		return ""
+	}
+	name := nodeproto.ProgramPersonad
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	return filepath.Join(identity.HomeDir(), "bin", name)
 }
 
 // resolvedTargetKnown is nodeTarget once the lookup is done (it may fetch manifests), and whether it is known: false
@@ -273,7 +444,7 @@ func (d *Devices) resolvedPackageKnown(ctx context.Context, info proto.NodeInfo)
 	if info.OS == "" || info.Arch == "" {
 		return nodePackage{Version: d.hubVersion()}, true
 	}
-	k := d.packageKey(info.OS, info.Arch, info.Program)
+	k := d.infoKey(info)
 	r, ok := d.cachedPackage(k)
 	if !ok {
 		r.pkg, r.err = d.lookupShared(ctx, k)
@@ -296,14 +467,25 @@ func (d *Devices) packageBlocked(info proto.NodeInfo) error {
 	if info.OS == "" || info.Arch == "" {
 		return nil
 	}
-	if r, _, ok := d.rememberedPackage(d.packageKey(info.OS, info.Arch, info.Program)); ok {
-		return r.err // the last lookup's, also while a newer one runs (nodeTarget starts it)
+	if r, _, ok := d.rememberedPackage(d.infoKey(info), false); ok {
+		if r.err != nil {
+			return r.err // the last lookup's, also while a newer one runs (nodeTarget starts it)
+		}
+		if fallbackWouldDowngrade(d.hubVersion(), info, r.pkg) {
+			return fallbackDowngradeErr(info, r.pkg)
+		}
 	}
 	return nil
 }
 
 // lookupPackage finds k's build (see the order above; the connector's: lookupConnector).
 func (d *Devices) lookupPackage(ctx context.Context, k packageKey) (nodePackage, error) {
+	if k.hold {
+		return nodePackage{}, i18n.Err("devices-deploy.development_hold")
+	}
+	if k.development.Commit != "" {
+		return d.lookupDevelopment(ctx, k)
+	}
 	if k.program == programConnector {
 		return d.lookupConnector(ctx, k)
 	}
@@ -313,25 +495,54 @@ func (d *Devices) lookupPackage(ctx context.Context, k packageKey) (nodePackage,
 	plat := k.goos + "-" + k.arch
 	name := nodeBinaryName(k.program, plat)
 	// Resident preflight requires the running program's identity, even if it is installed under another name.
+	bundledDir := identity.NodeBundledDir()
 	for _, dir := range localNodeDirs() {
+		bundled := bundledDir != "" && dir == bundledDir
+		manifestVersion := publishedPackageManifestVersion(dir)
 		for _, local := range localNodeNames(k.program, plat) {
-			path := filepath.Join(dir, local)
-			if !fileExists(path) {
+			path := update.PackagePath(dir, local)
+			if path == "" {
 				continue
 			}
-			version, inferred := k.hub, false
+			version, inferred, fallback := k.hub, false, false
 			b, err := os.ReadFile(path + ".version")
 			if k.program == nodeproto.ProgramPersonaNode {
-				// A dedicated node left by an earlier release is only usable with a matching sidecar.
-				if err != nil || version == "" || strings.TrimSpace(string(b)) != version {
+				// A dedicated node in the mutable node binary dir requires a matching sidecar so a build left by an
+				// earlier release is never reused; in the image's bundled dir (PERSONA_NODE_BUNDLED), a missing
+				// sidecar falls back to the hub's version checked by carriesVersion, matching bundled personad-*.
+				if version == "" {
+					continue
+				}
+				if err == nil {
+					if strings.TrimSpace(string(b)) != version {
+						continue
+					}
+				} else if bundled && errors.Is(err, os.ErrNotExist) {
+					inferred = true
+				} else {
 					continue
 				}
 			} else if stamped := strings.TrimSpace(string(b)); err == nil && stamped != "" {
+				if k.hub != "" && stamped != k.hub {
+					// A sidecar matching a stale hub-published package-manifest.json is an unrefreshed build left
+					// behind by an earlier hub release, not an intentional air-gapped pin: skip it so lookup falls
+					// through to the hub's own same-platform binary or release lookup instead of downgrading nodes.
+					if manifestVersion != "" && manifestVersion == stamped {
+						d.logf("node package for %s: ignore stale published local %s (version %s, hub %s)", plat, local, stamped, k.hub)
+						continue
+					}
+					fallback = true
+				}
 				version = stamped // a packaged personad can be of another build (docs/operations/docker.md "Node builds")
 			} else {
 				inferred = true
 			}
 			if err := checkPackagePlatform(path, k.goos, k.arch, k.program); err != nil {
+				d.logf("node package for %s: ignore local %s: %v", plat, local, err)
+				continue
+			}
+			// And of the node's edition: a core-only node never gets a full build, nor a full node a core-only one.
+			if err := checkPackageEdition(path, k.edition); err != nil {
 				d.logf("node package for %s: ignore local %s: %v", plat, local, err)
 				continue
 			}
@@ -343,14 +554,43 @@ func (d *Devices) lookupPackage(ctx context.Context, k packageKey) (nodePackage,
 					continue
 				}
 			}
-			return nodePackage{Version: version, Program: k.program, goos: k.goos, arch: k.arch, path: path}, nil
+			return nodePackage{Version: version, Program: k.program, Fallback: fallback, goos: k.goos, arch: k.arch, path: path}, nil
+		}
+	}
+	// For same-platform personad nodes, fall back to the hub's own <dataDir>/bin/personad when bin/nodes has no build
+	// for k.hub (for example after a local hub upgrade that did not refresh bin/nodes).
+	if hostPath := hostPersonadPath(k); hostPath != "" && k.hub != "" && k.hub != "dev" {
+		if st, err := os.Stat(hostPath); err == nil && st.Mode().IsRegular() {
+			if err := checkPackagePlatform(hostPath, k.goos, k.arch, k.program); err != nil {
+				d.logf("node package for %s: ignore hub binary %s: %v", plat, hostPath, err)
+			} else if err := checkPackageEdition(hostPath, k.edition); err != nil {
+				d.logf("node package for %s: ignore hub binary %s: %v", plat, hostPath, err)
+			} else if carries, err := d.packages.carriesVersion(hostPath, k.hub); err != nil || !carries {
+				d.logf("node package for %s: ignore hub binary %s: it is not build %s (%v)", plat, hostPath, k.hub, err)
+			} else {
+				return nodePackage{Version: k.hub, Program: k.program, goos: k.goos, arch: k.arch, path: hostPath}, nil
+			}
+		}
+	}
+	if k.edition != d.edition() {
+		// The release this manager reads is of its own edition (update.FeedName): it has no build for a node of the
+		// other one, which keeps what it runs until a build of its edition is put in the node binary dir.
+		return nodePackage{}, i18n.Err("devices-deploy.other_edition", i18n.Args{"os": k.goos, "arch": k.arch, "name": name,
+			"edition": string(cmp.Or(k.edition, "unknown")), "hub": string(d.edition())})
+	}
+	if k.published.Commit != "" {
+		hosted := k
+		hosted.development = k.published
+		pkg, err := d.lookupDevelopment(ctx, hosted)
+		if !errors.Is(err, errNoPublishedPackage) {
+			return pkg, err
 		}
 	}
 	if k.base == "" || k.hub == "dev" || !safeVersion.MatchString(k.hub) {
 		// Nowhere to fetch from (a hub built without an update URL and no node_packages.url, or "off"; a dev build).
 		return nodePackage{}, i18n.Err("devices-deploy.no_binary", i18n.Args{"os": k.goos, "arch": k.arch, "name": name})
 	}
-	m, err := d.fetchManifest(ctx, k.base+"/"+url.PathEscape(k.hub)+"/manifest.json")
+	m, err := d.fetchManifest(ctx, k.base+"/"+url.PathEscape(k.hub)+"/"+update.ReleaseManifestName(d.edition()))
 	switch {
 	case err == nil:
 		if f, ok := m.NodeFile(k.program, plat); ok && f.Name == name+".gz" {
@@ -370,7 +610,7 @@ func (d *Devices) lookupPackage(ctx context.Context, k packageKey) (nodePackage,
 		return nodePackage{}, i18n.Err("devices-deploy.package_unreachable", i18n.Args{"os": k.goos, "arch": k.arch, "err": err.Error()})
 	}
 	// No build of the hub's version anywhere: the newest release, when this manager drives its node.
-	latest, err := d.fetchManifest(ctx, k.base+"/latest.json")
+	latest, err := d.fetchManifest(ctx, k.base+"/"+update.FeedName(d.edition()))
 	if err != nil {
 		if errors.Is(err, errNoManifest) {
 			return nodePackage{}, i18n.Err("devices-deploy.no_release", i18n.Args{"os": k.goos, "arch": k.arch, "name": name})
@@ -427,40 +667,56 @@ func releaseNodeIncompatible(m *update.Manifest) string {
 // nodeBinaryName is a cached or bundled personad for plat. A Windows executable keeps .exe; it must be looked up
 // with the same suffix that the release download and hub update retain.
 func nodeBinaryName(program, plat string) string {
-	if strings.HasPrefix(plat, "windows-") {
-		return program + "-" + plat + ".exe"
-	}
-	return program + "-" + plat
+	return update.PackageName(program, plat)
 }
 
 // localNodeNames are the names a build of program for plat may have in a local node dir, the current one first. A
 // Windows build left by a hub or a person from before Windows builds kept their .exe has none; it is still taken when
 // it is the version it would be sent as (carriesVersion).
 func localNodeNames(program, plat string) []string {
-	name := nodeBinaryName(program, plat)
-	if legacy, ok := strings.CutSuffix(name, ".exe"); ok {
-		return []string{name, legacy}
-	}
-	return []string{name}
+	return update.PackageNames(program, plat)
 }
 
-// localStamp is what the local builds k may be taken from look like now: each candidate and its version file, with
-// size and modification time ("" when there are none).
-func localStamp(k packageKey) string {
+// localBuildRecent is the window in which equal-sized replacements may still share an mtime on a coarse filesystem
+// clock. Do not reuse a result captured in this window without reading the executable again once. Only small clock skew
+// counts as recent; a far-future timestamp must not disable reuse for the file's whole lifetime (#13298, #13326 review).
+const localBuildRecent = 2 * time.Second
+
+func localBuildMtimeRecent(now, mod time.Time) bool {
+	age := now.Sub(mod)
+	return age >= -localBuildRecent && age < localBuildRecent
+}
+
+// localStamp is what the local builds k may be taken from look like now: each candidate, its version file, any
+// package manifest in the dir, and the same-platform hub binary fallback, with size and modification time ("" when
+// there are none). recent says at least one file is inside localBuildRecent.
+func (p *nodePackages) localStamp(k packageKey) (stamp string, recent bool) {
 	if k.goos == "" || k.arch == "" {
-		return ""
+		return "", false
 	}
 	var b strings.Builder
+	now := p.clock()
+	addFile := func(path string) {
+		if st, err := os.Stat(path); err == nil {
+			fmt.Fprintf(&b, "%s|%d|%d\n", path, st.Size(), st.ModTime().UnixNano())
+			recent = recent || localBuildMtimeRecent(now, st.ModTime())
+		}
+	}
 	for _, dir := range localNodeDirs() {
+		addFile(filepath.Join(dir, update.PackageIndex))
+		if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			addFile(filepath.Join(dir, "manifest.json"))
+		}
 		for _, name := range localNodeNames(k.program, k.goos+"-"+k.arch) {
 			for _, f := range []string{name, name + ".version"} {
-				if st, err := os.Stat(filepath.Join(dir, f)); err == nil {
-					fmt.Fprintf(&b, "%s|%d|%d\n", filepath.Join(dir, f), st.Size(), st.ModTime().UnixNano())
-				}
+				addFile(filepath.Join(dir, f))
 			}
 		}
 	}
-	return b.String()
+	if hostPath := hostPersonadPath(k); hostPath != "" {
+		addFile(hostPath)
+	}
+	return b.String(), recent
 }
 
 // versionScan is carriesVersion's answer for a file as it was then.
@@ -469,6 +725,7 @@ type versionScan struct {
 	mod     time.Time
 	version string
 	carries bool
+	recent  bool // the file was inside localBuildRecent when scanned: confirm it once after that window too
 }
 
 // carriesVersion: the build at path can be version. A node installs a build only when its node-update-check prints
@@ -487,7 +744,8 @@ func (p *nodePackages) carriesVersion(path, version string) (bool, error) {
 	p.mu.Lock()
 	scan, ok := p.scans[path]
 	p.mu.Unlock()
-	if ok && scan.size == st.Size() && scan.mod.Equal(st.ModTime()) && scan.version == version {
+	recent := localBuildMtimeRecent(p.clock(), st.ModTime())
+	if ok && !recent && !scan.recent && scan.size == st.Size() && scan.mod.Equal(st.ModTime()) && scan.version == version {
 		return scan.carries, nil
 	}
 	carries, err := fileContains(path, []byte(version))
@@ -498,7 +756,7 @@ func (p *nodePackages) carriesVersion(path, version string) (bool, error) {
 	if p.scans == nil {
 		p.scans = map[string]versionScan{}
 	}
-	p.scans[path] = versionScan{size: st.Size(), mod: st.ModTime(), version: version, carries: carries}
+	p.scans[path] = versionScan{size: st.Size(), mod: st.ModTime(), version: version, carries: carries, recent: recent}
 	p.mu.Unlock()
 	return carries, nil
 }
@@ -543,7 +801,7 @@ func fileProgram(f update.File) string {
 }
 
 func remotePackage(k packageKey, m *update.Manifest, dir string, f update.File, fallback bool) nodePackage {
-	return nodePackage{Version: m.Version, Program: fileProgram(f), Fallback: fallback, goos: k.goos, arch: k.arch,
+	return nodePackage{Version: m.Version, Program: fileProgram(f), Fallback: fallback, goos: k.goos, arch: k.arch, edition: k.own.OrFull(),
 		base: k.base, dir: dir, file: f, build: m.Build, nodeProtocol: m.NodeProtocol, nodeProtocolMin: m.NodeProtocolMin,
 		nodeCapabilities: m.NodeCapabilities}
 }
@@ -569,14 +827,26 @@ func redacted(err error, address string) error {
 	return errors.New(text)
 }
 
-// fetchManifest reads a release manifest (dl/<version>/manifest.json, dl/latest.json): errNoManifest when the site
-// has none (404).
+// fetchManifest reads a release manifest of this manager's edition (dl/<version>/manifest.json, dl/latest.json; the
+// core edition's core-manifest.json, core-latest.json): errNoManifest when the site has none (404). One of the other
+// edition, whatever name it was served under, is an error: none of its builds is sent.
 func (d *Devices) fetchManifest(ctx context.Context, u string) (*update.Manifest, error) {
 	client, err := d.packageClient(packageLookup)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, packageLookup)
+	m, err := readPackageManifest(ctx, client, u)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.ValidateEdition(d.edition()); err != nil {
+		return nil, redacted(fmt.Errorf("%s: %w", u, err), u)
+	}
+	return m, nil
+}
+
+func readPackageManifest(ctx context.Context, client *http.Client, u string) (*update.Manifest, error) {
+	ctx, cancel := context.WithTimeout(ctx, packageLookupBudget)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -642,6 +912,10 @@ func readCacheEntry(k packageKey, dir string) (nodePackage, packageCacheEntry, b
 	if err != nil || json.Unmarshal(b, &e) != nil || e.Program != k.program || e.OS != k.goos || e.Arch != k.arch || !fileExists(bin) {
 		return nodePackage{}, e, false
 	}
+	// A cache another edition of the manager filled on this data directory is not this one's.
+	if got, ok := update.EditionOf(bin); ok && got != k.own.OrFull() {
+		return nodePackage{}, e, false
+	}
 	return nodePackage{Version: e.Version, Program: e.Program, goos: k.goos, arch: k.arch, path: bin,
 		file: update.File{Name: name + ".gz", BinarySHA256: e.BinarySHA256}, build: e.Build, nodeProtocol: e.NodeProtocol,
 		nodeProtocolMin: e.NodeProtocolMin, nodeCapabilities: e.NodeCapabilities}, e, true
@@ -688,6 +962,10 @@ func cachedFallback(k packageKey) (nodePackage, bool) {
 
 // fetchPackage is p as a file on this machine: its own, the cache's, or downloaded into the cache and checked.
 func (d *Devices) fetchPackage(ctx context.Context, p nodePackage) (string, error) {
+	if p.development != nil {
+		path, _, err := d.fetchDevelopment(ctx, p)
+		return path, err
+	}
 	if p.path != "" {
 		if root := identity.NodePackageCacheDir(); strings.HasPrefix(p.path, root+string(filepath.Separator)) {
 			now := d.packages.clock() // a cached build used now (a stand-in): pruneCache keeps its dir a while
@@ -796,23 +1074,23 @@ func (d *Devices) downloadPackage(ctx context.Context, p nodePackage, bin, entry
 		return err
 	}
 	defer os.RemoveAll(stage)
-	client, err := d.packageClient(packageDownload)
+	client, err := d.packageClient(0)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, packageDownload)
-	defer cancel()
+	client = idleHTTPClient(client, packageDownloadIdle)
+	manifest := &update.Manifest{Version: p.Version, Build: p.build, Edition: p.edition.Marker()}
 	var got string
 	if p.flat && update.ReleaseBase(p.base, p.Version) != "" {
 		// GitHub's moving base would redirect the legacy <version>/<file> path to a duplicate-version URL.
 		// Go straight to the release's own tag, retaining DownloadRelease's missing-tag fallback.
-		got, err = update.DownloadRelease(ctx, client, p.base, &update.Manifest{Version: p.Version, Build: p.build}, p.file, stage)
+		got, err = update.DownloadRelease(ctx, client, p.base, manifest, p.file, stage)
 	} else {
 		got, err = update.Download(ctx, client, p.base+"/"+url.PathEscape(p.dir), p.file, stage) // size, sha256, binary_sha256
 		if p.flat && update.IsNotFound(err) {
 			// No dl/<version>/ there: the file beside latest.json, checked against the same manifest; a release
 			// published since the lookup is said as such (#9263).
-			got, err = update.DownloadRelease(ctx, client, p.base, &update.Manifest{Version: p.Version, Build: p.build}, p.file, stage)
+			got, err = update.DownloadRelease(ctx, client, p.base, manifest, p.file, stage)
 		}
 	}
 	if err != nil {
@@ -870,17 +1148,38 @@ func checkPackagePlatform(path, goos, goarch, program string) error {
 	return nil
 }
 
+// checkPackageEdition: path is a build of edition want. Read from the Go build info, so nothing is run and any
+// platform's build is told; a file without build info was refused by checkPackagePlatform already.
+func checkPackageEdition(path string, want nodeproto.Edition) error {
+	if want == "" {
+		return errors.New("the node names an edition this manager does not know")
+	}
+	got, ok := update.EditionOf(path)
+	if !ok {
+		return errors.New("not a Go executable")
+	}
+	if got != want {
+		return fmt.Errorf("it is the %s edition, the node runs the %s edition", got, want)
+	}
+	return nil
+}
+
 // checkPackageBuild: the file is a build for p's OS and architecture of p's kind of program, and on this machine's
 // own platform it runs and says the release's version and build.
 func checkPackageBuild(ctx context.Context, path string, p nodePackage) error {
 	if err := checkPackagePlatform(path, p.goos, p.arch, p.Program); err != nil {
 		return err
 	}
+	if p.edition != "" {
+		if err := checkPackageEdition(path, p.edition); err != nil {
+			return err
+		}
+	}
 	if p.goos == runtime.GOOS && p.arch == runtime.GOARCH {
 		if err := os.Chmod(path, 0o755); err != nil {
 			return err
 		}
-		return update.CheckBinary(ctx, path, &update.Manifest{Version: p.Version, Build: p.build})
+		return update.CheckBinary(ctx, path, &update.Manifest{Version: p.Version, Build: p.build, Edition: p.edition.Marker()})
 	}
 	return nil
 }

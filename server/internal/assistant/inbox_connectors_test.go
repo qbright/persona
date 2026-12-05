@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -11,41 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
-
-// inboxConnector is a connector with an inbox, on made-up data.
-type inboxConnector struct {
-	things  []connector.InboxThing
-	replies []string
-}
-
-func (*inboxConnector) ID() string   { return "example" }
-func (*inboxConnector) Name() string { return "Example" }
-func (*inboxConnector) Manifest() connector.Manifest {
-	return connector.Manifest{Capabilities: []connector.Capability{connector.CapInbox}, Kinds: []string{"review_requested"}}
-}
-func (c *inboxConnector) Collect(context.Context) ([]connector.InboxThing, error) {
-	return c.things, nil
-}
-func (c *inboxConnector) Reply(_ context.Context, r connector.InboxReply) error {
-	c.replies = append(c.replies, r.Thread+": "+r.Text)
-	return nil
-}
-
-func thing(last string, at time.Time) connector.InboxThing {
-	return connector.InboxThing{Thread: "example-org/example-repo#12", Kind: "review_requested", Label: "请你 review",
-		Title: "Add the example", Sender: "bob", Preview: "请看一下", Context: "上下文", At: at, Last: last,
-		URL: "https://github.com/example-org/example-repo/pull/12", ReplyTo: "评论到 example-org/example-repo#12", CanReply: true, Tier: TierAction}
-}
-
-func openItems(h *inboxHub) []*InboxItem {
-	var out []*InboxItem
-	for _, it := range h.inbox.items {
-		if it.open() {
-			out = append(out, it)
-		}
-	}
-	return out
-}
 
 // One open item per thread gathers its moves; done, a later move starts a new item, the same one does not; a thing
 // that is over closes the open item.
@@ -532,5 +499,36 @@ func TestAMoveCountsWhatItBringsWhereTheSourceSaysSo(t *testing.T) {
 				t.Fatalf("the merged received entry: %+v", last)
 			}
 		}
+	}
+}
+
+// A source's rows are moves, not the list of what exists: a thread a round does not hand keeps its item as it was, open
+// and unchanged (#13637: a switched source hands its connector's latest answer, which a thread can fall out of, and a
+// batch it related no longer comes). Only a row that says it is done closes an item.
+func TestAThreadARoundDoesNotHandKeepsItsItem(t *testing.T) {
+	h := newInboxHub(t)
+	ctx, now := context.Background(), time.Now()
+	row := func(thread, last string) connector.InboxThing {
+		th := thing(last, now.Add(-time.Hour))
+		th.Thread = thread
+		return th
+	}
+	src := assistantwire.InboxSource{ID: "example", Name: "Example", Things: []connector.InboxThing{row("x", "1"), row("y", "1")}}
+	h.collectSource(ctx, src)
+	var y *InboxItem
+	for _, it := range openItems(h) {
+		if it.Connector.Thread == "y" {
+			y = it
+		}
+	}
+	if len(openItems(h)) != 2 || y == nil {
+		t.Fatalf("open items: %+v", openItems(h))
+	}
+	src.Things = []connector.InboxThing{row("x", "2")}
+	h.collectSource(ctx, src)
+	src.Things = nil
+	h.collectSource(ctx, src)
+	if !y.open() || y.Last != "1" || y.Count != 1 || len(openItems(h)) != 2 {
+		t.Fatalf("y after rounds without it: open %v last %s count %d; %d open", y.open(), y.Last, y.Count, len(openItems(h)))
 	}
 }

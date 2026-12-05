@@ -14,16 +14,243 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
+	"github.com/nwverse/persona/server/internal/update/updatetest"
 )
 
+// assertDevelopmentBinaryEditions runs the installer check against real full and core executables of the manifest's
+// version. Its own edition passes; the other is refused in either direction.
+func assertDevelopmentBinaryEditions(t *testing.T, m *update.Manifest) {
+	t.Helper()
+	line := fmt.Sprintf("%s\nchannel release, build %d", m.Version, m.Build)
+	source := fmt.Sprintf("package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Print(%q) }\n", line)
+	full := updatetest.ProgramSource(t, nodeproto.ProgramPersonad, "", "", source)
+	core := updatetest.CoreProgramSource(t, nodeproto.ProgramPersonad, "", "", source)
+	for _, tc := range []struct {
+		name    string
+		bin     string
+		edition nodeproto.Edition
+	}{{"full", full, nodeproto.EditionFull}, {"core", core, nodeproto.EditionCore}} {
+		err := update.CheckBinary(context.Background(), tc.bin, m)
+		if tc.edition.Marker() == m.Edition && err != nil {
+			t.Fatalf("a %s hub refused its own %s build: %v", m.Edition, tc.name, err)
+		}
+		if tc.edition.Marker() != m.Edition && (err == nil || !strings.Contains(err.Error(), "edition")) {
+			t.Fatalf("manifest edition %q accepted a %s build: %v", m.Edition, tc.name, err)
+		}
+	}
+}
+
+func TestDevelopmentCheckManifestKeepsHubEdition(t *testing.T) {
+	for _, edition := range []nodeproto.Edition{nodeproto.EditionFull, nodeproto.EditionCore} {
+		t.Run(string(edition), func(t *testing.T) {
+			h := newTestHub(t)
+			h.build.Edition = edition
+			u := h.upd
+			h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
+			candidate := &update.DevelopmentCandidate{Branch: "main", Commit: strings.Repeat("b", 40)}
+			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+				*result.(*update.DevelopmentCandidate) = *candidate
+				return nil
+			}
+			r, err := u.checkDevelopment(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Manifest.Edition != edition.Marker() {
+				t.Fatalf("development manifest edition %q, hub %q", r.Manifest.Edition, edition)
+			}
+			assertDevelopmentBinaryEditions(t, r.Manifest)
+			// Reusing the same published candidate must not drop the edition either.
+			again, err := u.checkDevelopment(context.Background())
+			if err != nil || again.Manifest.Edition != edition.Marker() {
+				t.Fatalf("repeated check edition %q: %v", again.Manifest.Edition, err)
+			}
+		})
+	}
+}
+
+func TestDevelopmentBackupManifestKeepsHubEdition(t *testing.T) {
+	for _, edition := range []nodeproto.Edition{nodeproto.EditionFull, nodeproto.EditionCore} {
+		t.Run(string(edition), func(t *testing.T) {
+			h := newTestHub(t)
+			h.build.Edition = edition
+			u := h.upd
+			u.loaded, u.settings.Source = true, "web-dev"
+			h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
+			chosen := update.DevelopmentVersion{ID: "snapshot-fixture", Version: "web-dev-backup", Build: 202611010001,
+				Commit: strings.Repeat("b", 40), UpdatedAt: "2026-11-01T10:00:00Z"}
+			started, unblock := make(chan struct{}), make(chan struct{})
+			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+				if operation == "prepare_backup" {
+					close(started)
+					<-unblock
+					return errors.New("stop after capturing the restore manifest")
+				}
+				if operation == "preflight" {
+					return nil
+				}
+				if operation != "backups" {
+					return fmt.Errorf("unexpected operation %s", operation)
+				}
+				encoded, _ := json.Marshal(map[string]any{"backups": []update.DevelopmentVersion{chosen}})
+				return json.Unmarshal(encoded, result)
+			}
+			if err := u.beginDevelopmentRestore(context.Background(), chosen.ID); err != nil {
+				t.Fatal(err)
+			}
+			<-started
+			u.mu.Lock()
+			manifest := *u.release.Manifest
+			u.mu.Unlock()
+			close(unblock)
+			waitFor(t, "the fixture restore to stop", func() bool { return u.view().State == "failed" })
+			if manifest.Edition != edition.Marker() {
+				t.Fatalf("backup manifest edition %q, hub %q", manifest.Edition, edition)
+			}
+			assertDevelopmentBinaryEditions(t, &manifest)
+		})
+	}
+}
+
+func TestDevelopmentBuildManifestKeepsEditionAndLocalNames(t *testing.T) {
+	for _, edition := range []nodeproto.Edition{nodeproto.EditionFull, nodeproto.EditionCore} {
+		t.Run(string(edition), func(t *testing.T) {
+			h := newTestHub(t)
+			u := h.upd
+			artifacts := t.TempDir()
+			m := &update.Manifest{Version: "web-dev-backup", Build: 202611010001, Commit: strings.Repeat("b", 40), Edition: edition.Marker()}
+			line := fmt.Sprintf("%s\nchannel release, build %d", m.Version, m.Build)
+			source := fmt.Sprintf("package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Print(%q) }\n", line)
+			build := updatetest.ProgramSource(t, nodeproto.ProgramPersonad, "", "", source)
+			if edition == nodeproto.EditionCore {
+				build = updatetest.CoreProgramSource(t, nodeproto.ProgramPersonad, "", "", source)
+			}
+			binary, err := os.ReadFile(build)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plat := runtime.GOOS + "-" + runtime.GOARCH
+			if err := os.WriteFile(filepath.Join(artifacts, "personad-"+plat+".gz"), gz(binary), 0600); err != nil {
+				t.Fatal(err)
+			}
+			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+				if operation != "prepare_backup" {
+					return fmt.Errorf("unexpected operation %s", operation)
+				}
+				encoded, _ := json.Marshal(map[string]any{"artifacts": artifacts})
+				return json.Unmarshal(encoded, result)
+			}
+			r := &update.Published{Manifest: m, Development: &update.DevelopmentCandidate{Commit: m.Commit, BackupID: "snapshot-fixture"}}
+			if err := u.buildDevelopment(context.Background(), r); err != nil {
+				t.Fatal(err)
+			}
+			file := r.Manifest.Files[plat]
+			if r.Manifest.Edition != edition.Marker() || file.Served != "" {
+				t.Fatalf("local manifest edition %q, served %q", r.Manifest.Edition, file.Served)
+			}
+			downloaded, err := u.download(context.Background(), r.Manifest, file, t.TempDir(), r.Source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := update.CheckBinary(context.Background(), downloaded, r.Manifest); err != nil {
+				t.Fatalf("the hub's own %s development build: %v", edition, err)
+			}
+		})
+	}
+}
+
+func TestDevelopmentBuildForwardsReleaseURL(t *testing.T) {
+	for _, tc := range []struct {
+		name, version, embedded, configured, wantURL string
+		privateOnly                                  bool
+	}{
+		{name: "first Web development build", version: "v0.7.0", wantURL: "https://github.com/nwverse/persona/releases/latest/download"},
+		{name: "existing Web development build", version: "web-dev-fixture", wantURL: "https://github.com/nwverse/persona/releases/latest/download"},
+		{name: "embedded source", version: "web-dev-fixture", embedded: "https://mirror.example.com/dl", wantURL: "https://mirror.example.com/dl"},
+		{name: "configured source", version: "web-dev-fixture", embedded: "https://mirror.example.com/dl", configured: "file:///opt/persona-mirror", wantURL: "file:///opt/persona-mirror"},
+		{name: "invalid source", version: "web-dev-fixture", configured: "https://mirror.example.com/dl/latest.json"},
+		{name: "private network", version: "web-dev-fixture", privateOnly: true},
+		{name: "private network with a mirror", version: "web-dev-fixture", configured: "file:///opt/persona-mirror", wantURL: "file:///opt/persona-mirror", privateOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHub(t)
+			h.version = tc.version
+			h.build = update.Make(h.version, update.Release, "202611171200", tc.embedded)
+			h.cfg.Update.URL = tc.configured
+			h.cfg.Security.PrivateNetworkOnly = tc.privateOnly
+			h.upd.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, input map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
+				if operation != "build" || input["release_url"] != tc.wantURL {
+					t.Errorf("helper operation %q and release_url %q, want build and %q", operation, input["release_url"], tc.wantURL)
+				}
+				return context.Canceled
+			}
+			candidate := &update.Published{
+				Manifest:    &update.Manifest{Version: "web-dev-next", Build: 202611181200},
+				Development: &update.DevelopmentCandidate{Branch: "main", Commit: strings.Repeat("b", 40)},
+			}
+			if err := h.upd.buildDevelopment(context.Background(), candidate); !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected the build fixture to stop after inspecting the request, got %v", err)
+			}
+		})
+	}
+}
+
+func TestDevelopmentProgressStatusAndCleanup(t *testing.T) {
+	for _, c := range []struct{ operation, first, step, next string }{
+		{"build", "fetch", "go_build", "downloading"},
+		{"backup", "quiesce", "archive_files", "updated"},
+		{"prepare_backup", "verify_snapshot", "prepare_artifacts", "rolled_back"},
+	} {
+		t.Run(c.operation, func(t *testing.T) {
+			h, _, _, _ := updatingHub(t, newPublisher(t, "unused", 202611021700), update.Release)
+			u := h.upd
+			first := update.DevelopmentStep(c.operation, c.first)
+			u.startDevelopmentPhase(first, "legacy")
+			if v, _ := getUpdate(t, u); v.DevelopmentProgress == nil || v.DevelopmentProgress.Step != c.first {
+				t.Fatalf("missing initial development step: %+v", v.DevelopmentProgress)
+			}
+			var late func(update.DevelopmentProgress)
+			p := update.DevelopmentStep(c.operation, c.step)
+			done, total := int64(0), int64(3)
+			p.ItemDone, p.ItemTotal, p.ElapsedSeconds = &done, &total, 29
+			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, _ any, _ func(), report func(update.DevelopmentProgress)) error {
+				late = report
+				report(p)
+				v, raw := getUpdate(t, u)
+				if got := v.DevelopmentProgress; got == nil || got.Step != c.step || got.Phase != first.Phase ||
+					got.ItemDone == nil || *got.ItemDone != 0 || got.ElapsedSeconds != p.ElapsedSeconds || raw["progress"] != "legacy" {
+					t.Fatalf("wrong in-flight status: %+v", v)
+				}
+				return nil
+			}
+			if err := u.runDevelopment(context.Background(), c.operation, nil, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			u.set(c.next, "next", "")
+			late(p)
+			if v, raw := getUpdate(t, u); v.State != c.next || raw["development_progress"] != nil || raw["progress"] != "next" {
+				t.Fatalf("stale progress after the phase: %+v", v)
+			}
+		})
+	}
+}
+
 func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T) {
-	for _, corrupt := range []bool{false, true} {
-		t.Run(fmt.Sprint(corrupt), func(t *testing.T) {
+	for _, test := range []string{"ordinary", "damaged", "blocked", "advanced Manager"} {
+		t.Run(test, func(t *testing.T) {
+			corrupt, blocked, advanced := test == "damaged", test == "blocked", test == "advanced Manager"
 			p := newPublisher(t, "unused", 202611021700)
 			h, machine, target, execs := updatingHub(t, p, "release")
+			if advanced {
+				releaseAdmissionDatabases(t, h, db.ManagerMigrationTrack())
+			}
 			u := h.upd
 			u.client = newUpdater(h).client
 			nodes := t.TempDir()
@@ -38,15 +265,18 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 			version := update.DevelopmentVersion{ID: "snapshot-fixture", Version: "web-dev-older", Build: 202611010001, Commit: strings.Repeat("b", 40), UpdatedAt: "2026-11-01T10:00:00Z"}
 			prepared := filepath.Join(u.dir, "development", "prepare_backup-fixture", "artifacts")
 			phases := make(chan string, 8)
-			u.devRun = func(ctx context.Context, cfg *update.DevelopmentConfig, dir, operation string, input map[string]any, result any) error {
+			u.devRun = func(ctx context.Context, cfg *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, _ func(), report func(update.DevelopmentProgress)) error {
 				phases <- operation
 				var response any
 				switch operation {
+				case "preflight":
+					return nil
 				case "backups":
 					response = map[string]any{"backups": []update.DevelopmentVersion{version}}
 				case "prepare_backup":
 					if corrupt {
-						return errors.New("corrupt snapshot")
+						report(update.DevelopmentStep(operation, "verify_snapshot"))
+						return errors.New("corrupt snapshot at /fixture/private/snapshot")
 					}
 					if input["backup_id"] != version.ID {
 						return errors.New("wrong backup")
@@ -57,7 +287,11 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 					}
 					script := []byte(fmt.Sprintf("#!/bin/sh\necho %s\necho 'channel release, build %d'\n", version.Version, version.Build))
 					os.WriteFile(filepath.Join(artifacts, "personad-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), gz(script), 0600)
-					response = map[string]any{"artifacts": artifacts}
+					selection := map[string]any{"artifacts": artifacts}
+					if blocked {
+						selection["hub_preflight"] = json.RawMessage(`{"format":1,"client":{"min_app_build":1}}`)
+					}
+					response = selection
 				case "backup":
 					response = update.DevelopmentBackup{ID: "snapshot-current", Retained: 3}
 				default:
@@ -88,12 +322,31 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 			}
 			if corrupt {
 				waitFor(t, "preparation failure", func() bool { return u.view().State == "failed" })
+				v, raw := getUpdate(t, u)
+				want := su(u.h.requestLang(httptest.NewRequest(http.MethodGet, "/", nil)), "development_step_verify_snapshot")
+				if raw["development_progress"] != nil || !strings.Contains(v.Error, "prepare_backup.log") ||
+					!strings.Contains(v.Error, want) || strings.Contains(v.Error, "/fixture/private") {
+					t.Fatalf("failure did not clear progress or safely name the step: %v", raw)
+				}
 				if len(execs()) != 0 {
 					t.Fatal("restarted with corrupt backup")
 				}
 				old, _ := os.ReadFile(target)
 				if !strings.Contains(string(old), "echo old") {
 					t.Fatal("current program changed")
+				}
+			} else if blocked || advanced {
+				setSessions(machine)
+				waitForUpdate(t, u, "backup preflight refusal", func() bool { return u.view().State == "failed" || len(execs()) != 0 })
+				view := u.view()
+				if view.Upgrade == nil || !preflightBlocked(view.Upgrade.Checks) || len(execs()) != 0 {
+					t.Fatalf("backup passed an invalid preflight: %+v", view)
+				}
+				if advanced && view.Upgrade.Checks[0].Code != proto.HubUpgradeCodeDatabaseIncompatible {
+					t.Fatalf("backup refusal did not report database incompatibility: %+v", view.Upgrade.Checks)
+				}
+				if old, err := os.ReadFile(target); err != nil || !strings.Contains(string(old), "echo old") {
+					t.Fatalf("blocked backup changed the running binary: %v", err)
 				}
 			} else {
 				waitFor(t, "idle wait", func() bool {
@@ -116,7 +369,7 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 					t.Fatal("duplicate application accepted")
 				}
 				setSessions(machine)
-				waitFor(t, "shared restart", func() bool { return len(execs()) == 1 })
+				waitForUpdate(t, u, "shared restart", func() bool { return len(execs()) == 1 })
 				var pending update.Pending
 				if ok, err := update.Load(update.PendingPath(u.dir), &pending); !ok || err != nil {
 					t.Fatal(err)
@@ -153,8 +406,8 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 			if slices.Contains(got, "build") || slices.Contains(got, "resolve") {
 				t.Fatal(got)
 			}
-			if !corrupt && !slices.Contains(got, "backup") {
-				t.Fatal("current state was not backed up")
+			if slices.Contains(got, "backup") != (!corrupt && !blocked && !advanced) {
+				t.Fatalf("unexpected pre-switch backup disposition: %v", got)
 			}
 		})
 	}
@@ -201,10 +454,11 @@ func TestDevelopmentBackupSettingsAreValidatedAndExposed(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 	v, raw := getUpdate(t, u)
-	if v.Development.BackupDirectory != dir || v.Development.BackupRetain != 5 || !v.Development.BuiltinQuiesce {
+	// Directories come back with symlinks resolved (on macOS /tmp and /var are /private/…): compare them as the hub does.
+	if !backup.SamePath(v.Development.BackupDirectory, dir) || v.Development.BackupRetain != 5 || !v.Development.BuiltinQuiesce {
 		t.Fatalf("settings not exposed: %+v", v.Development)
 	}
-	if v.Development.BackupDefaultDirectory != filepath.Join(h.cfg.dir, "update", "development-backups") {
+	if !backup.SamePath(v.Development.BackupDefaultDirectory, filepath.Join(h.cfg.dir, "update", "development-backups")) {
 		t.Fatalf("recommended directory = %q", v.Development.BackupDefaultDirectory)
 	}
 	if raw["development"].(map[string]any)["backup_retain"] != float64(5) {
@@ -296,7 +550,7 @@ func TestDevelopmentFolderChangeRefusedWhileRecoveryPending(t *testing.T) {
 	if w.Code != http.StatusConflict {
 		t.Fatalf("folder changed with a coordination marker: %d %s", w.Code, w.Body.String())
 	}
-	if v, _ := getUpdate(t, u); v.Development.BackupDirectory != current {
+	if v, _ := getUpdate(t, u); !backup.SamePath(v.Development.BackupDirectory, current) {
 		t.Fatalf("refused change moved the folder: %q", v.Development.BackupDirectory)
 	}
 	if err := os.Remove(filepath.Join(current, "coordination-pending.json")); err != nil {
@@ -314,7 +568,7 @@ func TestDevelopmentFolderChangeRefusedWhileRecoveryPending(t *testing.T) {
 	if w := nodePolicyRequest(t, u, http.MethodPut, fmt.Sprintf(`{"development_backup_directory":%q}`, other)); w.Code != http.StatusOK {
 		t.Fatal(w.Body.String())
 	}
-	if v, _ := getUpdate(t, u); v.Development.BackupDirectory != other {
+	if v, _ := getUpdate(t, u); !backup.SamePath(v.Development.BackupDirectory, other) {
 		t.Fatalf("folder after recovery = %q", v.Development.BackupDirectory)
 	}
 }
@@ -373,7 +627,7 @@ func TestDevelopmentBackupsAPIDistinguishesFailureFromEmptyList(t *testing.T) {
 	u.loaded, u.settings.Source = true, "web-dev"
 	h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
 	failed := true
-	u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, _ any) error {
+	u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
 		if failed {
 			return errors.New("fixture unavailable backup directory")
 		}
@@ -407,6 +661,7 @@ func TestDevelopmentPlatformsFollowRegisteredMachines(t *testing.T) {
 	}{
 		{"mac", "darwin", "arm64", false, true},
 		{"same-platform", "darwin", "arm64", false, true},
+		{"remote-only", "linux", "riscv64", true, true},
 		{"offline", "linux", "arm64", true, true},
 		{"never-seen", "", "", true, true},
 		{"partial", "linux", "", true, true},
@@ -425,7 +680,12 @@ func TestDevelopmentPlatformsFollowRegisteredMachines(t *testing.T) {
 		}
 		h.machines, h.byID[c.id] = append(h.machines, m), m
 	}
-	want := []string{own, "darwin-arm64", "linux-arm64"}
+	h.devices.assign = map[string]string{"mac": "remote", "remote-only": "remote"}
+	if h.entryOwner("mac") != "remote" || !h.upd.developmentAvailable() {
+		t.Fatal("a remote assistant owning a computer should allow built-in quiesce")
+	}
+	h.bus.current = map[string]*busConn{"remote": {presence: busPresence{ID: "remote", Role: bus.RoleManager, OS: "windows", Arch: "amd64"}}}
+	want := []string{own, "darwin-arm64", "linux-arm64", "linux-riscv64", "windows-amd64"}
 	slices.Sort(want)
 	if got := h.upd.developmentPlatforms(); !slices.Equal(got, slices.Compact(want)) {
 		t.Fatalf("platforms %v, want %v", got, want)
@@ -466,7 +726,7 @@ func TestDevelopmentRejectsUnrebuiltPackagesThatCannotBeSetAside(t *testing.T) {
 	if err := os.Mkdir(stale+".prev", 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.upd.updateNodes(context.Background(), t.TempDir(), "previous-version", &update.DevelopmentCandidate{}); err == nil {
+	if err := h.upd.updateNodes(update.Pending{Nodes: t.TempDir(), FromVersion: "previous-version", Development: &update.DevelopmentCandidate{}}); err == nil {
 		t.Fatal("accepted stale packages that still claim the new version")
 	}
 }
@@ -539,7 +799,7 @@ func TestDevelopmentRepeatedCheckDoesNotMutatePublishedCandidate(t *testing.T) {
 			published := &update.Published{Manifest: &update.Manifest{Version: "frozen", Build: 202611130001}, Development: candidate}
 			u.release, u.running = published, active
 			u.settings.History = []updateRecord{{Source: "web-dev", Commit: candidate.Commit, Result: "rolled_back", ToBuild: 202611120001, ToVersion: "previous-attempt"}}
-			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any) error {
+			u.devRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
 				*result.(*update.DevelopmentCandidate) = *candidate
 				return nil
 			}
@@ -593,7 +853,7 @@ func TestDevelopmentHeldHistorySkipsUnbuiltBadAndUnresolvedCandidates(t *testing
 }
 
 func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
-	for _, failure := range []string{"", "automatic", "build", "backup", "adopt", "preimage", "partial", "restore"} {
+	for _, failure := range []string{"", "automatic", "preflight", "build", "backup", "adopt", "preimage", "partial", "restore", "upgrade_policy"} {
 		t.Run(failure, func(t *testing.T) {
 			p := newPublisher(t, "unused", 202611021700)
 			h, machine, target, execs := updatingHub(t, p, "release")
@@ -625,8 +885,24 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 				os.Mkdir(filepath.Join(filepath.Dir(target), "persona-manager.new"), 0700)
 			}
 			var phases []string
-			u.devRun = func(ctx context.Context, c *update.DevelopmentConfig, dir, operation string, input map[string]any, result any) error {
+			u.devRun = func(ctx context.Context, c *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
 				phases = append(phases, operation)
+				if operation == "preflight" && failure == "preflight" {
+					// Run the embedded helper against a synthetic installation.
+					home := t.TempDir()
+					if err := os.WriteFile(filepath.Join(home, "hub.json"), []byte(`{"database_url":"fixture-secret"}`), 0600); err != nil {
+						t.Fatal(err)
+					}
+					c.Backup.Directory = t.TempDir()
+					if err := os.Chmod(c.Backup.Directory, 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(c.Backup.Directory, "coordination-pending.json"), nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+					input["runtime"], input["hub_database"] = home, "fixture-secret"
+					return update.DevelopmentRequest(ctx, c, dir, operation, input, result, nil, nil)
+				}
 				if operation == failure {
 					return errors.New("fixture phase failed")
 				}
@@ -648,6 +924,16 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 					os.WriteFile(filepath.Join(artifacts, "personad-plan9-arm.gz"), gz([]byte("development node")), 0600)
 					for _, name := range update.ProgramNames {
 						os.WriteFile(filepath.Join(artifacts, name+"-"+runtime.GOOS+"-"+runtime.GOARCH+".gz"), gz(script), 0600)
+					}
+					manifest, err := update.BuildManifest(artifacts, update.Manifest{Version: input["version"].(string), Build: input["build"].(int64), Commit: strings.Repeat("b", 40)})
+					if err != nil {
+						return err
+					}
+					if failure == "upgrade_policy" {
+						manifest.HubPreflight = json.RawMessage(`{"format":1,"client":{"min_app_build":1}}`)
+					}
+					if err := update.Save(filepath.Join(artifacts, "manifest.json"), manifest); err != nil {
+						return err
 					}
 					response = map[string]any{"artifacts": artifacts, "ancestors": []string{h.build.Commit, strings.Repeat("b", 40)}}
 				case "backup":
@@ -683,7 +969,17 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 					t.Fatal("explicit automatic update not scheduled")
 				}
 			}
-			u.install(context.Background(), automatic)
+			if failure == "upgrade_policy" {
+				if err := u.beginTarget(t.Context(), true, "latest"); err != nil {
+					t.Fatal(err)
+				}
+				waitForUpdate(t, u, "latest preflight refusal", func() bool { return u.view().State == "failed" })
+				if view := u.view(); view.Upgrade == nil || !preflightBlocked(view.Upgrade.Checks) || slices.Contains(phases, "backup") {
+					t.Fatalf("latest candidate passed an invalid preflight: %+v, %v", view, phases)
+				}
+			} else {
+				u.install(context.Background(), automatic)
+			}
 			if failure == "restore" {
 				var pending update.Pending
 				if ok, err := update.Load(update.PendingPath(u.dir), &pending); !ok || err != nil {
@@ -732,7 +1028,14 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 				if u.adoptionUnresolved() {
 					t.Fatal("fully restored attempt kept an unresolved fence")
 				}
-				if failure == "build" && len(phases) != 2 {
+				if failure == "preflight" {
+					want := su(h.userLang(), "backup_reason_coordination")
+					if !slices.Equal(phases, []string{"resolve", "preflight"}) || !strings.Contains(u.view().Error, want) || strings.Contains(u.view().Error, "fixture-secret") ||
+						!strings.Contains(u.view().Error, su(h.userLang(), "development_step_preflight")) {
+						t.Fatalf("wrong preflight failure: %v, %s", phases, u.view().Error)
+					}
+				}
+				if failure == "build" && !slices.Equal(phases, []string{"resolve", "preflight", "build"}) {
 					t.Fatal("backup ran after failed build")
 				}
 				return
@@ -753,7 +1056,19 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 			// Simulate the next process's confirmation without touching a real service.
 			h.build.Number = pending.ToBuild
 			h.version = pending.ToVersion
+			h.build.Commit = pending.Development.Commit
+			if offered, _ := u.confirmedDevelopment(); offered != nil {
+				t.Fatal("packages advertised while the watchdog owns the adoption")
+			}
 			u.confirm(context.Background(), pending)
+			offered, held := u.confirmedDevelopment()
+			if offered == nil || held || offered.Commit != pending.Development.Commit {
+				t.Fatal("confirmed adoption was not offered", offered)
+			}
+			var hosted update.Manifest
+			if ok, err := update.Load(filepath.Join(u.packageStore(), offered.Version, "manifest.json"), &hosted); !ok || err != nil || hosted.Commit != offered.Commit || hosted.Files["plan9-arm"].BinarySHA256 == "" {
+				t.Fatal("confirmed packages did not survive staging cleanup", err)
+			}
 			if _, err := os.Stat(filepath.Join(nodes, "personad-"+runtime.GOOS+"-"+runtime.GOARCH)); err != nil {
 				t.Fatal("manual node package missing with automatic fleet updates off", err)
 			}
@@ -793,7 +1108,7 @@ func TestDevelopmentBackupKeepsUnstagedPackageIdentity(t *testing.T) {
 			if broken {
 				write(filepath.Join(dir, "personad-linux-arm64.version"), "")
 			}
-			err := h.upd.updateNodes(context.Background(), staged, "before-rollback", &update.DevelopmentCandidate{BackupID: "snapshot-fixture"})
+			err := h.upd.updateNodes(update.Pending{Nodes: staged, FromVersion: "before-rollback", Development: &update.DevelopmentCandidate{BackupID: "snapshot-fixture"}})
 			if broken {
 				if err == nil {
 					t.Fatal("accepted an unknown retained version")

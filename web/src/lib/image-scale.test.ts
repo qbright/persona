@@ -31,6 +31,24 @@ describe("fitPicture", () => {
     expect(drawn).toEqual([]);
   });
 
+  it("passes a GIF at the dimension and byte limits through as image/gif", async () => {
+    const { max_side, image_bytes } = DEFAULT_IMAGE_LIMITS;
+    globalThis.createImageBitmap = bitmap(max_side, 800) as unknown as typeof createImageBitmap;
+    const gif = new Blob([new Uint8Array(image_bytes)], { type: "image/gif" });
+    expect(await fitPicture(gif, DEFAULT_IMAGE_LIMITS)).toEqual({ mime: "image/gif", data: String(image_bytes) });
+    expect(HTMLCanvasElement.prototype.toBlob).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { limit: "dimensions", height: DEFAULT_IMAGE_LIMITS.max_side + 1, size: 2000 },
+    { limit: "bytes", height: 1200, size: DEFAULT_IMAGE_LIMITS.image_bytes + 1 },
+  ])("returns null for a GIF over the $limit limit without encoding it on canvas", async ({ height, size }) => {
+    globalThis.createImageBitmap = bitmap(800, height) as unknown as typeof createImageBitmap;
+    const gif = new Blob([new Uint8Array(size)], { type: "image/gif" });
+    expect(await fitPicture(gif, DEFAULT_IMAGE_LIMITS)).toBeNull();
+    expect(HTMLCanvasElement.prototype.toBlob).not.toHaveBeenCalled();
+  });
+
   it("scales a camera photo to 1600 on its long side as a JPEG at 0.75", async () => {
     globalThis.createImageBitmap = bitmap(4032, 3024) as unknown as typeof createImageBitmap;
     const fit = await fitPicture(new Blob([new Uint8Array(5_000_000)], { type: "image/heic" }), DEFAULT_IMAGE_LIMITS);
@@ -46,6 +64,24 @@ describe("fitPicture", () => {
     expect(drawn).toEqual([{ width: 800, height: 1600, quality: 0.75 }, { width: 800, height: 1600, quality: 0.6 }, { width: 640, height: 1280, quality: 0.6 }]);
     jpegBytes = () => 4_000_000;
     expect(await fitPicture(new Blob([new Uint8Array(9_000_000)], { type: "image/png" }), DEFAULT_IMAGE_LIMITS)).toBeNull();
+  });
+
+  it("tries the steps it is given, a PNG one without the white (#13797)", async () => {
+    globalThis.createImageBitmap = bitmap(6000, 3000) as unknown as typeof createImageBitmap;
+    const types: string[] = [];
+    const fills = vi.fn();
+    vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(() => ({ fillRect: fills, drawImage() {} }) as unknown as CanvasRenderingContext2D);
+    vi.mocked(HTMLCanvasElement.prototype.toBlob).mockImplementation(function (this: HTMLCanvasElement, done: BlobCallback, type?: string, quality?: number) {
+      types.push(type ?? "");
+      drawn.push({ width: this.width, height: this.height, quality: quality ?? 0 });
+      done(new Blob([new Uint8Array(type === "image/png" ? 2_000_000 : 900_000)], { type: type ?? "image/png" }));
+    });
+    const limits = { image_bytes: 1024 * 1024, max_side: 4096 };
+    const fit = await fitPicture(new Blob([new Uint8Array(3_000_000)], { type: "image/png" }), limits, [{ side: 4096, png: true }, { side: 2560, quality: 0.8 }]);
+    expect(fit).toEqual({ mime: "image/jpeg", data: "900000" });
+    expect(types).toEqual(["image/png", "image/jpeg"]);
+    expect(drawn).toEqual([{ width: 4096, height: 2048, quality: 0 }, { width: 2560, height: 1280, quality: 0.8 }]);
+    expect(fills).toHaveBeenCalledTimes(1);
   });
 
   it("gives up on a picture the page cannot read", async () => {

@@ -21,6 +21,7 @@ import persona.core.contracts.api.LarkMention
 import persona.core.designsystem.JAvatar
 import persona.core.designsystem.JRow
 import persona.core.designsystem.Tokens
+import persona.core.inbox.*
 
 /** Only a known group or a topic group offers the conversation's member picker. */
 fun larkMentionFeed(feedId: String, conversation: LarkConversation): String? =
@@ -106,6 +107,7 @@ internal fun LarkReplyComposerField(
     onSend: () -> Unit,
     placeholder: String,
     modifier: Modifier = Modifier,
+    sendEnabled: Boolean = true,
     accessory: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val query = mentionFeed?.takeIf { state.canEdit }?.let { larkMentionQuery(state.draft.text) }
@@ -122,7 +124,7 @@ internal fun LarkReplyComposerField(
             emptyList()
         }
     }
-    ReplyComposerField(state, composer::update, onSend, placeholder, modifier, accessory = {
+    ReplyComposerField(state, composer::update, onSend, placeholder, modifier, sendEnabled = sendEnabled, accessory = {
         if (query != null) {
             LarkMentionPicker(query, members, onPick = { picked ->
                 composer.mention(picked)

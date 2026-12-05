@@ -1,6 +1,12 @@
 import SwiftUI
 import PersonaWire
 
+/// The listed row for a saved pick: exact IDs before the hub's folded aliases, without adding an "Other Model" row.
+nonisolated func assistantModelOption(_ id: String?, in models: [AgentModelOption]) -> AgentModelOption? {
+    guard let id else { return nil }
+    return models.first { $0.id == id } ?? models.first { ($0.aliases ?? []).contains(id) }
+}
+
 /// The Persona tab's top bar (docs/apple/ios.md「Persona top bar and sidebar」), floating over the conversation with a fog under it
 /// instead of a solid bar: Chat History (the sidebar) on the left, Persona's face and name in the middle, New Chat on the right.
 /// The face opens a menu: Knowledge, Details (the profile), the copy items (the working directory, a block of facts to
@@ -8,6 +14,9 @@ import PersonaWire
 /// the name pill shows the spinner and Waiting for Network / Connecting… / Updating….
 struct AssistantTopBar: View {
     @Environment(AppModel.self) private var model
+    #if os(iOS)
+    @Environment(\.replySpeechContext) private var replySpeechContext
+    #endif
     /// In the shell (docs/apple/ios.md「New shell」) the middle is the Assistant | Agents switch; its Assistant opens this bar's menu.
     @Environment(\.shell) private var shell
     /// The system's bars down the side (iPhone Duo): the shell's bar is the side rail there.
@@ -34,6 +43,8 @@ struct AssistantTopBar: View {
     var openKnowledge: () -> Void
     var openProfile: () -> Void
     @State private var showInfo = false
+    @State private var showDefaultPermissions = false
+    @State private var showBackgroundActivity = false
     @State private var showLink = false
     @State private var launchers: [Launcher] = []
     /// Each launcher's /model list, fetched when the bar appears (the menu's model submenus).
@@ -42,17 +53,11 @@ struct AssistantTopBar: View {
     @State private var hint: String?
     /// The launcher whose "Other Model…" is open (#1644): a model ID typed by hand for the next message.
     @State private var typingFor: String?
-    #if os(macOS)
-    @Environment(\.macTitleRowLeading) private var titleRowLeading
-    #endif
+    @State private var showModelSheet = false
+    @State private var assistantModelPanel: AssistantModelPanelModel?
 
     /// The bar's height below the status bar: what the conversation leaves free at its top so nothing hides under it.
-    /// On the Mac, the title bar's row (`macBar`).
-    #if os(macOS)
-    static let height: CGFloat = Theme.Size.macToolbarHeight
-    #else
     static let height: CGFloat = 70
-    #endif
     /// How far below the bar the fog fades out.
     static let fade: CGFloat = 44
     /// How far below the safe area's top the fog stays solid: just past the round buttons and the switch, so a line of
@@ -79,25 +84,52 @@ struct AssistantTopBar: View {
         let _ = PerfTrace.body("AssistantTopBar")
         #endif
         bar
+            #if os(iOS)
+            .onChange(of: showInfo || showDefaultPermissions || showBackgroundActivity || showLink || typingFor != nil || showModelSheet,
+                      initial: true) { _, open in replySpeechContext?.titleSheetOpen = open }
+            #endif
             // Session Info is a sheet, like the Agents chat's (SessionInfoSheet).
             .sheet(isPresented: Binding(get: { showInfo && key != nil }, set: { showInfo = $0 })) {
                 if let key {
-                    #if os(macOS)
-                    // A window sheet: SessionInfoSheet has no stack or Done of its own on the Mac (it is the chat's inspector there).
-                    NavigationStack {
-                        SessionInfoSheet(key: key, session: session, assistant: true)
-                            .navigationTitle("Session Info")
-                            .macSheetDone { showInfo = false }
-                    }
-                    .macSheet()
-                    #else
                     SessionInfoSheet(key: key, session: session, assistant: true)
                         .presentationDetents([.medium, .large])
                         .presentationDragIndicator(.visible)
-                    #endif
                 }
             }
-            .onChange(of: key) { showInfo = false }
+            .onChange(of: key) {
+                showInfo = false
+                showDefaultPermissions = false
+                showBackgroundActivity = false
+                showModelSheet = false
+                assistantModelPanel = nil
+            }
+            .onChange(of: showModelSheet) { _, on in
+                if on, let key, assistantModelPanel == nil {
+                    let rule = AssistantModelChoice.defaultRule(
+                        isMain: key == model.assistantMain,
+                        supervisor: model.isBackgroundSupervisor(key.sessionID),
+                        leader: model.assistantLeaders.contains(key.sessionID),
+                        origin: session?.origin
+                    )
+                    assistantModelPanel = AssistantModelPanelModel(key: key, machine: key.machineRef, defaultRule: rule)
+                }
+            }
+            .sheet(isPresented: $showModelSheet, onDismiss: { assistantModelPanel = nil }) {
+                if let assistantModelPanel {
+                    AssistantModelSheet(session: session, panel: assistantModelPanel)
+                }
+            }
+            // A direction's permission sheet lives on the bar, not on a menu row that disappears as the menu closes.
+            .sheet(isPresented: $showDefaultPermissions) {
+                NavigationStack {
+                    DefaultPermissionsView()
+                        .pageToolbar { SheetClose { showDefaultPermissions = false } }
+                }
+            }
+            .sheet(isPresented: Binding(get: { showBackgroundActivity && key == model.assistantMain },
+                                        set: { showBackgroundActivity = $0 })) {
+                if let key { BackgroundActivitySheet(key: key) }
+            }
             // "Other Model…" (#1644): an ID typed by hand for the next message; the IDs typed before can be forgotten
             // there, so the submenus are read again when it closes.
             .sheet(isPresented: Binding(get: { typingFor != nil && key != nil }, set: { if !$0 { typingFor = nil } }),
@@ -121,9 +153,7 @@ struct AssistantTopBar: View {
     }
 
     @ViewBuilder private var bar: some View {
-        #if os(macOS)
-        if shell != nil { shellBar } else if AppStyle.current.usesBeautifulUI { classicBar } else { macBar }
-        #elseif os(iOS)
+        #if os(iOS)
         if shell != nil { shellBar } else if drawerTitle { drawerRow } else { classicBar }
         #else
         if shell != nil { shellBar } else { classicBar }
@@ -167,58 +197,6 @@ struct AssistantTopBar: View {
         .frame(height: Self.height, alignment: .top)
         .barScreenshotBanner(name: ownName)
         .background(alignment: .top) { BarFog(solid: Self.fogSolid, fade: Self.fade) }
-    }
-    #endif
-
-    #if os(macOS)
-    /// The Mac's (#2113): the title bar's row of the conversation's column, as the Agents chat's (`macTitleRow`):
-    /// Chat History, the name (its menu: Knowledge, Details, the copies, the launcher, Interrupt), and New Chat (⇧⌘N) at the end,
-    /// instead of the phone's face over a pill in the middle.
-    private var macBar: some View {
-        let link = model.connection.shown
-        return HStack(spacing: Theme.Space.s) {
-            MacTitleRowButton(String(localized: "Chat History [Shell Components 60636b]"), symbol: sidebarIsColumn ? Theme.Icon.sidebar : Theme.Icon.sidebarMenu, action: openSidebar)
-                .accessibilityIdentifier("assistant-sidebar-button")
-            Menu { menuItems(link) } label: {
-                HStack(spacing: Theme.Space.xs) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(name).font(Theme.Font.heading).foregroundStyle(Theme.macLabel).lineLimit(1)
-                        Group {
-                            if let hint {
-                                Label(hint, systemImage: Theme.Icon.successFilled).foregroundStyle(Theme.positive)
-                            } else if link != .online {
-                                ConnectionLabel(phase: link, compact: true)
-                            }
-                        }
-                        .font(Theme.Font.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    }
-                    ThemedIcon(Theme.Icon.expand).font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
-                }
-                .contentShape(.rect)
-            }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("Knowledge, details, copy directory and chat info")
-            .accessibilityLabel(link != .online ? String(localized: "\(name), \(ConnectionLabel.text(link, hubRestarting: model.hubUpdate?.restarting == true))") : name)
-            .accessibilityIdentifier("persona-avatar")
-            .connectionDetails($showLink)
-            .layoutPriority(-1)
-            Spacer(minLength: Theme.Space.s)
-            MacTitleRowButton(String(localized: "New Chat (⇧⌘N)"), symbol: Theme.Icon.compose, action: newConversation)
-                .disabled(key == nil)
-                .accessibilityIdentifier("assistant-new")
-        }
-        .padding(.horizontal, Theme.Space.l)
-        // In the title bar's row, past the traffic lights when the bar is at the window's edge (#830).
-        .padding(.leading, max(0, titleRowLeading - Theme.Space.l))
-        .frame(height: Self.height)
-        .frame(maxWidth: .infinity)
-        .background(alignment: .top) { BarFog(solid: Self.height - Theme.Space.sm, fade: Self.fade) }
-        .animation(Theme.Motion.standard, value: hint)
-        .task(id: hint) { await clearHint() }
     }
     #endif
 
@@ -311,11 +289,6 @@ struct AssistantTopBar: View {
             }
         }
         .padding(.horizontal, Theme.Space.l)
-        #if os(macOS)
-        // In the title bar's row, past the traffic lights when the bar is at the window's edge (#830); the fog under
-        // it stays the whole width.
-        .padding(.leading, max(0, titleRowLeading - Theme.Space.l))
-        #endif
         .padding(.top, Self.topInset)
         .frame(height: Self.height, alignment: .top)
         .barScreenshotBanner(name: ownName)
@@ -346,7 +319,7 @@ struct AssistantTopBar: View {
     /// face comes back. Only where the column stands beside the page (the iPad, the open iPhone Duo).
     private var faceInColumn: Bool {
         #if os(iOS)
-        sidebarIsColumn && sidebarShown && model.showsAssistantSwitcher
+        sidebarIsColumn && sidebarShown && model.showsAssistantHeader
         #else
         false
         #endif
@@ -483,7 +456,8 @@ struct AssistantTopBar: View {
 
     /// One model of a launcher's submenu, checked when it is the next message's.
     private func modelButton(_ launcherName: String, _ m: AgentModelOption) -> some View {
-        let chosen = launcherName == launcher && pickedModel == modelID(m)
+        let listed = assistantModelOption(pickedModel, in: modelOptions[launcherName] ?? [])
+        let chosen = launcherName == launcher && (pickedModel == nil ? modelID(m) == nil : listed?.id == m.id)
         return Button { pick(launcherName, model: m.isDefault == true ? nil : m.id) } label: {
             if chosen { Label(m.title, systemImage: Theme.Icon.done) } else { Text(m.title) }
         }
@@ -493,12 +467,12 @@ struct AssistantTopBar: View {
     /// every launcher's models.
     private var launcherMenuID: [String] {
         [launcher, pickedModel ?? "", model.hubFeatures.contains(ModelID.feature) ? ModelID.feature : ""]
-            + launchers.flatMap { l in [l.name] + (modelOptions[l.name] ?? []).map(\.id) }
+            + launchers.flatMap { l in [l.name] + (modelOptions[l.name] ?? []).flatMap { [$0.id] + ($0.aliases ?? []) } }
     }
 
     /// The next message's model when it is one typed for `launcherName` that its list doesn't have: the field starts with it.
     private func typedPick(_ launcherName: String) -> String {
-        guard launcherName == launcher, let p = pickedModel, !(modelOptions[launcherName] ?? []).contains(where: { $0.id == p }) else { return "" }
+        guard launcherName == launcher, let p = pickedModel, assistantModelOption(p, in: modelOptions[launcherName] ?? []) == nil else { return "" }
         return p
     }
 
@@ -512,6 +486,16 @@ struct AssistantTopBar: View {
     /// message (`typed_models`); an older hub dropped an unlisted pick without a word.
     static func offersTypedModel(_ l: Launcher, features: Set<String>) -> Bool {
         features.contains(ModelID.feature) && takesTypedModel(l)
+    }
+
+    /// Whether `launcher` can be sent directly as a per-message override on `session` without an explicit segment switch.
+    nonisolated static func canPickDirectly(_ launcher: Launcher, for session: Session?) -> Bool {
+        guard let session else { return true }
+        if AssistantModelChoice.switchNeeded(session: session, target: launcher) { return false }
+        return !AssistantModelChoice.isOtherEngine(
+            sessionAgent: AssistantModelChoice.sessionEngine(session),
+            launcherAgent: AssistantModelChoice.launcherEngine(launcher)
+        )
     }
 
     private func pick(_ launcher: String, model picked: String?) {
@@ -560,7 +544,13 @@ struct AssistantTopBar: View {
         // Only this conversation's things: the hub is picked in the sidebar's assistant switcher, with its assistants (#12594).
         Section(menuTitle) {
             // A leader conversation's first item: the page of everything under its direction (#11516).
-            DirectionPageMenuItem(key: key)
+            DirectionPageMenuItem(key: key, showsPermissions: $showDefaultPermissions)
+            #if os(iOS)
+            if let key, let store = model.existingChat(key), model.assistantLeaders.contains(key.sessionID),
+               model.features(key.group).contains(DirectionClearAction.feature) {
+                DirectionClearMenu(action: store.directionClear)
+            }
+            #endif
             // The Agent SDK could not run here (#2455): it says so, and why.
             if session?.runtimeFallback?.isEmpty == false,
                let r = AssistantRuntime.status(runtime: session?.runtime, fallback: session?.runtimeFallback) {
@@ -572,7 +562,16 @@ struct AssistantTopBar: View {
             }
             Button(action: openKnowledge) { Label("Knowledge", systemImage: Theme.Icon.knowledge) }
             Button(action: openProfile) { Label("Details [Assistant Top Bar 1932da]", systemImage: Theme.Icon.person) }
-            ScreenMenu() // a Mac's live screen, whether or not the model is operating it (#1343)
+            if key != nil, key == model.assistantMain {
+                #if os(iOS)
+                if UIDevice.current.userInterfaceIdiom == .phone { ReplySpeechMenuToggle() }
+                #endif
+                Button { showBackgroundActivity = true } label: {
+                    Label("Background activity", systemImage: Theme.Icon.recent)
+                }
+                .accessibilityIdentifier("background-activity-menu")
+            }
+            ModuleViews(place: .chatMenu) // a Mac's live screen, whether or not the model is operating it (#1343)
             if let main = model.assistantMain, key != main {
                 Button {
                     withAnimation(Theme.Motion.standard) { model.assistantCurrent = main }
@@ -594,51 +593,57 @@ struct AssistantTopBar: View {
         }
         if let key {
             Section {
-                Menu {
-                    Section("From the Next Message, Use") {
-                        // The conversation's own launcher (for Main Chat the one in Settings › Assistant): no pick of this chat's.
-                        Button { pickDefault() } label: {
-                            if model.assistantLaunchers[key] == nil, pickedModel == nil { Label("Default: \(defaultLauncher)", systemImage: Theme.Icon.done) }
-                            else { Text("Default: \(defaultLauncher)") }
-                        }
-                        ForEach(launchers) { l in
-                            Menu {
-                                Button { pick(l.name, model: nil) } label: {
-                                    if l.name == launcher, pickedModel == nil { Label("Default Model", systemImage: Theme.Icon.done) } else { Text("Default Model") }
-                                }
-                                ForEach((modelOptions[l.name] ?? []).filter { $0.custom != true }) { m in
-                                    modelButton(l.name, m)
-                                }
-                                let typed = (modelOptions[l.name] ?? []).filter { $0.custom == true }
-                                if !typed.isEmpty {
-                                    Section("Typed Before") { ForEach(typed) { m in modelButton(l.name, m) } }
-                                }
-                                if Self.offersTypedModel(l, features: model.hubFeatures) {
-                                    let picked = l.name == launcher ? pickedModel : nil
-                                    let other = picked.flatMap { p in (modelOptions[l.name] ?? []).contains { $0.id == p } ? nil : p }
-                                    Section {
-                                        Button { typingFor = l.name } label: {
-                                            // A typed pick that isn't listed (yet) is checked here, by its ID.
-                                            if let other { Label { Text("Other Model…"); Text(other) } icon: { ThemedIcon(Theme.Icon.done) } }
-                                            else { Label("Other Model…", systemImage: Theme.Icon.keyboard) }
-                                        }
-                                        .accessibilityIdentifier("assistant-model-other-\(l.name)")
-                                    }
-                                }
-                            } label: {
-                                let title = [l.name, Fmt.model(l.model)].compactMap { $0 }.joined(separator: " · ")
-                                // No "Just Once": the pick stays with this chat, from the next message on (#7513).
-                                if l.name == launcher { Label(title, systemImage: Theme.Icon.done) } else { Text(title) }
-                            }
-                            // A nested menu keeps the items it was first built with: the list read after the bar
-                            // came up, an ID typed or forgotten since, or another pick builds it again.
-                            .id([launcher, pickedModel ?? ""] + (modelOptions[l.name] ?? []).map(\.id))
-                        }
+                if model.keepsConversationModelPick(key.group) {
+                    Button { showModelSheet = true } label: {
+                        Label("Launcher: \(launcher)", systemImage: Theme.Icon.model)
                     }
-                } label: { Label("Launcher: \(launcher)", systemImage: Theme.Icon.model) }
-                // This one too keeps the items it was first built with (its launchers' submenus among them): built
-                // again when a list comes in or changes, or a pick does.
-                .id(launcherMenuID)
+                } else {
+                    Menu {
+                        Section("From the Next Message, Use") {
+                            // The conversation's own launcher (for Main Chat the one in Settings › Assistant): no pick of this chat's.
+                            Button { pickDefault() } label: {
+                                if model.assistantLaunchers[key] == nil, pickedModel == nil { Label("Default: \(defaultLauncher)", systemImage: Theme.Icon.done) }
+                                else { Text("Default: \(defaultLauncher)") }
+                            }
+                            ForEach(launchers.filter { Self.canPickDirectly($0, for: session) }) { l in
+                                Menu {
+                                    Button { pick(l.name, model: nil) } label: {
+                                        if l.name == launcher, pickedModel == nil { Label("Default Model", systemImage: Theme.Icon.done) } else { Text("Default Model") }
+                                    }
+                                    ForEach((modelOptions[l.name] ?? []).filter { $0.custom != true }) { m in
+                                        modelButton(l.name, m)
+                                    }
+                                    let typed = (modelOptions[l.name] ?? []).filter { $0.custom == true }
+                                    if !typed.isEmpty {
+                                        Section("Typed Before") { ForEach(typed) { m in modelButton(l.name, m) } }
+                                    }
+                                    if Self.offersTypedModel(l, features: model.hubFeatures) {
+                                        let picked = l.name == launcher ? pickedModel : nil
+                                        let other = picked.flatMap { p in assistantModelOption(p, in: modelOptions[l.name] ?? []) == nil ? p : nil }
+                                        Section {
+                                            Button { typingFor = l.name } label: {
+                                                // A typed pick that isn't listed (yet) is checked here, by its ID.
+                                                if let other { Label { Text("Other Model…"); Text(other) } icon: { ThemedIcon(Theme.Icon.done) } }
+                                                else { Label("Other Model…", systemImage: Theme.Icon.keyboard) }
+                                            }
+                                            .accessibilityIdentifier("assistant-model-other-\(l.name)")
+                                        }
+                                    }
+                                } label: {
+                                    let title = [l.name, Fmt.model(l.model)].compactMap { $0 }.joined(separator: " · ")
+                                    // No "Just Once": the pick stays with this chat, from the next message on (#7513).
+                                    if l.name == launcher { Label(title, systemImage: Theme.Icon.done) } else { Text(title) }
+                                }
+                                // A nested menu keeps the items it was first built with: the list read after the bar
+                                // came up, an ID typed or forgotten since, or another pick builds it again.
+                                .id([launcher, pickedModel ?? ""] + (modelOptions[l.name] ?? []).map(\.id))
+                            }
+                        }
+                    } label: { Label("Launcher: \(launcher)", systemImage: Theme.Icon.model) }
+                    // This one too keeps the items it was first built with (its launchers' submenus among them): built
+                    // again when a list comes in or changes, or a pick does.
+                    .id(launcherMenuID)
+                }
                 Button { showInfo = true } label: {
                     Label("Session Info", systemImage: Theme.Icon.info)
                 }

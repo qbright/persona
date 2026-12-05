@@ -20,6 +20,8 @@ import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantRepository
 import persona.core.contracts.api.AssistantSnapshot
+import persona.core.contracts.api.SidebarNavigationStore
+import persona.core.contracts.api.SidebarPrefs
 import persona.core.designsystem.*
 
 /**
@@ -28,6 +30,8 @@ import persona.core.designsystem.*
  */
 object AssistantSidebarShade {
     const val Conversation = "conversation"
+    const val Overview = "overview"
+    const val Starred = "starred"
     const val Inbox = "inbox"
     const val Messages = "messages"
     const val Todos = "todos"
@@ -36,8 +40,12 @@ object AssistantSidebarShade {
     const val Schedule = "schedule"
     const val Health = "health"
     const val None = "none"
+    /** The new space form (#13500): [space] of [SpacesModel.NEW], a word no space's address may be. */
+    const val NewSpace = "space:new"
 
     fun agent(key: SessionKey) = "agent:${key.path}"
+    /** A domain space's row (#13500). */
+    fun space(slug: String) = "space:$slug"
 }
 
 /** The Agents list supplies the scroll viewport and places the footer below its Needs You jump. */
@@ -50,6 +58,7 @@ class MergedSidebarContent(
     val onSearchAgent: (SessionKey) -> Unit,
     val agentsInFront: Boolean,
     val showKnowledge: Boolean,
+    val herdrTabNameHubs: Set<String?> = emptySet(),
 )
 
 /** The real shared history remains available even while a secondary page hides the Assistant root. */
@@ -94,12 +103,30 @@ fun AssistantSidebarContent(
     onFoldColumn: (() -> Unit)? = null,
     merged: MergedSidebarContent? = null,
     onSchedule: (() -> Unit)? = null,
+    /**
+     * The selected hub group's management, scoped to the shown manager here. The shell draws this sidebar outside
+     * `AssistantAppHost`, so [LocalAssistantHost] is null there; without this the conversation menu keeps only the two
+     * copy actions (#17123). Null: the composition local, as an assistant-hosted page has it.
+     */
+    management: AssistantManagement? = LocalAssistantHost.current?.management,
+    /** Hub-synced sidebar page arrangement (`/api/v1/navigation`); null falls back to [sidebarPrefs]. */
+    sidebarNavigation: SidebarNavigationStore? = null,
+    /** Explicit sidebar arrangement for previews/tests when [sidebarNavigation] is not attached. */
+    sidebarPrefs: SidebarPrefs = SidebarPrefs.Empty,
+    onOverview: (() -> Unit)? = null,
+    overviewCount: Int = 0,
+    overviewDot: Boolean = false,
 ) {
     val choice by AssistantManagerChoice.current.collectAsStateWithLifecycle()
     val received = snapshot.takeIf { it.managerId == choice.shown }
         ?: AssistantSnapshot(manager = choice.manager, managerId = choice.shown)
-    val base = LocalAssistantHost.current?.management
+    val base = management ?: LocalAssistantHost.current?.management
     val management = remember(base, choice.hubId, choice.shown) { base?.forManager(choice.shown) }
+    // The domain spaces (#13500): the page opens them, so they show only where the page is the real assistant's.
+    val sidebarHost = LocalAssistantSidebarHost.current
+    val spacesEnabled = LocalSpaceConversationsEnabled.current?.collectAsStateWithLifecycle()?.value == true
+    val spaces = rememberSpaces(choice.hubId, base,
+        enabled = spacesEnabled && !demo && sidebarHost != null && repository is persona.core.contracts.api.AssistantConversations)
     val conversationArranger = remember(management, repository, demo) {
         management?.takeUnless { demo }?.let { api ->
             ConversationArranger(
@@ -138,10 +165,28 @@ fun AssistantSidebarContent(
     var leaderBusy by remember { mutableStateOf(false) }
     // The 设为常驻 / 取消常驻 menu asks before the hub call (#6214).
     var leaderConfirm by remember { mutableStateOf<Session?>(null) }
+    var leaderArchiveConfirm by remember(management, demo) { mutableStateOf<Session?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     fun failed(error: Exception) {
         failure = operationFeedback(error).text.resolve(resources)
         feedback?.failure(error)
+    }
+    fun performArchive(session: Session) {
+        val target = management?.takeUnless { demo } ?: return
+        if (session.key in archived) return
+        archived = archived + session.key
+        // As iOS: a tap now, "Archived" once the hub has it (DESIGN_SYSTEM.md 4.3).
+        haptics(persona.core.designsystem.Haptic.Tap)
+        operationScope.launch {
+            try {
+                target.archiveConversation(session.key)
+                feedback?.notice(archivedWords, persona.core.designsystem.FeedbackStyle.Success)
+                // Archiving only hides the row; End below is what retires an open conversation.
+                repository.refresh()
+                archived = archived - session.key
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { archived = archived - session.key; failed(error) }
+        }
     }
     // A chat is made a leader (常驻) or stops being one on the hub, for every device (#4331).
     fun setLeader(session: Session) {
@@ -209,6 +254,9 @@ fun AssistantSidebarContent(
         query, remember(groups) { (groups.directions + groups.others).distinctBy { it.sessionId } },
         knownChats.withConversationTag(history.activeTag), searchOn, management, "${choice.hubId.orEmpty()}|${choice.shown}",
         activeTag = history.activeTag)
+    val fullSearchChats = remember(openChats, groups.directions, groups.externalDirections) {
+        openChats + groups.directions.filter { it.sessionId in groups.externalDirections }
+    }
     Column(Modifier.fillMaxHeight()) {
         failure?.let { JNotice(it, status = Status.NeedsYou) }
         Box(Modifier.weight(1f)) {
@@ -234,21 +282,12 @@ fun AssistantSidebarContent(
                 onSettings = onSettings,
                 onInbox = onInbox, inboxCount = inboxCount,
                 onCopy = { copy(it.sessionId, resources.getString(R.string.assistant_copied_session_id)) },
-                onArchive = management?.takeUnless { demo }?.let { target -> { session: Session ->
-                    archived = archived + session.key
-                    // As iOS: a tap now, "Archived" once the hub has it (DESIGN_SYSTEM.md 4.3).
-                    haptics(persona.core.designsystem.Haptic.Tap)
-                    operationScope.launch {
-                        try {
-                            target.archiveConversation(session.key)
-                            feedback?.notice(archivedWords, persona.core.designsystem.FeedbackStyle.Success)
-                            // Archiving only hides the row; End below is what retires an open conversation.
-                            repository.refresh()
-                            archived = archived - session.key
-                        } catch (cancelled: CancellationException) { throw cancelled }
-                        catch (error: Exception) { archived = archived - session.key; failed(error) }
+                onArchive = if (management != null && !demo) ({ session: Session ->
+                    if (session.key !in archived) {
+                        if (isLeaderArchiveTarget(session, received)) leaderArchiveConfirm = session
+                        else performArchive(session)
                     }
-                } },
+                }) else null,
                 onLeader = if (management != null && !demo) ({ session: Session ->
                     // Open the confirmation first; setLeader runs only on the second choice.
                     leaderConfirm = session
@@ -286,19 +325,26 @@ fun AssistantSidebarContent(
                 merged = merged,
                 showSchedule = merged == null || (management != null && !demo),
                 onAgentSearch = { openSearch(true) },
-                arranger = conversationArranger, arrangeScope = operationScope, onArrange = beginArrange)
+                arranger = conversationArranger, arrangeScope = operationScope, onArrange = beginArrange,
+                spaces = spaces?.sidebar,
+                onSpace = { slug -> sidebarHost?.openSpace = slug; onAction(AssistantSidebarAction.Space) },
+                onNewSpace = { sidebarHost?.openSpace = SpacesModel.NEW; onAction(AssistantSidebarAction.Space) },
+                frontSpace = sidebarHost?.spaceInFront,
+                sidebarPrefs = sidebarNavigation?.state?.collectAsStateWithLifecycle()?.value?.prefs ?: sidebarPrefs,
+                onOverview = onOverview, overviewCount = overviewCount, overviewDot = overviewDot)
             JToastHost(toast, Modifier.align(Alignment.TopCenter))
         }
     }
     if (fullSearchOpen && fullWindowSearch) {
         AssistantFullSearch(
-            chats = openChats,
+            chats = fullSearchChats,
             known = knownChats,
             searchOn = searchOn,
             management = management,
             hubKey = "${choice.hubId.orEmpty()}|${choice.shown}",
             words = words,
             names = received.directionNames,
+            externalDirections = groups.externalDirections,
             backgroundId = received.backgroundSupervisor,
             activeTag = history.activeTag,
             mainKey = received.mainSession,
@@ -310,11 +356,12 @@ fun AssistantSidebarContent(
             agents = merged?.agents,
             agentMachines = merged?.agentMachines.orEmpty(),
             pinnedAgents = merged?.pinnedAgents.orEmpty(),
+            herdrTabNameHubs = merged?.herdrTabNameHubs.orEmpty(),
             agentsFirst = searchAgentsFirst,
-            onOpenAgent = { key ->
+            onOpenAgent = if (merged == null && onOpenAgent == null) null else ({ key ->
                 fullSearchOpen = false
-                merged?.onSearchAgent?.invoke(key)
-            },
+                if (merged != null) merged.onSearchAgent(key) else onOpenAgent?.invoke(key)
+            }),
         )
     }
     ConversationHistoryDialogs(history, received.conversations, operationScope, onOpen = onOpen,
@@ -354,4 +401,21 @@ fun AssistantSidebarContent(
                 leaderConfirm = null
             }, dismiss = stringResource(R.string.assistant_cancel) to { if (!leaderBusy) leaderConfirm = null })
     }
+    LeaderArchiveConfirmDialog(
+        pending = leaderArchiveConfirm,
+        snapshot = received,
+        archiving = archived,
+        words = words,
+        enabled = management != null && !demo,
+        active = active,
+        scopeKey = management,
+        drawerOpen = sidebarHost?.opened?.value,
+        onDismiss = { leaderArchiveConfirm = null },
+        onConfirm = { session ->
+            if (leaderArchiveConfirm?.key == session.key) {
+                leaderArchiveConfirm = null
+                performArchive(session)
+            }
+        },
+    )
 }

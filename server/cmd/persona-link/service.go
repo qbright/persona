@@ -104,7 +104,7 @@ func install(e *env, args []string) error {
 	var addrs []string
 	var flags routeFlags
 	nodeBinAny := false // --node-bin: either program, asked which (nodeInstall)
-	pairing, passive, withNode := false, false, true
+	pairing, passive, withNode, withTray := false, false, true, true
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
 		case a == "--pair": // the link, or - or nothing for stdin
@@ -117,6 +117,8 @@ func install(e *env, args []string) error {
 			pairing, pairLink = true, strings.TrimPrefix(a, "--pair=")
 		case a == "--no-node":
 			withNode = false
+		case a == "--no-tray":
+			withTray = false
 		default:
 			if v, next, ok := optionalValue(args, i, "--listen"); ok {
 				passive, listen, i = true, v, next
@@ -229,7 +231,7 @@ func install(e *env, args []string) error {
 		}
 	}
 	if e.goos == "windows" {
-		return installTask(e, withNode, personad, invite) // winservice.go
+		return installTask(e, withNode, withTray, personad, invite) // winservice.go
 	}
 	if e.goos == "darwin" {
 		return installMac(e, withNode, personad, nodeBinAny, invite) // service_mac.go
@@ -451,23 +453,16 @@ func uninstall(e *env, args []string) error {
 		fmt.Fprintln(e.stdout, terminalText("link-cli.uninstall_credentials_kept", i18n.Args{"path": e.configPath()}))
 		return nil
 	}
-	if link.Running(e.configPath()) {
-		return link.NewTextError("link-cli.running_before_purge", nil)
-	}
-	cfg := e.configPath()
-	var gone []string
-	files := []string{cfg, cfg + ".lock", cfg + ".run", cfg + ".tmp", link.StatusPath(cfg), link.StatusPath(cfg) + ".tmp",
-		link.RouteHintPath(cfg), link.RouteHintPath(cfg) + ".tmp", e.logPath(), e.logPath() + ".1", e.binPath()}
+	files := []string{e.logPath(), e.logPath() + ".1", e.binPath()}
 	if e.goos == "windows" { // the supervisor's (winservice.go); a running persona-link.exe cannot remove itself
 		files = append(files, e.serviceLog(), e.serviceLog()+".1", filepath.Join(e.personaDir(), "link-service.run"))
 	}
-	for _, p := range files {
-		if err := os.Remove(p); err == nil {
-			gone = append(gone, p)
-		}
+	gone, err := link.Purge(e.configPath(), files...)
+	if errors.Is(err, link.ErrRunning) {
+		return link.NewTextError("link-cli.running_before_purge", nil)
 	}
-	if dir := link.TLSDir(cfg); fileExists(dir) && os.RemoveAll(dir) == nil {
-		gone = append(gone, dir)
+	if err != nil {
+		return err
 	}
 	if len(gone) == 0 {
 		fmt.Fprintln(e.stdout, terminalText("link-cli.uninstall_no_files"))

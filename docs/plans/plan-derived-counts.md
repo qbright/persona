@@ -34,7 +34,7 @@ Section 6 and the lines it changes were re-checked on `origin/main` at 81361c1dd
   | --- | --- | --- | --- | --- |
   | A muted agent | 0 (on a hub with bounded lists, 1 for a card in a muted space whose row is not loaded) | 1 | 1 | 0 |
   | A quiet task's agent, hub with bounded lists | 0 (iPhone: on the Persona tab if it has a card; Android: 1 if it has a card and its row is not loaded) | 1 | 0 | 0 |
-  | A directory-hidden session (an Agent-folder hide rule) | iPhone 0; Android 1 with a card on any hub, and with no card on a hub without bounded lists | 0 | 0 | 0 |
+  | A directory-hidden session (an Agent-folder hide rule) | iPhone 0. Android 0 for a loaded session and 1 for a card whose session row is missing | 0 | 0 | 0 |
   | A card on no session (`personad ask` outside herdr) | 1 | 0 | 0 | 0 |
   | A Persona conversation with a card | 0 (iPhone Persona tab 1) | 0 | 0 | 1 |
 
@@ -82,9 +82,9 @@ Paths in the server rows are under `server/internal`. Every row was checked at e
 | iOS switcher | `AssistantBadges.waiting` + `counts` | sessions, cards, roster | switcher, avatar dot | With several assistants: sessions once, each card on the session it names (`sessionKey`, not `requestHome`), so a waiting child counts apart from its parent; Persona conversations by their cards (`.assistant` counts); quiet, muted and directory-hidden out; a card on no session 1; plus `inbox_needs_you`. Where a bounded list is a window, it reads the hub's sessions in Needs you (readNeedsYou) |
 | iOS app icon | `AppIconBadge.count` | TabBadges, unreadCount | home screen | Persona + Agents + Inbox unread; set by the app only (`setBadgeCount`), so it goes stale while the app is not running |
 | Watch, Siri, visionOS | `WatchPet.status`; `IntentPicker.waiting`; `VisionShell` ornament | phone summary or own reads | frog and complication; Siri; ornament | Watch: card sessions plus needs_you sessions, muted and Persona included, unscoped. Siri: cards, one each. Ornament: Persona plus Agents |
-| Android Agents tab | `ShellCounts.agentRows` | cards, sessions | Agents badge | The iOS rule (`spec/fixtures/needs-you`) over the rows the app holds, except that Android reads no `hidden_by_directory`: a directory-hidden session's cards count on every hub (`fleet.interactions` carries every pending card, and HubInteractionCenter keeps them all), and its wait with no card counts on a hub without bounded lists, whose inventory keeps the marked rows (bounded lists leave them out). On a hub with bounded lists, until the Agents page is shown in a run, those are the 50 most recently updated (`HubSessionsRepository` firstPage, Mode.Paged; the cold-start snapshot is cut to 50 too): only that page asks for the complete list (`requiresCompleteMembership`, set while it is observed). Outside them, a session that waits with no card is not counted, and a card counts even if its task is quiet or its space muted, both read from the row |
+| Android Agents tab | `ShellCounts.agentRows` | cards, sessions | Agents badge | The iOS rule (`spec/fixtures/needs-you`) over the rows the app holds, including the hub's directory visibility mark. On a hub with bounded lists, until the Agents page is shown in a run, those are the 50 most recently updated (`HubSessionsRepository` firstPage, Mode.Paged. The cold-start snapshot is cut to 50 too). Only that page asks for the complete list (`requiresCompleteMembership`, set while it is observed). Outside the loaded rows, a terminal-only wait is absent and the app counts a pending card without knowing whether its session is directory-hidden, quiet, or muted |
 | Android Persona tab | `Root.kt` assistantRequests.size | cards | not drawn on Glass | Cards on Persona conversations only; a quiet task's card is on no tab |
-| Android page and others | `agentNeedsYouRows`; `inboxUnreadCount`; `ShellCounts.todos`; `ManagerRoster.waiting` | | Agents header; sidebar Inbox and To-dos; switcher | Muted and quiet kept; unread action items, minus read Lark rows; open and not quiet; with several assistants, sessions once, Persona conversations counted (no `assistant` check, for cards or for sessions in Needs you), quiet and muted out as the tab reads them, a card of a session the app does not hold 1 each (outside the 50-row window, one per card), plus `inbox_needs_you`. The header and the switcher keep directory-hidden sessions, as the tab does |
+| Android page and others | `agentNeedsYouRows`; `inboxUnreadCount`; `ShellCounts.todos`; `ManagerRoster.waiting` | | Agents header; sidebar Inbox and To-dos; switcher | Muted and quiet kept; unread action items, minus read Lark rows; open and not quiet; with several assistants, sessions once, Persona conversations counted (no `assistant` check, for cards or for sessions in Needs you), quiet and muted out as the tab reads them, a card of a session the app does not hold 1 each (outside the 50-row window, one per card), plus `inbox_needs_you`. The header and the switcher exclude sessions the hub marks directory-hidden, as the tab does |
 | Web Agents badge | `web/src/lib/sessions.ts` stateCounts / useCounts; `web/src/lib/current-assistant.ts` useScopedCounts | rows, or the hub's `state.needs_you` | tab title, favicon, Electron Dock (unscoped); sidebar Home, ShellSwitch (scoped) | Without bounded lists: quiet out, muted in, no sessionless cards. With them (the default): the hub's number, quiet and muted in (`quietCounted: true`) |
 | Web Inbox, To-dos, switcher | `web/src/lib/inbox.ts` badgeCount; `web/src/lib/todo-triage.ts` ownerBadge; `web/src/lib/manager-attention.ts` | items, to-dos, rows | sidebar rows, switcher | Unread action items; what waits on the owner; with several assistants, sessions once from the complete list (useFullAgentSessions), children folded, Persona conversations by their cards, a card on no session 1, quiet, muted and directory-hidden out, plus `inbox_needs_you` |
 | Desktop | `desktop/src/badge.ts`; `web/src/lib/desktop-island.ts` | the web's numbers | Dock and taskbar; notch island | The Dock shows the web's unscoped Agents number, and nothing resets it on sign-out. The island counts quiet and muted agents and background waits as working |
@@ -104,8 +104,8 @@ Paths in the server rows are under `server/internal`. Every row was checked at e
   *Revised 2026-11-22 in #10613:* a core with an adapter and a visitor in place of a package returning records.
 - **Each count has an id and a one-line definition** in a new doc, docs/protocol/counts.md (principle 3). An id starts
   with the rule of the client it replaces, so no number changes before its decision.
-- **The pilot is the Agents count.** `agents_needs_you` is `spec/fixtures/needs-you`'s badge rule as iOS computes it
-  (Android keeps directory-hidden sessions, section 2): one row per waiting session, folded to its parent; Persona
+- **The pilot is the Agents count.** `agents_needs_you` is `spec/fixtures/needs-you`'s badge rule as iOS computes it:
+  one row per waiting session, folded to its parent; Persona
   conversations, quiet tasks' agents, muted agents and directory-hidden sessions (`docs/protocol/protocol.md`, "Agent
   directory visibility") left out; a card on no session counts 1. Its unit, one per session, is the one
   `docs/design/DESIGN_SYSTEM.md` ("One count, per session") takes from `docs/assistant/managers.md` ("Counts"). That
@@ -136,13 +136,10 @@ CountsView {                       // per manager; schema/wire, generated for Go
 }
 ```
 
-The first schema is only what today's rules and section 6 say. `held` lists the muted rows that `AgentsNeedsYou.rows`
-keeps and the badge leaves out, and the held cards (D11); the header draws them in uncounted groups (D6). Quiet rows are
-not in it: fleetInputsInto drops them before any input is built (`assistant/fleet_live.go:173`), so listing them would
-mean widening that function inside the repair PRs' hunks (and still keeping them out of FleetState and Link) or reading
-the lists a second time. So the header's quiet rows (D6) come from the client's own list, until a later optional
-`why: quiet` comes with that cost stated. There is no `surfaces: {<surface>: <id>}` map (D5): each client names the ids
-it draws.
+The schema follows section 6. In `agents_needs_you`, `held` lists muted agents and rows whose only cards are held
+(D11). The header draws them in uncounted groups (D6). It draws quiet agent rows from the client's own list.
+The live round supplies quiet agents exclusively to `persona_cards`, which lists their eligible cards
+individually. Each client names the ids it draws (D5).
 
 - **Manager to hub.** The manager names the capability `counts_view` and tells a one-way `counts.view` event, built in
   liveLoop's round after tellLive from the same fleetInputs, so `agents_needs_you`, FleetState and Link's summary come
@@ -190,11 +187,9 @@ it draws.
    absence: the hub's hello lists no `counts_view` feature (an old or rolled-back hub), or a connected manager's roster
    entry has no `counts_view: true` (an old or rolled-back manager), or a manager has never sent a view this client
    kept. A surface uses it while any manager in its scope is absent (D10), so one number never mixes two rules.
-7. **The switcher's Persona conversations, until step 12 (D9).** `agents_needs_you` leaves Persona conversations out,
-   while every client's switcher counts one with a pending card (section 2). So with a view the switcher draws
-   `agents_needs_you` plus that part, counted locally by today's rule, and its Persona conversations keep today's value.
-   The two parts share no key, so this is not D10's mixing. Under D9 the part becomes the view id `persona_cards` at
-   step 12.
+7. **The switcher's Persona part (D9).** The server part of step 12 supplies `persona_cards` beside
+   `agents_needs_you`. Clients adopt it in their step 12 changes. The existing local rule covers this part until
+   adoption and during rollout when a manager omits the field.
 
 ### 3.4 Old clients and old hubs
 
@@ -262,9 +257,8 @@ Android replays assert `badge_rows`. A replay that skips a filter its client's b
 which changes no number: iOS's replay counts the badge from every pending card, while countBadges first drops
 directory-hidden ones. A client whose own counting fails a case is not fixed here, since that would change what it
 draws: the case is marked as that client's known difference, asserted at today's value and naming D1. The replay
-becomes the frozen fallback's (section 3.5), so the mark stays until step 13 deletes the fallback; the client's step (8
-or 9) adds a view-path case that asserts the fixture value instead. Android fails the directory-hidden card this way
-(it reads no `hidden_by_directory`).
+becomes the frozen fallback's (section 3.5). The client's step (8 or 9) adds a view-path case that asserts the fixture
+value. The Android directory-hidden case was a known difference until #18016 began decoding the hub's mark.
 *Conflict:* the fixture and both replays have 0 open PRs. *Gate:* none. *Rollback:* revert. *Done:* Android
 `:core:domain:test --tests '*AgentsNeedsYouFixtureTest*'` (`--max-workers=4`) and iOS AgentsNeedsYouFixtureTests pass,
 each marked case at today's value, iOS on the implementer's own simulator.
@@ -289,14 +283,49 @@ linkAttention's predicate (`assistant/fleet_attention.go`) move into fleetcount,
 inputs and rendering its Tally (section 6.2); add `agents_needs_you`, replaying the needs-you fixture through the
 adapter. fleetInputsInto and foldSidesIn stay. *Conflict:* the four repair PRs, whose `fleet_live.go` hunks were in
 fleetInputsInto (lines 170 and 180), closed unmerged on 2026-11-22; #12986 (a draft) edits needItem (line 485), one of
-the moved names; the moved functions start at line 254. `fleet_attention.go` has 0. *Gate:* D15, and #12899's domain
-rules with its shared session identity, agentref (section 6.2). *Rollback:* revert. *Done:*
+the moved names; the moved functions start at line 254. `fleet_attention.go` has 0. *Gate:* D15, #12899's domain
+rules, and agentref, the shared session identity that follows them (section 6.2). *Rollback:* revert. *Done:*
 TestLinkAttentionFollowsTheSharedFixtures, TestLiveActivityKeepsItsOwnCount, TestFleetCountsCodexRootsOnly,
 TestFleetCountsASideUnderItsParent and TestSnapshotNeedsYouIsTheState pass unchanged; FleetState and Link bytes are
 identical on the fixtures; the core's tests run on their own (`go test -p 4`, `GOFLAGS=-trimpath`), and the core and
 its adapter pass their domain-rules hooks; the whole round's benchmark holds the gate in section 6.2; the known
 internal/assistant failures on main are unchanged. *Revised 2026-11-22 in #10613:* a core and its adapter, gated on
-the domain rules rather than a domain-package list, with an allocation gate on the whole round.
+the domain rules and agentref rather than a domain-package list, with an allocation gate on the whole round.
+
+*Landed (#15250):* `server/internal/assistant/fleetcount` (core) decides every surface's rows in `AgentsNeedsYou`,
+`fleetcount/fleetcountadapt` (adapter) builds its agents and cards from proto and fills `FleetState`'s and Persona
+Link's needs-you rows, `fleetcount/fleetcounttest` (testkit) writes a tally down for tests, and `assistant/fleetview`
+(library) writes the text the needs-you and working rows share. The needs-you fixture replays in `fleetcountadapt`
+(`TestAgentsNeedsYouFollowsTheSharedFixtures`, every case), and TestFleetMatchesOracle's 1500 random fleets keep
+FleetState and Persona Link's bytes on the agents `fleetInputsInto` hands over. What differs from section 6.2, and why:
+`fleetInputsInto`'s quiet line asks `fleetcountadapt.Visibility(sess).LeftOut()`, since the four repair PRs were still
+closed when this landed; Persona Link's summary types moved to a contract (`internal/linkwire`, aliased in `link`),
+because an adapter returns only contracts; `i18n`, `textfmt`, `compat`, `lazyre` and `deeplink` declare the `library`
+layer the adapter and `fleetview` import them as; `transcript` stays undeclared (it imports the legacy core `tokenuse`),
+so package assistant hands the renderers an agent's title before it is clipped; `Holding` has a third value,
+`HoldingHeldBySupervisor`, for the cards D11's 2026-11-23 confirmation keeps out of every row; the badge's rows tell
+their further cards (`VisitCardUnder`), which the fixture's rows list; an unknown update time is not refused (the kit's
+zero Instant is unknown, and an agent sent without one still waits); `Agent` has no `Turn` stage and the adapter's
+`Agent` no turn start, since `workingSince` stays here until step 11; the adapter's `Agent` and `Card` take the caller's
+place as an index and mint its Slot, since only an adapter or a testkit may mint one (`out-slot-mint`); `Agent`'s one
+exported predicate is `Counts(Surface)`: no caller asks whether one agent needs the owner (the Tally tells the rows, and
+the working rows and `foldSidesIn` read the wire state until step 11), so it has no `NeedsOwner()`, and `LeftOut()` is
+`Visibility`'s, since `fleetInputsInto` drops a session before it has an Agent and the exclusion reads the visibility
+alone; `Counts` asks it on the Live Activity's and Persona Link's surfaces, so the core leaves those agents and their
+cards out whatever it is handed and one list of agents serves every surface (the fixture replay does not apply it: the
+badge lists a quiet agent's row and leaves a directory-hidden one out itself); `Card`'s `Standing` stage also takes a
+`Telling` (`TellingTold`, `TellingUntold`) and the adapter's `Card` whether the owner was told, since Persona Link rings
+for an agent only once one of its cards is the owner's and was rung for, which `Holding` does not say (a card can be the
+owner's and not rung for yet); on Persona Link's surface `WhyHeld` is any row none of whose agent's cards was handed to
+the owner, a terminal dialog with no card included, since that summary keeps one bit per row, whether it rings, and
+carries no why word, while on the Agents list's surface `WhyHeld` is D11's held only; the fixture replay reads the
+badge's tally through a test visitor, since no wire shape carries those rows before steps 6 and 7a; the benchmark
+measures the core's copies instead of printing `unsafe.Sizeof`, which the domain rules refuse beside a core; and
+`agentKey` and `keyOf` stay with `foldSidesIn`, which reads the Live Activity's rule through `liveCounted`. The gate
+(`BenchmarkRound`, 60 agents, 12 cards, a kept round as `liveLoop` runs it): 284 to 255 allocs/op and 56,512 to 30,008
+B/op, the latter including the core's own copies (12,800 B/op: per surface 60 agents in a 5,376-byte block and 12 cards
+in a 1,024-byte one). `BenchmarkLiveRound` (500 agents, no card): 134 to 136 allocs/op and 62.8 to 161.8 KB/op, the two
+surfaces' copies of the agents (two 49,152-byte blocks) and nothing else.
 
 **6. The schema and generated types.** *Change:* schema/wire/counts.schema.json (`x-out` ts, swift, go, kotlin;
 `x-guard` arkts, rust), its four outputs, `.gitattributes` rows and a `schema/wire/README.md` row; samples from step 5's
@@ -305,11 +334,49 @@ Go output. The schema has no `surfaces` map (D5) and an optional `totals` (D12);
 0 open PRs. *Gate:* step 5. *Rollback:* revert; nothing reads the types. *Done:* `--check` and test_wire_schema.py pass;
 round trips pass in Go, Kotlin, Swift (`swift test` in PersonaWire) and the web.
 
+*Landed (#15512):* `schema/wire/counts.schema.json` with its four outputs (Go in `assistantwire`), the contract in
+`docs/protocol/counts.md` and the samples in `spec/fixtures/counts/view_samples.json`, which
+`TestViewSamplesAreFleetcountsRows` (`fleetcountadapt`) holds to fleetcount's rows for the needs-you cases they name.
+What differs from section 3.2, and why: each count id is a named, optional field of `counts` and of `totals`, not a
+`{<id>: …}` map, so every client reads a typed field (the generator keeps a map whose keys are not all required a map)
+while the JSON stays the same and a new id stays an optional addition; the view names its `build`, which D18's
+diagnostics read; a row's `id` and its cards are ID types (`CountsRowKey`, `CountsCardID`, since a wire schema cannot
+`$ref` `ids.schema.json` yet) and `why` the closed enum `CountsHeldReason` (`muted`, `held`) with an explicit unknown;
+`keys` may list fewer than 200 rows, `n` being the rows it lists plus `more`, because 200 rows of UUID-length session
+and card ids come to about 22 KB, past the 16 KB the hub is to keep (section 3.2), so step 7a or 7b settles the bound
+and the limit together; `held` has the same bound; `protocol.md` gets a pointer section only, since this step adds no
+message or feature (step 7b adds their rows).
+
 **7a. The manager tells the view.** *Change:* the capability constant in a new assistantwire/counts.go (avoiding
 `assistantwire/bus.go`, 9 open PRs), named in the hello's capability list in `assistant/bus.go` (10 open PRs; one
 identifier on one line); the tell from liveLoop. *Gate:* steps 5 and 6. *Rollback:* revert. *Done:* on one round,
 `agents_needs_you.n` equals the fixture rule over the same inputs; a quiet fleet tells nothing; a hub built from
 `origin/main` drops the event; the round benchmark stays within 5% of step 5's.
+
+*Landed (#15650):* `CapabilityCountsView` (`counts_view`), `EventCountsView` (`counts.view`) and `CountsViewMaxBytes` in
+`assistantwire/counts.go`; the capability on the hello's list; and the tell from liveLoop (`assistant/counts_view.go`):
+package assistant calls `fleetcount.AgentsNeedsYou` on the badge surface, then `fleetcountadapt`'s `Fleet.View`, a
+TallyVisitor of the adapter's own that writes `counts` and `totals` in one `Accept` pass (D12) and alone spells the
+`why` word (D11); package assistant adds the epoch (one per run), the rev (up one only when the counts change), `as_of`
+and `build`, tells nothing for a round that changed nothing, and tells the last view again after each handshake.
+`TestCountsViewFollowsTheSharedFixtures` holds `n` and the keys to the fixture's badge over a round's inputs,
+`TestTheCountsViewIsToldWhenItChanges` the rest; `busEvents` in `hub/bus.go` has no `counts.view`, so a hub from
+`origin/main` drops it. The bound and the limit are settled together: a view takes at most 16 KB, the most the hub will
+keep, and `keys` and `held` stop at 200 rows or at the first row past that bound, the counted rows first (`more` carries
+the rest). What differs, and why: `View` is a method of the adapter's `Fleet`, since a tally's Slots are places in that
+fleet; the view is decided on the fill Persona Link's summary uses (its cards ordered by time, then id), so the two
+share one copy of the core's values (`Fleet.Agents`, `Fleet.Cards`); `Tally.On(surface)` lets `View` refuse another
+surface's tally; a count's `producer` is keyed to the view's schema rather than to an empty `waits_on`: every count the
+schema carries names its producer and no other does, since `inbox_action` waits on no decision but joins the view only
+with step 12 and its fixture (`docs/protocol/counts.md`, "Later ids"), and `TestViewWritesTheCountsThatNameIt` is the
+code map's check; the Inbox's and the to-dos' counts enter as inputs of `View` once the schema carries them, so none is
+added here; and `badgeRows` now cuts its lists from four arrays (and makes none when nothing waits), which took the
+view's share of the round from 47 allocations to 11. The gate, measured against `origin/main` on one machine
+(`BenchmarkRound`, 60 agents and 12 cards, the round now building the view too): 255 to 266 allocs/op (+4.3%, within 5%)
+and 30,008 to 35,096 B/op (+17%, past 5%): the badge decision takes 4 allocations and 3,776 B (its tally and the scratch
+the core makes each round rather than keep between rounds) and `View` 7 and 1,312 B, measured apart.
+`BenchmarkLiveRound` (500 agents, none waiting): 136 to 139 allocs/op and about 161.8 KB/op either way. Telling an
+unchanged view allocates nothing.
 
 **7b. The hub relays it** (section 3.2). *Change:* a new hub/counts_view.go and one field in `hub/bus.go` (1 open PR,
 #6924d); one line each in bus_broadcast.go (3) and features() in extensions_link.go (5); the kept views go out in the
@@ -324,6 +391,20 @@ order hello, machines, counts, then session lists; TestBroadcastTypes, `test_doc
 guard pass, apart from `TestHubAnswersOnlyItsOwnRoutes`, which already fails on main (#9485) and is compared with
 `origin/main`.
 
+*Landed (#15893):* the relay (`hub/counts_view.go`): the hub keeps each manager's last view on its bus connection,
+compacted and checked only for its object, `epoch`, `rev` and bound, and sends it to full-role apps that ask, at connect
+between `machines` and the session lists, after a `client_hello` that names the feature, and as `view: null` when the
+connection ends; relays and connect-time sends share `h.mu`, so an app never gets a manager's view after a newer one.
+`spec/fixtures/counts/views.json` writes D13's cases as given, one transport event (`arrived`, `arrivedEmpty`,
+`wentOffline`, `restarted`, `leftRoster`, `signedOut`) and then, with its section in the fixtures' README;
+`TestTheHubReplaysTheRestartCases` replays its restart cases through the hub, and `test_wire_schema.py` holds each of
+its views to the schema. What differs, and why: the hub feature is appended from `proto/features_counts.go`, the proto
+feature seam (`docs/server/architecture.md` "Registering a domain's entries"), which heads features()' static list, so
+it is listed always and no line of `hub/extensions_link.go` changes; the roster carries the `counts_view` flag and not
+the view, so a client has one source of views, the WebSocket, and the roster read every `managers` push asks for does
+not grow by up to 16 KB per manager, which also leaves no view on the roster to keep from scoped, answer-only and
+extension tokens; the mock domain module waits for step 8, the first step that draws a view and screenshots it.
+
 **8. Android reads `agents_needs_you`.** *Change:* ShellCounts and the switcher's agents share read the view, with the
 overlay and the frozen fallback, and the switcher adds its Persona-conversation part by today's rule (section 3.3 item
 7), so a Persona conversation's card stays on it; HubManagers.kt decodes the generated type. Step 3's Android mark
@@ -334,13 +415,15 @@ lists while the app holds its 50-row window: sessions outside it that wait with 
 quiet tasks' agents or in muted spaces leave, and the switcher counts such a session once, not once per card. That is
 the written rule (the needs-you fixture, and `docs/protocol/protocol.md` ("Agent directory visibility") for hidden
 sessions), applied under D1, with a self-check. *Conflict:* `ShellCounts.kt` and `HubManagers.kt` 0;
-`Root.kt` (#11660d, #5969d) is not touched. *Gate:* steps 3 to 7b, D1, D10 (mixed support) and D13 (a missing view).
-*Rollback:* revert, or turn off the hub feature. *Done:* ShellCountsTest, with a paged case (a wait with no card
+`Root.kt` (#11660d, #5969d) is not touched. *Gate:* steps 3 to 7b, D1, D10 (mixed support) and D13 (a missing view),
+and the Inbox plan's step A4, which brings the Kotlin domain kit after the client domain guard and #13024 (section
+6.2). *Rollback:* revert, or turn off the hub feature. *Done:* ShellCountsTest, with a paged case (a wait with no card
 outside the window: counted from the view, not by the fallback), a hidden case (a directory-hidden session's card: left
 out by the view, counted by the fallback) and a switcher case (a Persona conversation's card counts with a view and
 without), AgentsNeedsYouFixtureTest (the marked case at today's value, the view-path case at the fixture's) and the
 surfaces replay pass; `scripts/app/android.sh shots` in three styles, light and dark, shows today's numbers where the
-list is complete and no hide rule matches a waiting session.
+list is complete and no hide rule matches a waiting session. *Revised 2026-11-22 in #10613:* it also waits for the
+Inbox step that brings the domain kit its reducer is built on.
 
 **9. iOS reads `agents_needs_you`.** *Change:* the tab badge and the switcher's agents share read the view, and the
 Home Agents widget's number, for the whole hub (D2), as is the app icon's; the switcher adds its
@@ -351,11 +434,13 @@ several assistants, the switcher: where a session and a child folded under it bo
 2, iOS switcher). Both are the written rule, applied under D1, with a self-check. *Conflict:*
 `AppModel.swift` 4 (#11456d, #11282, #7517, #2051), `AssistantScope.swift` the four repair PRs, `HomeWidgetWriter.swift`
 and `AppIconBadge.swift` 0; `AgentsNeedsYouRows.swift`, which the four repair PRs touch, stays as it is, since the
-fallback and the list's section keep reading it. *Gate:* steps 3 to 7b, D1, D10 and D13; D2 for the widget.
-*Rollback:* revert. *Done:* AgentsNeedsYouFixtureTests (any marked case at today's value, the view-path case at the
-fixture's), AppIconBadgeTests, AssistantBadgesTests (a Persona conversation's card counts with a view and without) and
+fallback and the list's section keep reading it. *Gate:* steps 3 to 7b, D1, D10 and D13, and PersonaDomainKit with
+the client domain guard (section 6.2); D2 for the widget. *Rollback:* revert. *Done:* AgentsNeedsYouFixtureTests
+(any marked case at today's value, the view-path case at the fixture's), AppIconBadgeTests, AssistantBadgesTests (a
+Persona conversation's card counts with a view and without) and
 HomeWidgetTests pass; the PR names the `docs/apple/performance.md` rules followed (P1, P4, P6) with countBadges timings
-before and after from an optimized build, light and dark screenshots, and the Xcode used.
+before and after from an optimized build, light and dark screenshots, and the Xcode used. *Revised 2026-11-22 in
+#10613:* it also waits for the domain kit its reducer is built on.
 
 **10. Web and desktop read `agents_needs_you`.** **Visible:** muted agents leave the tab title, favicon and Dock; cards
 on no session join; quiet agents leave on bounded hubs. Under D17 the same number also adds Persona's questions and
@@ -365,10 +450,11 @@ today's rule (section 3.3 item 7). Its rule already matches the view's otherwise
 number does not change. Separately, in a bug issue of its own, the Dock resets to 0 on sign-out and hub change.
 *Conflict:* `sessions.ts` and `current-assistant.ts` meet the repair PRs; `manager-attention.ts` has
 #10920, #10396d; `attention-signals.ts` #8290, #1995d; `SidebarParts.tsx` (12) is untouched. *Gate:* steps 3 to 7b,
-D1, D2, D10 and D13. *Rollback:* revert, or turn off the hub feature. *Done:* vitest through check-fast, with a
+D1, D2, D10 and D13, and the web's domain kit with its lint rules (section 6.2). *Rollback:* revert, or turn off the
+hub feature. *Done:* vitest through check-fast, with a
 switcher case (a Persona conversation's card counts with a view and without); `npm run build` after merging
 `origin/main` (FIRST_SCREEN_BUDGET); light and dark screenshots; the desktop e2e reads the Dock equal to the web's
-number, and 0 after sign-out.
+number, and 0 after sign-out. *Revised 2026-11-22 in #10613:* it also waits for the domain kit its reducer is built on.
 
 **11. Persona Link and the Live Activity on the same definition** (server only, **visible**). *Change:* Link's and
 FleetState's `needsYou` become `agents_needs_you`, with Persona conversations with a standing card as a named part (D4);
@@ -385,6 +471,31 @@ Persona tab, the app icon and the switchers' Persona-conversation part after D9;
 `assistant/todo_projection.go` and `todo/projection` have 4 open PRs (#11179, #11168, #10809d, #9823), `todo-triage.ts`
 3; draft PRs #10809 and #9777 change what Needs you holds and must be reconciled. *Gate:* the named decision.
 *Rollback:* revert. *Done:* the count's rows in surfaces.json turn `matches`; the lane differ is green.
+
+*Landed, the To-dos' server part (#15896):* `todos_needs_you` is an optional field of the view's `counts` and `totals`
+(`schema/wire/counts.schema.json`, its four outputs regenerated; no client reads it yet), written by `fleetcountadapt`'s
+`Fleet.View`, which `surfaces.json` names as its `producer`. Package assistant hands `Fleet.View` the counts of its last
+read of the whole to-do list, the `Counts()` `GET /api/v1/todos` answers with (`server/internal/assistant/counts_view.go`):
+every read of the list, of one to-do or of the places keeps them; when no read follows a `{"type":"todos"}` within a
+second, the manager reads the list itself, one read at a time; until a run has counted its to-dos, each round asks for
+a count, and the view leaves it out. `TestCountsViewCountsTheToDosAsTheListDoes` holds the view's number to the list's
+`counts.needs_you` on every `spec/fixtures/todo-counts` case, `TestCountsViewFollowsTheToDoList` to `GET /api/v1/todos`
+on a manager's own list, and `TestCountsViewRecountsOneReadAtATime` keeps a slow read from starting a second one.
+What differs, and why: the count lists no rows (`keys` absent, all of `n` is `more`), since `Counts()` gives numbers
+only; the to-do projection (`todo/projection`) is neither declared nor given a record or an exported field while #9823,
+#11168 and #11179 are open, and `assistant/todo_projection.go` is untouched; `Fleet.View` takes the counts as the wire
+has them (`assistantwire.TodoCounts`, in an `opt.Option`), and once the projection is a core they come in as its value,
+`Fleet.View` staying the producer. TodoCountsFallback's multi-manager case retires with the iOS client's step, and the
+clients' To-dos rows stay `differs` until each draws N. `BenchmarkRound` with the to-dos counted: 266 to 267 allocs/op
+and 35,096 to 35,184 B/op against `origin/main` on one machine, the to-dos count's one allocation; `BenchmarkLiveRound`
+(no to-dos counted) and telling an unchanged view are unchanged (139 allocs/op; 0).
+
+*Server Persona cards (P6 of #15397):* the optional `persona_cards` count and total carry a card tally from
+`fleetcount.PersonaCards`. The live round supplies quiet agents for this tally alone, before any surface folds sides.
+`Fleet.View` writes the oldest card keys that fit after the Agents rows and accounts for the rest in `more`.
+`spec/fixtures/persona-cards` pins the D9/D11 rule, including forms, original asking sessions, held cards and display
+copies. The live-round test checks the view's revisions and the quiet-agent exclusions for Agents, Live Activity and
+Persona Link. Client adoption and pushes remain steps under D9 and D12.
 
 **13. Retire the fallbacks.** *Change:* when D14's window ends, delete each client's fallback file with its fixture
 replay and step-3 marks (the view-path cases stay); the hub keeps FleetState, `inbox_needs_you` and Link for old apps;
@@ -499,6 +610,14 @@ Section 6.2 says what the decisions change in the steps, and 6.3 which docs chan
   PR pins it counted, and step 5 gives it no held Why. A confirmation, or a decided bound on the hold, is a new line
   here; the state path then also leaves out a session whose needs_you comes only from a terminal dialog with a held
   screen card.
+  *2026-11-23 owner confirmed: routed terminal questions are held.* A card a task's supervisor holds (`delegating` on
+  any kind but `question`: a permission, a plan, or a routed terminal question of kind `screen`) is the supervisor's
+  until `ask_escalate` hands it to the owner: it is not listed in the owner's Needs you and counts nowhere (list, header,
+  filter and badges), the clients offer no way to answer it, and a session whose pending cards are all so held is no
+  row, the terminal dialog behind a held screen card included. A `delegating` question (the assistant deciding whether
+  it may answer for the owner) stays as decided above. `spec/fixtures/needs-you` pins it in
+  `a_routed_terminal_question_is_held` and `a_supervisor_held_card_beside_an_open_one_leaves_the_row`; iOS follows,
+  Android carries D11 marks until its own change.
 - **D12** Numbers outside the running app. *Decided 2026-11-22:* never a plain `aps.badge` (the relay's alert
   template carries none, and one push group's badge would overwrite the others' share); Android sets no notification
   number; the watch reads no views (`answerReads` unchanged; the phone fills WatchSummary from views at step 9). Numbers
@@ -547,6 +666,12 @@ Section 6.2 says what the decisions change in the steps, and 6.3 which docs chan
   accepted, since the built-in manager updates with the hub and diagnostics name an external manager's build. A change
   of unit, such as unread against action items, is a new id. Under D5 clients name their ids, so a new id for every
   refinement would cost a client release each time.
+- **D19** The main conversation's waiting count and its exact list (new with the owner's 2026-11-22 scope revision):
+  only current questions the user must answer, authorizations only the user can give and deliveries explicitly
+  requiring user acceptance count. Unstarted or failed-start tasks, agent permission requests, terminal dialogs and
+  superseded questions stay with the supervisor and do not inflate this number. Selecting it opens exactly those
+  counted items on iPhone and the shared web/Mac UI. This surface does not change D1's Agents-list badge, D8's To-dos
+  count or their rows, and it does not settle D11's open routed-terminal case for those other surfaces.
 
 ### 6.2 What the decisions change in the steps
 
@@ -568,7 +693,7 @@ Section 6.2 says what the decisions change in the steps, and 6.3 which docs chan
   - Web, Android in its three styles, and iOS, one PR each, after the fixture PR: the Needs you header and filter count
     the badge's rows, with the Muted and Assistant is looking groups (D6); `surfaces.json` gains a `web.agents_section`
     row. HarmonyOS is out of scope.
-- **Step 5** follows D15 and lands after #12899's domain rules and its shared session identity, agentref; the domain
+- **Step 5** follows D15 and lands after #12899's domain rules and agentref, the session identity after them; the domain
   slice scaffold writes both packages' skeletons first. fleetcount imports no proto and has no type parameters, and its
   values are always valid: closed sets for State, Role, Lineage, Muting, Visibility, Placement (its own row, or under an
   `agentref.Ref`), CardStanding, Holding, Why and Surface; Agent and Card are built only through staged builders that
@@ -597,7 +722,7 @@ Section 6.2 says what the decisions change in the steps, and 6.3 which docs chan
   times cards) and the PR shows. ns/op is not gated on a shared machine.
   *Revised 2026-11-22 in #10613:* builders, Slots, closed sets and a Tally visitor in place of records and the
   caller's values inside them; the open PRs' lines are left alone instead of waiting for them; the allocation gate is on
-  the whole round.
+  the whole round; agentref comes after #12899, not with it.
 - **Step 6** has no `surfaces` map (D5) and an optional top-level `totals` (D12); `held` carries the muted and held
   reasons (D11). Quiet rows reach the view only at section 3.2's cost, so until then a client draws them from its own
   list. docs/protocol/counts.md records each refinement with the manager build that applies it (D18).
@@ -624,8 +749,13 @@ Section 6.2 says what the decisions change in the steps, and 6.3 which docs chan
   under D10. Step 9 also moves the app icon and the Home widgets to the whole hub (D2), or step 12 does. Step 10 also
   draws D17's number on the Dock, the taskbar, the tab title and the favicon, and carries D3's Link part, since
   `spec/fixtures/attention` and its web replay change there anyway, so the fixture is rewritten once (else step 11
-  carries it).
-  *Revised 2026-11-22 in #10613:* domain modules with adapters in place of one small pure reducer.
+  carries it). Each step waits for its platform's domain kit and checks, which the Inbox plan's client steps bring
+  (`docs/plans/plan-inbox-vertical-slice.md`, sections 3.3 and 4): Android for :core:domainkit, which Inbox A4 creates
+  with :core:inbox:domain after A2, the client domain guard and #13024 (an unused result is a compile error in every
+  Android module); iOS for PersonaDomainKit (Inbox I1, after the same guard); the web and desktop for web/src/domain-kit
+  and its lint rules (Inbox W1).
+  *Revised 2026-11-22 in #10613:* domain modules with adapters in place of one small pure reducer, after their
+  platform's domain kit.
 - **Step 11:** D4's headline, with Lock Screen screenshots of a sessionless item.
 - **Step 12:** the Inbox after D7; To-dos after D8, the server's `todos_needs_you` after steps 5 to 7 and each client
   when it draws the hub's phases, with screenshots of the To-dos widget's new number and the outcome commented on

@@ -147,7 +147,7 @@ func (n *Node) renameSession(ctx context.Context, id string, tab, title *string)
 	if tab != nil {
 		name := strings.TrimSpace(*tab)
 		if name == "" || !live || a.TabID == "" {
-			return fmt.Errorf("the tab can only be renamed while the session runs in herdr")
+			return fmt.Errorf("the tab can only be renamed while the session runs in a terminal")
 		}
 		org, _, err := paneCap[host.Organizer](n, a.PaneID)
 		if err != nil {
@@ -157,27 +157,56 @@ func (n *Node) renameSession(ctx context.Context, id string, tab, title *string)
 			return err
 		}
 	}
-	if title != nil {
-		t := strings.Join(strings.Fields(*title), " ")
-		if t == "" {
-			return fmt.Errorf("empty title")
-		}
-		if home, thread, codex := n.codexThread(id); codex {
-			if server := n.codexArchiveServer(id, home); server != nil {
-				call, cancel := context.WithTimeout(ctx, 30*time.Second)
-				defer cancel()
-				return server.wire.call(call, "thread/name/set", map[string]any{"threadId": thread, "name": t}, nil)
-			}
-			if !live {
-				return fmt.Errorf("%w: connect this Codex session before renaming it", host.ErrUnsupported)
-			}
-		}
-		if live && !n.isAssistantSession(id) {
-			return n.prompt(ctx, a.PaneID, "/rename "+t)
-		}
-		return n.retitle(id, t)
+	if title == nil {
+		return nil
 	}
+	t := strings.Join(strings.Fields(*title), " ")
+	if t == "" {
+		return fmt.Errorf("empty title")
+	}
+	if err := n.renameNativeTitle(ctx, id, t, a, live); err != nil {
+		return err
+	}
+	// Persona's carried title is also the fallback while the runtime's own title is catching up.
+	n.state.update(id, func(st *sessionState) bool {
+		if st.InheritedTitle == "" || st.InheritedTitle == t {
+			return false
+		}
+		st.InheritedTitle = t
+		return true
+	})
 	return nil
+}
+
+func (n *Node) renameNativeTitle(ctx context.Context, id, title string, a host.Agent, live bool) error {
+	if home, thread, codex := n.codexThread(id); codex {
+		if server := n.codexArchiveServer(id, home); server != nil {
+			call, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			return server.wire.call(call, "thread/name/set", map[string]any{"threadId": thread, "name": title}, nil)
+		}
+		if !live {
+			return fmt.Errorf("%w: connect this Codex session before renaming it", host.ErrUnsupported)
+		}
+	}
+	if live && !n.isAssistantSession(id) {
+		// As with other Persona commands, refuse to type /rename into a dialog or a draft (#19353, #17042).
+		kind := a.Agent
+		if kind == "" {
+			kind = "claude"
+		}
+		if err := n.checkPaneFor(ctx, a.PaneID, kind, sendOpts{}); err != nil {
+			return err
+		}
+		return n.prompt(ctx, a.PaneID, "/rename "+title)
+	}
+	return n.retitle(id, title)
+}
+
+// guardedSlotRenamer is a host that renames a tab only while it still shows the expected name, read fresh from the
+// host itself (orcaHost.RenameSlotIf): its cached layout may be older than a rename the owner just made.
+type guardedSlotRenamer interface {
+	RenameSlotIf(ctx context.Context, slot, expected, name string) error
 }
 
 // renameObservedTab rechecks the host label before applying an automatic name based on a potentially stale inventory.
@@ -189,6 +218,9 @@ func (n *Node) renameObservedTab(ctx context.Context, id, tab, expected, name st
 	h, _, err := n.paneHost(a.PaneID)
 	if err != nil {
 		return err
+	}
+	if g, ok := h.(guardedSlotRenamer); ok { // Orca: its own fresh read of the layout
+		return g.RenameSlotIf(ctx, tab, expected, name)
 	}
 	org, ok := h.(host.Organizer)
 	if !ok || h.Kind() != host.Herdr && h.Kind() != host.HerdrCore {

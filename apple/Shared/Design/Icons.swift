@@ -31,13 +31,15 @@ extension Theme {
         /// A status dot (online, unread).
         static let dot = "circle.fill"
         static let time = "clock"
-        /// Someday on a to-do (#10465): the owner's own "not now", put aside for some other day (its swipe, its menu and
-        /// the list's Show Someday). Not `time`, which is Waiting's clock.
+        /// Someday on a to-do (#10465): the owner's own "not now", put aside for some other day (its swipe and its
+        /// menu). Not `time`, which is Waiting's clock.
         static let someday = "moon.stars.fill"
         /// An agent that only waits on background commands (Waiting in the Background, #6045): the mark in place of its dot.
         static let backgroundWaiting = "clock.fill"
         /// Agents grouped or ordered by their state (the Agents list's By Status / By Status).
         static let byState = "circle.grid.2x1"
+        /// Agents ordered in stable structural order (the Agents list's Fixed order, #18770).
+        static let fixedOrder = listView
         /// Agents grouped by the app they run in (the Agents list's By App, #3756).
         static let byApp = "macwindow"
         static let muted = "bell.slash.fill"
@@ -202,6 +204,11 @@ extension Theme {
         /// New Worktree…: another checkout of a workspace's repository (docs/integrations/terminal.md「New worktree…」).
         static let newWorktree = "plus.rectangle.on.folder"
         static let retry = "arrow.clockwise"
+        /// Look a word up in the text_lookup extension (the edit menu's Look Up in <provider>, #10977).
+        static let lookUpWord = glossary
+        /// Save a looked-up word to the extension's list, and the word saved there (the lookup card's Save / Saved).
+        static let saveWord = "bookmark"
+        static let savedWord = "bookmark.fill"
         /// Put a computer's own Persona files right (Machine Details › What This Computer Can Do › Repair).
         static let repair = "wrench.adjustable"
         /// Loads the in-app page again (the link sheet's header).
@@ -212,6 +219,8 @@ extension Theme {
         /// The dictation bar's stop: the words go into the draft, nothing is sent (`DictationBar`).
         static let stopDictating = interrupt
         static let stopLoop = "stop.circle"
+        /// Stop a reply's translation while it comes in (#20662): Translate's place while it runs.
+        static let stopTranslating = interrupt
         static let run = "play.fill"
         /// Resume a stopped Agent in a terminal on its computer (#5521): the web's Resume shows the same play mark.
         static let resume = run
@@ -315,6 +324,8 @@ extension Theme {
         static let inboxRule = "signpost.right"
         /// Source subscriptions (#2041): what a connector's read-only tools pull into the Inbox or the knowledge base.
         static let subscriptions = "arrow.2.circlepath"
+        /// Watching for You (#21594): what Persona keeps an eye on for the owner (mail, chats, updates); the same eye as `view`.
+        static let watching = view
         static let collapseAll = "rectangle.compress.vertical"
         static let expandAll = "rectangle.expand.vertical"
         static let newConversation = "plus.bubble"
@@ -350,6 +361,8 @@ extension Theme {
         /// Forward in a page's history (the link panel's web view).
         static let forward = "chevron.forward"
         static let expand = "chevron.down"
+        /// How a reply's translation shows, the menu beside Translate (#20662): the web's chevron there.
+        static let translationDisplay = expand
         static let collapse = "chevron.up"
         /// All of the lines hidden between a diff's hunks shown at once (UI version 5's `context`, #827): arrows out of a line.
         static let unfoldLines = "arrow.up.and.line.horizontal.and.arrow.down"
@@ -397,6 +410,15 @@ extension Theme {
         static let contexts = "rectangle.stack"
         static let space = "square.stack.3d.up"
         static let spaceFilled = "square.stack.3d.up.fill"
+        /// A domain space (#13500, docs/assistant/health.md "Tracks and kinds"): one part of the user's life with its own
+        /// conversations and notes, the Assistant sidebar's Spaces section and its fallback mark. Not `space`, which is an
+        /// Agents engine's space of agents.
+        static let domainSpace = "square.3.layers.3d"
+        /// A domain space's own icons (the server's `layers` … `sun` tokens, `SpaceIcon`) where no meaning above has them.
+        static let spaceBook = "book.closed"
+        static let spaceFlag = "flag"
+        static let spaceSun = "sun.haze"
+        static let spaceSmile = "face.smiling.inverse"
         /// Open Space: go into a space from its menu.
         static let openSpace = "arrow.right.square"
         /// A busy space's idle agents folded into one row (N more idle).
@@ -576,6 +598,18 @@ extension Theme {
         static let phoneControl = "iphone.radiowaves.left.and.right"
         static let watch = "applewatch"
         static let storage = "internaldrive"
+        /// The disk usage map (#14576): what fills a computer's disk, as boxes sized by what they hold.
+        static let usageMap = "square.split.bottomrightquarter"
+        /// Offload an item to the cloud through an extension's `disk_offload` provider.
+        static let cloudOffload = "icloud.and.arrow.up"
+        /// Bring an offloaded item back to the computer.
+        static let cloudRestore = gitFetch
+        /// A local box holding offloaded items (its badge), and the cloud side of the map.
+        static let offloaded = gitUpstream
+        /// Not changed for over a year (the map's Last Used tint marks cold boxes with it).
+        static let cold = pluginSnow
+        /// Clean a rebuildable cache (the existing cleanup's catalog).
+        static let cleanCache = "bubbles.and.sparkles"
         static let scanCode = "qrcode.viewfinder"
         static let handoff = "iphone.and.arrow.forward"
         /// The default web browser (open a link outside the app).
@@ -603,13 +637,21 @@ extension Theme {
         static let inbox = "tray.full"
         static let starredMessage = pluginStar
         static let starredMessageFilled = "star.fill"
+        /// Settings › Advanced › Labs (#18885): experimental features trial page.
+        static let labs = "flask"
+        /// Agents Highlights tab (#18885): leading chip mark in the Agents filter capsule.
+        static let highlights = starredMessageFilled
         /// The conversations Persona opened by itself (the Inbox's AI twin, scheduled tasks, Lark /agent…): the sidebar's
         /// Auto Chats (#3266).
         static let autoConversations = "sparkles.rectangle.stack"
         static let mail = "envelope"
         static let mailFilled = "envelope.fill"
-        /// Feishu's chats as a source (the inbox's Lark filter, the knowledge base's Session).
-        static let feishuChats = "bubble.left.and.bubble.right"
+        /// First-class Messages surface (multi-source messaging conversations, personal AI assistants, and coding Agents).
+        static let messages = "bubble.left.and.bubble.right"
+        /// Backward-compatible alias for connector-specific callers (the inbox's Lark filter, knowledge base's Session).
+        static let feishuChats = messages
+        /// Live Agent speed / service tier icon (synced with spec/icons/meanings.json and Android PersonaIcons.speed).
+        static let speed = "bolt.fill"
         /// The mail accounts (Manage Accounts).
         static let mailAccounts = "envelope.badge"
         /// A chat app's bot the user talks to Persona through (Settings › Connectors › Lark Bot).
@@ -649,12 +691,8 @@ extension Theme {
         static let pairing = "link.badge.plus"
         /// Settings › Connectors: the data sources Persona reads and acts in (this device, mail, Lark).
         static let connectors = "point.3.connected.trianglepath.dotted"
-        /// This device as a connector (its contacts, calendar, photos…): iPhone, iPad or Mac.
-        #if os(macOS)
-        static let thisDevice = laptop
-        #else
+        /// This device as a connector (its contacts, calendar, photos…): iPhone or iPad.
         static let thisDevice = "iphone.gen3"
-        #endif
         /// AI Draft Reply: a reply drafted in the user's voice.
         static let draftReply = "pencil.and.scribble"
         /// A drafted reply that will not go out: its message was handled elsewhere first (a message card, #4797).
@@ -667,6 +705,9 @@ extension Theme {
         static let quickCommands = "slash.circle"
         /// The day's Today card at the top of the assistant's conversation (docs/assistant/unified-entry.md).
         static let today = "sun.max.fill"
+        /// To-dos' Today place (#10465, DESIGN_SYSTEM 3.5 "To-dos places"): an outline among the sidebar's outlined
+        /// places, and its empty state.
+        static let todoToday = "sun.min"
         /// Something done on the phone from the conversation: an event added to its calendar, a reminder.
         static let addedEvent = "calendar.badge.plus"
         static let addedReminder = "checklist.checked"
@@ -726,6 +767,8 @@ extension Theme {
         static let memory = "brain"
         /// Search (a list's, the sidebar's).
         static let search = "magnifyingglass"
+        /// A session's title as what a search reads (the Agents list's Search In › Title, #7443).
+        static let sessionTitle = "textformat"
         /// The knowledge base (~/.persona/data).
         static let knowledge = "books.vertical"
         /// A knowledge-base topic (#7251): what Persona learned on one subject.
@@ -735,6 +778,10 @@ extension Theme {
         /// Health: the health space (docs/assistant/health.md), its entry and its conversations' mark.
         static let health = "heart"
         static let healthFilled = "heart.fill"
+        /// Health intake and the iPhone's Activity summary.
+        static let water = pluginDroplet
+        static let protein = "fork.knife"
+        static let fitness = "figure.run"
         /// What stays private (Health's note on where its conversations and memory are kept).
         static let privacy = "checkmark.shield"
         /// A tool the app has no symbol for.
@@ -793,9 +840,10 @@ extension Theme {
         static let mobileData = "cellularbars"
         /// The calendar event a meeting recording is named after (docs/apple/recording.md).
         static let calendarEvent = "calendar.day.timeline.left"
-        /// A meeting's minutes (#2710): a key point, a decision, a question left open (action items are `todo`).
+        /// A meeting's minutes (#2710): a key point, a decision, a disagreement (#16728), a question left open (action items are `todo`).
         static let keyPoint = "text.bubble.fill"
         static let decision = "signature"
+        static let disagreement = "bubble.left.and.exclamationmark.bubble.right"
         static let openQuestion = "questionmark.circle.dashed"
         /// A meeting's minutes as a whole (the watch's Meeting Minutes).
         static let minutes = "note.text"
@@ -852,6 +900,11 @@ extension Theme {
         static let fileOther = "doc.fill"
         /// A Feishu Base (bitable) as a file.
         static let baseFilled = "square.grid.3x2.fill"
+        /// Interactive extension maps and travel modes (UI version 12).
+        static let map = knowledgeMap
+        static let travelWalk = "figure.walk"
+        static let travelTransit = "tram"
+        static let travelCycle = "bicycle"
     }
 
     /// Other products' own marks, in the asset catalog's Brands folder (sources and terms in THIRD_PARTY_NOTICES.md).
@@ -860,7 +913,7 @@ extension Theme {
     nonisolated enum Brand {
         static let claude = "brand-claude"
         static let openAI = "brand-openai"
-        /// TRAE's mark (Simple Icons' trae.svg), a template image: it takes the foreground color.
+        /// TRAE's mark (Simple Icons' trae.svg), paired light/dark green original artwork.
         static let trae = "brand-trae"
         static let opencode = "brand-opencode"
         static let pi = "brand-pi"

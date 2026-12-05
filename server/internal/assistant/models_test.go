@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -28,93 +30,6 @@ import (
 
 // The model configuration (models.go, models_launchers.go): its records, providers and keys are the assistant's; the
 // hub's facts (the machines' launchers, the plugins') come from the fake hub.
-
-// downStore is a store that stops answering when fail is set.
-type downStore struct {
-	*memStore
-	mu   sync.Mutex
-	fail bool
-}
-
-func (s *downStore) failing(on bool) { s.mu.Lock(); s.fail = on; s.mu.Unlock() }
-
-func (s *downStore) down() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.fail }
-
-func (s *downStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if s.down() {
-		return false, errors.New("database unavailable")
-	}
-	return s.memStore.Setting(ctx, key, out)
-}
-
-func (s *downStore) SettingsPrefix(ctx context.Context, prefix string) (map[string]json.RawMessage, error) {
-	if s.down() {
-		return nil, errors.New("database unavailable")
-	}
-	return s.memStore.SettingsPrefix(ctx, prefix)
-}
-
-func (s *downStore) PutSetting(ctx context.Context, key string, v any) error {
-	if s.down() {
-		return errors.New("database unavailable")
-	}
-	return s.memStore.PutSetting(ctx, key, v)
-}
-
-func (s *downStore) PutSettings(ctx context.Context, values map[string]any) error {
-	if s.down() {
-		return errors.New("database unavailable")
-	}
-	return s.memStore.PutSettings(ctx, values)
-}
-
-// modelService is an assistant on a fake hub with one machine (server) whose hub.json has no model connection; the
-// test sets f.hello.Models.
-func modelService(t *testing.T) (*Service, *fakeHub, *downStore) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.ownModels = true
-	st := &downStore{memStore: &memStore{}}
-	return newServiceOn(t, f, st), f, st
-}
-
-func modelRequest(s *Service, method, id, body string) *httptest.ResponseRecorder {
-	path := "/api/v1/model-config"
-	if id != "" {
-		path += "/purposes/" + id
-	}
-	r := httptest.NewRecorder()
-	s.ServeHTTP(r, httptest.NewRequest(method, path, strings.NewReader(body)))
-	return r
-}
-
-func request(s *Service, method, path, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRecorder()
-	s.ServeHTTP(r, httptest.NewRequest(method, path, strings.NewReader(body)))
-	return r
-}
-
-func purposeOf(t *testing.T, s *Service, id string) ModelPurpose {
-	t.Helper()
-	r := modelRequest(s, "GET", id, "")
-	if r.Code != 200 {
-		t.Fatalf("%s: %d %s", id, r.Code, r.Body.String())
-	}
-	var out struct {
-		Purpose ModelPurpose `json:"purpose"`
-	}
-	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	return out.Purpose
-}
-
-func putLaunchers(t *testing.T, s *Service, list ...storedLauncher) {
-	t.Helper()
-	if err := s.putSetting(context.Background(), launchersManagedKey, list); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestModelConfigurationReadFailureIsNotAnOldHub(t *testing.T) {
 	s, _, st := modelService(t)
@@ -189,6 +104,39 @@ func TestModelConfigurationPatchIsSparseAndVersioned(t *testing.T) {
 		if r := modelRequest(s, "PATCH", "inbox.triage", body); r.Code != 400 {
 			t.Fatalf("invalid patch accepted: %s (%d)", body, r.Code)
 		}
+	}
+}
+
+func TestModelConfigurationKeepsPinWhenLauncherDefaultChanges(t *testing.T) {
+	const purpose = "agent.new"
+	const original = "gpt-6.2-sol"
+	const next = "gpt-6.2-astra"
+	for _, tc := range []struct {
+		name, modelJSON, override, after string
+	}{
+		{"pinned", `"gpt-6.2-sol"`, original, original},
+		{"following", "null", "", next},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := modelService(t)
+			launcher := storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cx", Agent: "codex", Model: original}}
+			putLaunchers(t, s, launcher)
+			body := fmt.Sprintf(`{"revision":0,"provider":"launcher.cx","model":%s}`, tc.modelJSON)
+			if r := modelRequest(s, "PATCH", purpose, body); r.Code != http.StatusOK {
+				t.Fatalf("save model: %d %s", r.Code, r.Body.String())
+			}
+			check := func(want string) {
+				t.Helper()
+				p := purposeOf(t, s, purpose)
+				if p.Override != (ModelBinding{Provider: "launcher.cx", Model: tc.override}) || p.Effective.Model != want {
+					t.Fatalf("override = %+v, effective model = %q, want override %q and effective model %q", p.Override, p.Effective.Model, tc.override, want)
+				}
+			}
+			check(original)
+			launcher.Model = next
+			putLaunchers(t, s, launcher)
+			check(tc.after)
+		})
 	}
 }
 
@@ -685,7 +633,8 @@ func TestScheduleToolsSetATasksOwnModel(t *testing.T) {
 		t.Fatalf("no task %q", title)
 		return Task{}
 	}
-	tool("schedule_routine", `{"title":"巡检","prompt":"看看","time":"09:00","launcher":"cheap","model":"cheap-model","effort":"low"}`)
+	attestScheduleOwner(t, s, "server", "main")
+	tool("schedule_routine", `{"title":"巡检","prompt":"看看","time":"09:00","launcher":"cheap","model":"cheap-model","effort":"low","user_requested":true}`)
 	rt := task("巡检")
 	if b, err := s.resolveModel(ctx, "task."+rt.ID); err != nil ||
 		b != (ModelBinding{Provider: "launcher.cheap", Model: "cheap-model", Effort: "low"}) {
@@ -698,7 +647,7 @@ func TestScheduleToolsSetATasksOwnModel(t *testing.T) {
 	}
 	// An unknown launcher creates no task that cannot run.
 	if _, err := s.runTool(ctx, "server", "main", "schedule_routine",
-		json.RawMessage(`{"title":"坏的","prompt":"看看","time":"10:00","launcher":"no-such-launcher"}`)); err == nil {
+		json.RawMessage(`{"title":"坏的","prompt":"看看","time":"10:00","launcher":"no-such-launcher","user_requested":true}`)); err == nil {
 		t.Fatal("an unknown launcher was accepted")
 	}
 	if _, ok := func() (Task, bool) {
@@ -1098,7 +1047,7 @@ func triageUsableOf(t *testing.T, s *Service) bool {
 	if !ok || err != nil {
 		t.Fatalf("models.usable: %v %v", ok, err)
 	}
-	return out.(map[string]any)["usable"].(bool)
+	return out.(assistantwire.ModelsUsableResult).Usable
 }
 
 func TestSessionLauncherTypes(t *testing.T) {
@@ -1255,5 +1204,27 @@ func TestTriageDefaultEffortIsOffAndHonoursMessagesAPI(t *testing.T) {
 	b, err = s.resolveModel(ctx, "inbox.triage")
 	if err != nil || b.Effort != "low" {
 		t.Fatalf("explicit Messages effort was not preserved: %+v, %v", b, err)
+	}
+}
+
+// The model agent.new resolves to is explicit for the start: a managed gateway node keeps that Claude ID instead of
+// dropping it as a mere default (node launcher_settings.go). A caller's own explicit_model stays.
+func TestAgentNewModelIsExplicit(t *testing.T) {
+	s, _, _ := modelService(t)
+	ctx := context.Background()
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.ag", Model: "claude-opus-5-5"})
+	params := map[string]any{}
+	if err := s.applyModel(ctx, "agent.new", params); err != nil {
+		t.Fatal(err)
+	}
+	if params["model"] != "claude-opus-5-5" || params["explicit_model"] != "claude-opus-5-5" {
+		t.Fatalf("model %v, explicit_model %v, want claude-opus-5-5", params["model"], params["explicit_model"])
+	}
+	params = map[string]any{"model": "claude-sonnet-5-5", "explicit_model": "claude-sonnet-5-5"}
+	if err := s.applyModel(ctx, "agent.new", params); err != nil {
+		t.Fatal(err)
+	}
+	if params["explicit_model"] != "claude-sonnet-5-5" {
+		t.Fatalf("caller's explicit_model replaced: %v", params["explicit_model"])
 	}
 }

@@ -13,11 +13,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 var errOffline = apierr.ErrOffline
@@ -79,10 +82,11 @@ type Machine struct {
 	raws   map[string]string
 	rawsOf keptList
 	// rows are the sessions' rows as last pushed, by id (encodeKept), under rowsMu; never changed in place.
-	rowsMu   sync.Mutex
-	rows     map[string]keptRow
-	rowLen   atomic.Int64   // the average length of the rows encodeKept gave last (rowsSize)
-	watchers map[string]int // session id -> subscribed clients
+	rowsMu    sync.Mutex
+	rows      map[string]keptRow
+	rowLen    atomic.Int64                   // the average length of the rows encodeKept gave last (rowsSize)
+	watchers  map[string]int                 // session id -> subscribed clients
+	liveTools map[string]proto.LiveToolState // pending invocations for watched sessions, guarded by mu
 	// What the node was told about each session's watch (syncWatch): watchMu orders the session.watch /
 	// session.unwatch calls per session (a 1-slot channel, so a wait for it can end with the caller's ctx), nodeWatch
 	// is what the last of them left (absent: not watched). A slot goes when no call holds or waits for it and the
@@ -102,6 +106,7 @@ type Machine struct {
 
 	lastSeq     map[string]int // session id -> latest cursor within its history
 	lastHistory map[string]string
+	readSched   readPriorityGate // per-machine foreground read/watch priority over bulk backfill
 	// derived: a computer only a member hub has in hub.json; the center reaches it through that hub.
 	derived bool
 
@@ -210,6 +215,7 @@ func (m *Machine) setKind(kind string) { m.kindNow.Store(&kind) }
 
 func (m *Machine) snapshot() proto.Machine {
 	computer, browser, iphone := m.hub.extrasOf(m) // before m.mu: it takes it
+	desktop := m.hub.desktopOf(m)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	warm := m.warmLocked(time.Now())
@@ -241,6 +247,7 @@ func (m *Machine) snapshot() proto.Machine {
 		s.CanDeploy, s.DeployReason = &can, why
 	}
 	s.Online, s.Error = m.online || warm, m.err
+	s.SessionImagePreview = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionImagePreview)
 	if m.lastSeen.After(s.LastSeen) { // the session lists the hub got since the manager's last report
 		s.LastSeen = m.lastSeen
 	}
@@ -252,7 +259,19 @@ func (m *Machine) snapshot() proto.Machine {
 		s.EngineHosts, s.EngineDefault = c.Hosts, c.Default
 	}
 	s.Computer, s.Browser, s.IPhone = computer, browser, iphone // the system is in the manager's report (its monitoring)
+	s.Desktop = desktop
 	return s
+}
+
+// desktopOf is machine m's Linux desktop (VNC, #18142) as the manager reports it, nil when it reports none.
+func (h *Hub) desktopOf(m *Machine) *proto.Desktop {
+	d := h.extReport().Machines[m.cfg.ID].Desktop
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	cp.SecurityTypes = slices.Clone(d.SecurityTypes)
+	return &cp
 }
 
 // canDeployLocked is whether the manager can update the machine's node from here, before it said (its own rules,
@@ -276,7 +295,8 @@ func (m *Machine) canDeployLocked() (bool, string) {
 
 // reconnect has the manager connect the machine's node again.
 func (m *Machine) reconnect() {
-	if err := m.hub.callBus(context.Background(), m.ownerOrCarrier(), devicewire.MethodReconnect, map[string]any{"machine_id": m.cfg.ID}, nil); err != nil {
+	caller := m.hub.managerCaller(m.ownerOrCarrier())
+	if _, err := buswire.Call(context.Background(), caller, devicewire.ReconnectMethod, devicewire.ReconnectRequest{MachineID: m.cfg.ID}); err != nil {
 		m.hub.logf("[%s] reconnect: %v", m.cfg.ID, err)
 	}
 }
@@ -306,6 +326,10 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 	}
 	if p == nil {
 		return fmt.Errorf("%s: %w", m.name(), errOffline)
+	}
+	if devicewire.IsSessionStart(method) && (info.Protocol == 0 || !slices.Contains(info.Capabilities, nodeproto.StartIdempotency)) &&
+		proto.KeyOfStart(params) != "" {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(m.hub.contextLang(ctx), "assistant-tasks.start_replay_requires_update")}
 	}
 	select {
 	case <-p.Done(): // closed, a new connection on its way: nothing was sent
@@ -436,6 +460,7 @@ func (m *Machine) watcherLeft(id string) {
 	m.watchers[id]--
 	if m.watchers[id] <= 0 {
 		delete(m.watchers, id)
+		delete(m.liveTools, id)
 	}
 	m.mu.Unlock()
 }
@@ -718,6 +743,7 @@ func (m *Machine) syncWatchOnce(ctx context.Context, id string) bool {
 	}
 	ctx, cancel := context.WithTimeout(ctx, watchCallTimeout)
 	defer cancel()
+	defer m.hub.enterForegroundRead(m)()
 	err := m.call(ctx, method, params, nil)
 	next := nodeUnwatched
 	switch {
@@ -799,7 +825,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		m.mu.Unlock()
 		// Every app, not only those watching: this is what lets them pull a session before it is opened.
-		m.hub.broadcast(map[string]any{"type": "revs", "machine_id": m.cfg.ID, "revs": p.Revs})
+		m.hub.broadcast(proto.NewRevsEvent(wireids.MachineID(m.cfg.ID), p.Revs))
 		m.hub.reindexSessions(m)
 	case "session.items":
 		var p struct {
@@ -842,6 +868,14 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		m.hub.toSubscribers(m.cfg.ID, p.SessionID, screenPush{Type: "screen", MachineID: m.cfg.ID, SessionID: p.SessionID,
 			Text: p.Text, Status: p.Status, TS: time.Now().UTC()})
+	case "session.live_tools":
+		var p struct {
+			SessionID string `json:"session_id"`
+			proto.LiveToolState
+		}
+		if json.Unmarshal(params, &p) == nil && p.SessionID != "" && p.Tools != nil {
+			m.setLiveTools(p.SessionID, p.LiveToolState)
+		}
 	case "session.live": // a working Claude's status line as it is now: not kept, not replayed (docs/protocol/protocol.md "Live status")
 		var p struct {
 			SessionID string             `json:"session_id"`
@@ -865,12 +899,13 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			Error     string `json:"error"`
 			Control   bool   `json:"control"`
 			Taken     bool   `json:"taken"`
+			TakenBack bool   `json:"taken_back"` // someone at the computer took a fitted terminal back
 		}
 		if json.Unmarshal(params, &p) != nil {
 			return
 		}
 		if p.Control {
-			m.hub.terminalControlEnded(m.cfg.ID, p.SessionID, p.Error, p.Taken)
+			m.hub.terminalControlEndedBy(m.cfg.ID, p.SessionID, p.Error, p.Taken, p.TakenBack)
 		} else {
 			m.hub.terminalEnded(m.cfg.ID, p.SessionID, p.Error, nil)
 		}
@@ -900,6 +935,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			p["type"] = "hook_event"
 			p["machine_id"] = m.cfg.ID
 			m.hub.broadcast(p)
+			if sid, _ := p["session_id"].(string); p["event"] == "Stop" {
+				m.hub.agentTurnEnded(m.cfg.ID, sid) // the extensions' agent.changed (agent_changed.go)
+			}
 		}
 	}
 }

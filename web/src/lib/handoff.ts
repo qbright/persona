@@ -1,22 +1,25 @@
 // Going from a Persona conversation to an Agent it handed work to, or a task: where it opens is the browser's setting
 // (lib/agent-open.ts, #5424). By default the side panel beside the chat (TaskPanel / AgentPanel; on a phone-sized
 // window it covers the chat). Set to "Full page" (#5096, after cindy's SessionHandoffCard): the Agent's own page, which
-// says where it came from ("Came from … · click to return", ChatView's HandoffBack), and going back puts the
-// conversation's chat where it was (ChatView takes the place `leaveChat` kept on the conversation's history entry).
+// says where it came from ("Came from … · click to return", ChatView's HandoffBack). On return, ChatView can offer or
+// restore the place `leaveChat` kept on the conversation's history entry.
 // An Agent opened from inside another page (a to-do, a knowledge project, a meeting: `openFromPage`, #12055) says where
-// it came from the same way, and the sidebar keeps that page's row (lib/persona-nav.ts sidebarRoute, #9971).
+// it came from the same way, and the sidebar keeps that page's row (lib/persona-nav.ts sidebarRoute, #9971). Set to
+// Full page, the main conversation keeps the page it opened last while another place is in front, and the sidebar's
+// Main Chat opens it again over the conversation (`pickMainChat`, #13164), as a place keeps its stack on iOS.
 import { agentOpenMode } from "./agent-open";
 import { onOverlayEntry } from "./back-close";
 import { stripBase } from "./base";
-import { REPIN_AT_BOTTOM } from "./disclosure";
 import { openPanel, type Panel } from "./panel";
 import { navigate, routeAt, type Route } from "./router";
 import { getState, taskSessionLookup, type State } from "./store";
-import { mostUrgentAgent } from "./todos";
+import { reviewState } from "./supervision";
+import { mostUrgentAgent, type Todo } from "./todos";
 
 const FROM = "handoff";
 const PLACE = "chatPlace";
 const PANEL = "sidePanel";
+export const CHAT_PLACE_BOTTOM_GAP = 120;
 
 /** Where an Agent's page was opened from: the address in the app of the conversation or page it was opened from (the
  *  page names it, ChatView), and `page`, the first page of a chain when that address is itself an Agent's page opened
@@ -44,16 +47,33 @@ const address = () => stripBase(location.pathname) + location.search;
 // The place a hand-off kept when the conversation's entry could not carry it: left from an overlay's entry (a sheet, the
 // task board), which the new page takes over, so Back lands on the entry under it. Used when Back reaches that address.
 let left: { path: string; place: ChatPlace; back: boolean; panel?: Panel } | null = null;
+
+// The page the main conversation opened last as a page of its own, set to Full page (an Agent's or a task's: leaveChat),
+// with where its chat was (#13164). It is the conversation's page while another place is in front, as a place keeps its
+// drill-down on iOS (SidebarPageRoots, docs/design/sidebar-navigation.md): Main Chat picked in the sidebar opens it again
+// (`pickMainChat`). Back (or Forward) to the conversation and Main Chat picked while it or its page is in front drop it.
+// `chat` names the conversation (mainChat), so another assistant's never opens over this one's; kept in this page only:
+// a reload, or another hub's page, starts with none.
+let pushed: { chat: string; to: Route; place?: ChatPlace } | null = null;
+
+/** The main conversation `r` shows, named by its assistant's manager and sid; null for any other page. */
+function mainChat(r: Route | null, s: State = getState()): string | null {
+  if (r?.name !== "persona" || (r.sid !== undefined && r.sid !== s.assistant?.main)) return null;
+  return `${s.assistant?.manager ?? ""}/${s.assistant?.main ?? ""}`;
+}
+
 if (typeof addEventListener !== "undefined") {
   // capture: before the router's listener draws the page that reads it
   addEventListener("popstate", () => {
     if (left) left.back = left.path === address();
   }, true);
   // after it: Back to a conversation left from its side panel (a task's or an Agent's "Open Agent page") opens that panel
-  // again, as the chat's place is put back; the strip's "click to return" is this same Back
+  // again, as the chat's place is put back; the strip's "click to return" is this same Back. Back to the main
+  // conversation puts it in front, with its page no longer kept.
   addEventListener("popstate", () => {
     const p = panelIn();
-    if (p) openPanel(p);
+    if (p) openPanel(p, { push: false });
+    if (pushed && mainChat(routeAt(location.href))) pushed = null;
   });
 }
 
@@ -135,16 +155,21 @@ export function firstLineInView(sc: HTMLElement): { line?: string; offset: numbe
 
 /** Where `sc`'s chat is now. */
 export function chatPlaceOf(sc: HTMLElement): ChatPlace {
-  if (sc.scrollHeight - sc.scrollTop - sc.clientHeight <= REPIN_AT_BOTTOM) return { end: true, offset: 0 };
+  if (sc.scrollHeight - sc.scrollTop - sc.clientHeight <= CHAT_PLACE_BOTTOM_GAP) return { end: true, offset: 0 };
   return { end: false, ...firstLineInView(sc) };
 }
 
-/** Where a task opens: its most pressing Agent's page, or the to-do's own page while no Agent is on it (one that did
- *  not start has no page to show). */
+/** Workers that can open a task conversation. Failed, dismissed and released runs stay in the to-do's history. */
+export function taskChatAgents(todo: Todo) {
+  return (todo.agents ?? []).filter((a) => !a.released_at && !a.dismissed_at && !a.start_error && a.machine_id && a.session_id);
+}
+
+/** Full-page hand-off: the owner reviews a personal verification on the task page. Other tasks open their active worker when available. */
 export function taskRoute(id: string, s: State = getState()): Route {
   const todo = s.todos.find((x) => x.id === id);
-  const lead = todo ? mostUrgentAgent({ ...todo, agents: todo.agents?.filter((a) => !a.start_error) }, taskSessionLookup(s))?.agent : undefined;
-  return lead ? { name: "session", mid: lead.machine_id, sid: lead.session_id } : { name: "todos", id };
+  const lead = todo && reviewState(todo) !== "user_check"
+    ? mostUrgentAgent({ ...todo, agents: taskChatAgents(todo) }, taskSessionLookup(s))?.agent : undefined;
+  return lead ? { name: "session", mid: lead.machine_id, sid: lead.session_id } : { name: "todos", id, manager: todo?.manager };
 }
 
 /** Opens a task from a conversation: in the side panel (its Agent's chat, TaskPanel), or as a page, its most pressing
@@ -175,6 +200,9 @@ export function leaveChat(to: Route, from = true, panel?: Panel) {
   const path = address();
   const kept = panel && (panel.kind === "task" || panel.kind === "agent") ? panel : undefined;
   const place = sc ? chatPlaceOf(sc) : undefined;
+  // set to Full page, the main conversation keeps the page it opens now (#13164); a page that names nowhere, none
+  const chat = mainChat(here);
+  if (chat) pushed = from && agentOpenMode() === "page" ? { chat, to, place } : null;
   // an overlay's entry is taken over by the new page (router.ts navigate): Back lands on the conversation's own
   left = onOverlayEntry() && (place || kept) ? { path, place: place ?? { end: true, offset: 0 }, back: false, panel: kept } : null;
   if (!left) {
@@ -183,4 +211,32 @@ export function leaveChat(to: Route, from = true, panel?: Panel) {
     if (place || kept || old !== undefined) history.replaceState({ ...rest, ...(place ? { [PLACE]: place } : {}), ...(kept ? { [PANEL]: kept } : {}) }, "");
   }
   navigate(to, false, state);
+}
+
+/** Opens a link's Agent or task page (lib/links.ts openLink) as a page of its own: from a Persona conversation (its
+ *  cards' session and task links) it names the conversation, as the conversation's own hand-offs do (#13164); from any
+ *  other page it is a root, as an Agent picked in the sidebar is. */
+export function openLinkPage(to: Route) {
+  leaveChat(to, typeof location !== "undefined" && routeAt(location.href)?.name === "persona");
+}
+
+/**
+ * The sidebar's Main Chat picked (#13164). While the conversation or a page opened from it is in front (`inFront`: its
+ * row is lit) the row goes to the bare conversation, as a tab bar's item picked in front pops to its root, and the page
+ * is no longer kept. A saved reading position can go with that return. From any other place, the kept page opens again
+ * over a new conversation entry, with the saved place if available, so Back returns there. False lets the caller open
+ * the conversation as usual.
+ */
+export function pickMainChat(inFront: boolean): boolean {
+  const kept = pushed;
+  pushed = null;
+  if (!kept || agentOpenMode() !== "page" || kept.chat !== mainChat({ name: "persona" })) return false;
+  if (inFront && (!kept.place?.line || kept.place.end || mainChat(routeAt(location.href)))) return false;
+  navigate({ name: "persona" }, false, kept.place ? { [PLACE]: kept.place } : null);
+  if (inFront) return true;
+  navigate(kept.to, false, openedFromHere());
+  // The entry underneath the page now owns the place. Reopening the page can keep its route, but cannot copy that
+  // reading position to every subsequent entry.
+  pushed = { chat: kept.chat, to: kept.to };
+  return true;
 }

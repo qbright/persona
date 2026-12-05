@@ -31,6 +31,7 @@ type residentAttach struct {
 	ctx   context.Context
 	extra chan net.Conn
 	made  atomic.Int32
+	node  atomic.Pointer[Node]
 	done  chan error
 	hub   *rpc.Peer
 	first net.Conn // the manager's end of the first transport
@@ -40,6 +41,12 @@ type residentAttach struct {
 }
 
 func startResidentAttach(t *testing.T) *residentAttach {
+	return startResidentAttachWithRequests(t, func(context.Context, string, json.RawMessage) (any, error) {
+		return struct{}{}, nil
+	})
+}
+
+func startResidentAttachWithRequests(t *testing.T, onRequest rpc.Handler) *residentAttach {
 	home := shortHome(t)
 	t.Setenv("PERSONA_HOME", filepath.Join(home, ".persona"))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -51,6 +58,7 @@ func startResidentAttach(t *testing.T) *residentAttach {
 			r.made.Add(1)
 			n, err := New("test")
 			if err == nil {
+				r.node.Store(n)
 				n.logger.SetOutput(io.Discard)
 				t.Cleanup(n.starts.close)
 			}
@@ -64,7 +72,7 @@ func startResidentAttach(t *testing.T) *residentAttach {
 	hub.EnableLanes(nodeproto.ControlLane, nodeproto.BulkLane)
 	hub.EnableResume(5 * time.Second)
 	hub.OnLost = func(err error) { r.lost <- err }
-	hub.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{}, nil }
+	hub.OnRequest = onRequest
 	hub.OnEvent = r.hooks.record
 	go func() { _ = hub.Serve(ctx, slowReader{m1}) }()
 	r.hub = hub
@@ -441,7 +449,8 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 			t.Fatalf("hook %d waited %v for the transport", i, took)
 		}
 	}
-	waitFor(t, "the kept events", func() bool { return len(openSpool(SpoolPath()).load()) == 2 })
+	// The events are kept only once the window runs out: waitFor's time counts from there, not from the loss.
+	waitWithin(t, resumeWindow+5*time.Second, "the kept events", func() bool { return len(openSpool(SpoolPath()).load()) == 2 })
 	m3, n3 := net.Pipe()
 	r.extra <- n3
 	next := rpc.New("h2", m3)

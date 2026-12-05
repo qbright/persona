@@ -21,40 +21,22 @@ extension MarkdownUI.Theme {
         MarkdownUI.Theme()
             .text { FontSize(Theme.Level.body.size * Theme.Font.scale) }
             .code {
-                #if os(macOS)
-                FontFamilyVariant(.monospaced)
-                FontSize(.em(ReplyMetrics.inlineCode))
-                BackgroundColor(Theme.codeBackground)
-                #else
                 // The system's monospaced face on no background (#9477), tappable to copy (#2984, `CodeCopyMarkdown`).
                 // Monospaced as the code blocks are, which holds because the blocks give their runs their fonts
                 // (`runFonts`); its ink is `InlineCodeInk`'s. A thin space where it meets a CJK letter (`InlineCodeGap`).
                 FontFamilyVariant(.monospaced)
                 FontSize(.em(ReplyMetrics.inlineCode))
                 InlineCodeInk()
-                #endif
             }
             .strong { FontWeight(.semibold) }
             .link { ForegroundColor(Theme.accent) }
-            .heading1 { config in
-                config.label.runFonts().markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
-                    .markdownTextStyle { FontWeight(.bold); FontSize(.em(ReplyMetrics.heading1.size)) }
-            }
-            .heading2 { config in
-                config.label.runFonts().markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
-                    .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
-            }
-            .heading3 { config in
-                config.label.runFonts().markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
-                    .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
-            }
+            .heading1 { config in personaHeading1(config) }
+            .heading2 { config in personaHeading2(config) }
+            .heading3 { config in personaHeading3(config) }
             .heading4 { config in minorHeading(config) }
             .heading5 { config in minorHeading(config) }
             .heading6 { config in minorHeading(config) }
-            .paragraph { config in
-                config.label.runFonts().fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
-                    .markdownMargin(top: 0, bottom: ReplyMetrics.paragraphBottom)
-            }
+            .paragraph { config in personaParagraph(config) }
             .listItem { config in config.label.markdownMargin(top: .em(ReplyMetrics.itemTop)) }
             .codeBlock { config in
                 // A run of pictures (`ReplyImages`, #9474): one, or squares, the viewer on all of the reply's.
@@ -74,23 +56,11 @@ extension MarkdownUI.Theme {
                     RenderedBlock(kind: kind, source: config.content.trimmingCharacters(in: .whitespacesAndNewlines)) { plainCodeBlock(config) }
                         .markdownMargin(top: ReplyMetrics.codeTop, bottom: ReplyMetrics.codeBottom)
                 } else {
-                    // The Mac is frozen (docs/apple/mac.md): its code blocks keep their hover Copy.
-                    #if os(macOS)
-                    plainCodeBlock(config).markdownMargin(top: ReplyMetrics.codeTop, bottom: ReplyMetrics.codeBottom)
-                    #else
                     ReplyCodeBlock(config: config).markdownMargin(top: ReplyMetrics.codeTop, bottom: ReplyMetrics.codeBottom)
-                    #endif
                 }
             }
             .blockquote { config in
-                #if os(macOS)
-                config.label
-                    .padding(.leading, Theme.Space.m)
-                    .overlay(alignment: .leading) { Rectangle().fill(Theme.accent.opacity(0.5)).frame(width: Theme.Size.bar) }
-                    .markdownTextStyle { ForegroundColor(.secondary) }
-                #else
                 ReplyQuote(config: config)
-                #endif
             }
             .table { config in FittedTable(config: config).oneBlockInLift() } // fits the width it gets; scrolls only when it cannot
             .tableCell { config in FittedTableCell(config: config).runFonts() }
@@ -101,14 +71,10 @@ extension MarkdownUI.Theme {
 /// replaces every run's font with the system one of that design, a monospaced or named one included, so inline code was
 /// drawn in the body font. Under a block that draws words the design is cleared and given to its runs as their family
 /// instead (read from the style: SwiftUI has no public environment value for it), and inline code's monospaced variant
-/// holds. The Mac is frozen: it keeps the root's design.
+/// holds.
 struct RunFonts: ViewModifier {
     func body(content: Content) -> some View {
-        #if os(macOS)
-        content
-        #else
         content.markdownTextStyle { FontFamily(.system(StyleSpec.current.fontDesign)) }.fontDesign(nil)
-        #endif
     }
 }
 
@@ -117,7 +83,6 @@ extension View {
     func runFonts() -> some View { modifier(RunFonts()) }
 }
 
-#if os(iOS) || os(visionOS)
 /// Inline code's ink (#9477): `Theme.Reply.codeInk`, a step quieter than the words, where they are in the body's own
 /// ink. Words drawn in an ink of their own (a quote, a quieter heading, an agent's quiet words between its steps) keep it
 /// for their code too, and so does a written link: code in it is the link's. A copy link (`CodeCopyMarkdown`, what
@@ -131,7 +96,6 @@ struct InlineCodeInk: TextStyle {
         }
     }
 }
-#endif
 
 extension MarkdownUI.Theme {
     /// A fenced code block: monospaced, scrolling sideways, on the code background.
@@ -144,16 +108,35 @@ extension MarkdownUI.Theme {
         }
         .clipped() // not past the block into the safe area beside it (`ReplyCodeBlock`, #8212)
         .background(Theme.codeBackground, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
-        .macHoverActions {
-            MacHoverButton(title: String(localized: "Copy Code [Message Views fa2611]"), symbol: Theme.Icon.copy) { MacHover.copy(config.content, said: String(localized: "Code copied")) }
-        }
+    }
+
+    /// The reply's paragraph (also `personaBilingual`'s, with a block's translation under it).
+    @MainActor static func personaParagraph(_ config: BlockConfiguration) -> some View {
+        // Words a reading surface makes tappable for lookup (#10977, `textLookupSurface`); as they were elsewhere.
+        config.label.lookUpWords(config.content).runFonts().fixedSize(horizontal: false, vertical: true).relativeLineSpacing(.em(ReplyMetrics.lineSpacing))
+            .markdownMargin(top: 0, bottom: ReplyMetrics.paragraphBottom)
+    }
+
+    @MainActor static func personaHeading1(_ config: BlockConfiguration) -> some View {
+        config.label.lookUpWords(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading1.top, bottom: ReplyMetrics.heading1.bottom)
+            .markdownTextStyle { FontWeight(.bold); FontSize(.em(ReplyMetrics.heading1.size)) }
+    }
+
+    @MainActor static func personaHeading2(_ config: BlockConfiguration) -> some View {
+        config.label.lookUpWords(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading2.top, bottom: ReplyMetrics.heading2.bottom)
+            .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
+    }
+
+    @MainActor static func personaHeading3(_ config: BlockConfiguration) -> some View {
+        config.label.lookUpWords(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading3.top, bottom: ReplyMetrics.heading3.bottom)
+            .markdownTextStyle { FontWeight(.semibold); FontSize(.em(1)) }
     }
 
     /// H4–H6 (#3863): MarkdownUI's own were the bare text, so `#### Notes` read as the next paragraph's first line. A step
     /// below the third level (the secondary level's size), semibold in the quieter ink, more space above than below.
     /// Its label is built as heading1–3's are: a modifier theirs gains (the style's run fonts, say) belongs here too.
     @MainActor static func minorHeading(_ config: BlockConfiguration) -> some View {
-        config.label.runFonts().markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
+        config.label.lookUpWords(config.content).runFonts().markdownMargin(top: ReplyMetrics.heading4.top, bottom: ReplyMetrics.heading4.bottom)
             .markdownTextStyle {
                 FontWeight(.semibold)
                 FontSize(.em(ReplyMetrics.heading4.size))
@@ -185,6 +168,70 @@ struct MaxWidthLayout: Layout {
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         subviews.first?.place(at: bounds.origin, proposal: .init(width: bounds.width, height: bounds.height))
+    }
+}
+
+/// Trailing-aligns the user bubble within `width - gutterMinWidth` and places an optional status mark in the outer
+/// leading gutter aligned to the single-line center or multi-line last line, keeping bubble width and height invariant.
+struct UserBubbleGutterLayout: Layout {
+    var gutterMinWidth: CGFloat = 48
+    var lastLineAnchor: CGFloat = Theme.Space.l + Theme.Space.s
+
+    nonisolated static func layoutFrames(
+        containerOrigin: CGPoint = .zero,
+        containerWidth: CGFloat,
+        bubbleSize: CGSize,
+        markSize: CGSize?,
+        lastLineAnchor: CGFloat = Theme.Space.l + Theme.Space.s
+    ) -> (bubbleFrame: CGRect, markFrame: CGRect?) {
+        let bubbleX = containerOrigin.x + max(0, containerWidth - bubbleSize.width)
+        let bubbleFrame = CGRect(x: bubbleX, y: containerOrigin.y, width: bubbleSize.width, height: bubbleSize.height)
+        guard let markSize else { return (bubbleFrame, nil) }
+        let anchorY = containerOrigin.y + max(bubbleSize.height / 2, bubbleSize.height - lastLineAnchor)
+        let markX = max(containerOrigin.x, bubbleX - markSize.width)
+        let markY = anchorY - markSize.height / 2
+        return (bubbleFrame, CGRect(x: markX, y: markY, width: markSize.width, height: markSize.height))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let bubble = subviews.first else { return .zero }
+        let bubbleProposal = ProposedViewSize(
+            width: proposal.width.map { max(0, $0 - gutterMinWidth) },
+            height: proposal.height
+        )
+        let bubbleSize = bubble.sizeThatFits(bubbleProposal)
+        let totalWidth = proposal.width ?? (bubbleSize.width + gutterMinWidth)
+        return CGSize(width: totalWidth, height: bubbleSize.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let bubble = subviews.first else { return }
+        let bubbleProposal = ProposedViewSize(
+            width: max(0, bounds.width - gutterMinWidth),
+            height: bounds.height
+        )
+        let bubbleSize = bubble.sizeThatFits(bubbleProposal)
+        let mark = subviews.count > 1 ? subviews[1] : nil
+        let markSize = mark?.sizeThatFits(ProposedViewSize(width: gutterMinWidth, height: nil))
+        let frames = Self.layoutFrames(
+            containerOrigin: bounds.origin,
+            containerWidth: bounds.width,
+            bubbleSize: bubbleSize,
+            markSize: markSize,
+            lastLineAnchor: lastLineAnchor
+        )
+        bubble.place(
+            at: frames.bubbleFrame.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(bubbleSize)
+        )
+        if let mark, let markFrame = frames.markFrame {
+            mark.place(
+                at: markFrame.origin,
+                anchor: .topLeading,
+                proposal: ProposedViewSize(markFrame.size)
+            )
+        }
     }
 }
 
@@ -263,9 +310,15 @@ struct UserBubble: View, Equatable {
     var external: AutoConversationSource? = nil
     /// Which extension that was, whose own icon that line draws when it can (#10358).
     var opener: ConversationOpener? = nil
+    /// Version switcher state (`‹ 2/2 ›`) for messages replaced by an in-place edit (#18238).
+    var branchSwitcher: BranchSwitcherState? = nil
+    var onBranchPrev: (() -> Void)? = nil
+    var onBranchNext: (() -> Void)? = nil
     /// Only the message itself: the chat page re-evaluates its body on every hub push, and without this every row on
     /// screen (and in the lazy list's buffer) ran its body again too (about 45 a push on a long Persona conversation).
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.item == b.item && a.external == b.external && a.opener == b.opener }
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.item == b.item && a.external == b.external && a.opener == b.opener && a.branchSwitcher == b.branchSwitcher
+    }
     @Environment(\.openFile) private var openFile
     @Environment(\.loadImage) private var loadImage
     @Environment(\.chatPin) private var pin
@@ -287,8 +340,7 @@ struct UserBubble: View, Equatable {
             }
             if !d.attached.isEmpty { AttachedFileCards(files: d.attached) }
             if !shown.isEmpty || !quotes.isEmpty {
-                HStack {
-                    Spacer(minLength: 48)
+                UserBubbleGutterLayout {
                     let fold = BubbleFoldKey(id: item.id)
                     UserBubbleBody(quotes: quotes, text: d.words, paths: d.pathRefs, comments: d.comments, lead: d.lead, fold: fold)
                         .messageLongPress(id: item.id, opens: { fold.openOnPress(scope: memoScope, pin: pin) }) {
@@ -307,6 +359,9 @@ struct UserBubble: View, Equatable {
             if d.cardSource != nil {
                 Text("From a card").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
                     .accessibilityIdentifier("assistant-card-source")
+            }
+            if let branchSwitcher, let onBranchPrev, let onBranchNext {
+                BranchSwitcherPill(state: branchSwitcher, onPrevious: onBranchPrev, onNext: onBranchNext)
             }
         }
         .lookUpFiles(d.asked)
@@ -402,21 +457,48 @@ struct PeerMessage: View {
             .environment(\.replyKey, RowMemo.key(memoScope, item.id)) // its quotes' folds, the lifted copy's too
             .selectableInLift(item.text ?? "", as: .reply(quiet: false)) // #603
             .frame(maxWidth: .infinity, alignment: .leading)
-            #if os(macOS)
-            .textSelection(.enabled) // drag to select and ⌘C, as on the web (#2542)
-            #endif
     }
 }
 
+private struct SendingClockTaskKey: Equatable {
+    let id: UUID
+    let active: Bool
+}
+
 /// A message just sent from this phone, before the transcript has it: drawn like a sent bubble right away, with a
-/// quiet clock while the request runs, the clock and "Sends when connected" while it waits for the network (Outbox.swift),
-/// and a red "Resend" when it failed. A long press gives an action bar like a sent message's, with Copy, Select Text and
-/// Share (#6427): one that never went out can be copied rather than typed again. One only on this phone (failed or
-/// waiting) ends the bar in Delete / Don't Send, as its mark's menu does (#4626).
+/// quiet delayed clock while sending (hidden once the hub accepts the message), the clock and "Sends when connected"
+/// immediately while waiting for the network (Outbox.swift), and a red "Resend" immediately when it failed. A long
+/// press gives an action bar like a sent message's, with Copy, Select Text and Share (#6427): one that never went out
+/// can be copied rather than typed again. One only on this phone (failed or waiting) ends the bar in Delete / Don't
+/// Send, as its mark's menu does (#4626).
 struct PendingBubble: View {
+    static let sendMarkDelayMS = 500
+
+    nonisolated static func shouldShowSendingClock(
+        state: PendingMessage.State,
+        sendPhase: ChatSendFeedback.Phase?,
+        elapsedMS: Int
+    ) -> Bool {
+        state == .sending && sendPhase != .processing && elapsedMS >= sendMarkDelayMS
+    }
+
+    nonisolated static func scopedSendPhase(
+        for messageID: UUID,
+        feedbackID: UUID?,
+        phase: ChatSendFeedback.Phase?
+    ) -> ChatSendFeedback.Phase? {
+        feedbackID == messageID ? phase : nil
+    }
+
     var msg: PendingMessage
+    var sendPhase: ChatSendFeedback.Phase? = nil
+    /// Standalone first-message views animate insertion; rows inside the flipped chat `LazyVStack` omit row-level
+    /// insertion transitions so SwiftUI does not destabilize adjacent lazy row layout during scrolling.
+    var animatesTransition = true
     var retry: () -> Void
     var discard: () -> Void
+    @State private var showSendingClock = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.viewImages) private var viewImages
     @Environment(\.chatImages) private var chatImages
     @Environment(\.rowMemoScope) private var memoScope
@@ -425,7 +507,10 @@ struct PendingBubble: View {
     var body: some View {
         let parsed = ContextRef.parse(msg.text)
         let shown = AttachedFile.parse(parsed.rest).rest
+        let quotes = ContextRef.quotes(parsed.refs) ?? []
+        let shouldRevealClock = msg.state == .sending && sendPhase != .processing
         VStack(alignment: .trailing, spacing: Theme.Space.sm) {
+            if quotes.isEmpty, !parsed.refs.isEmpty { ContextGroup(refs: parsed.refs, key: "pending-" + msg.id.uuidString) }
             let files = AttachedFile.parse(msg.text).files
             if !files.isEmpty { AttachedFileCards(files: files) }
             if !msg.images.isEmpty {
@@ -440,6 +525,7 @@ struct PendingBubble: View {
                                 .scaledFrame(width: msg.images.count == 1 ? Theme.Size.box120 : Theme.Size.box76, height: msg.images.count == 1 ? Theme.Size.box120 : Theme.Size.box76)
                                 .overlay { ChatThumbnail(payload: p) }
                                 .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
+                                .contentShape([.interaction, .accessibility], .rect) // its square only (`SentPhotos`)
                         }
                         .buttonStyle(.plain)
                         .disabled(viewImages == nil)
@@ -447,11 +533,27 @@ struct PendingBubble: View {
                     }
                 }
             }
-            HStack(alignment: .bottom, spacing: Theme.Space.s) {
-                Spacer(minLength: 40)
+            UserBubbleGutterLayout {
+                let split = MessageComments.inBubble(shown)
+                let fold = BubbleFoldKey(id: "pending-" + msg.id.uuidString) // folded as a sent bubble is (#5676)
+                UserBubbleBody(quotes: quotes, text: split?.rest ?? shown, comments: split?.comments ?? [], lead: split?.quote,
+                               fold: fold)
+                    .opacity(msg.state == .failed || msg.state == .waiting ? 0.6 : 1)
+                    .messageLongPress(id: msg.id.uuidString, opens: { fold.openOnPress(scope: memoScope, pin: pin) }) {
+                        UserBubbleBody(quotes: quotes, text: split?.rest ?? shown, comments: split?.comments ?? [], lead: split?.quote)
+                    }
                 switch msg.state {
-                case .sending: Image(systemName: Theme.Icon.time).font(Theme.Font.label).foregroundStyle(.tertiary)
-                case .sent: EmptyView()
+                case .sending:
+                    if shouldRevealClock && showSendingClock {
+                        ThemedIcon(Theme.Icon.time)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.tertiary)
+                            .padding(.trailing, Theme.Space.s)
+                            .transition(.opacity)
+                            .accessibilityHidden(true)
+                    }
+                case .sent:
+                    EmptyView()
                 case .waiting:
                     Menu {
                         Button(action: retry) { Label("Retry Now [Message Views f40f4f]", systemImage: Theme.Icon.retry) }
@@ -459,6 +561,8 @@ struct PendingBubble: View {
                     } label: {
                         ThemedIcon(Theme.Icon.time).font(Theme.Font.caption).foregroundStyle(.secondary)
                             .scaledFrame(width: Theme.Size.icon, height: Theme.Size.icon)
+                            .padding(.trailing, Theme.Space.s)
+                            .frame(minWidth: Theme.Size.tapTarget, minHeight: Theme.Size.tapTarget, alignment: .trailing)
                             .contentShape(.rect)
                     }
                     .accessibilityLabel("Waiting for network, will send once connected")
@@ -468,6 +572,9 @@ struct PendingBubble: View {
                         Button(role: .destructive, action: discard) { Label("Delete", systemImage: Theme.Icon.delete) }
                     } label: {
                         ThemedIcon(Theme.Icon.errorFilled).font(Theme.Font.body).foregroundStyle(Theme.danger)
+                            .padding(.trailing, Theme.Space.s)
+                            .frame(minWidth: Theme.Size.tapTarget, minHeight: Theme.Size.tapTarget, alignment: .trailing)
+                            .contentShape(.rect)
                     }
                     .accessibilityLabel("Failed to send. Resend or delete.")
                     // The menu's items as actions too: VoiceOver's Actions rotor, and the Runtime CLI (`activate`
@@ -475,25 +582,43 @@ struct PendingBubble: View {
                     .accessibilityAction(named: Text("Resend"), retry)
                     .accessibilityAction(named: Text("Delete"), discard)
                 }
-                let split = MessageComments.inBubble(shown)
-                let fold = BubbleFoldKey(id: "pending-" + msg.id.uuidString) // folded as a sent bubble is (#5676)
-                UserBubbleBody(quotes: ContextRef.quotes(parsed.refs) ?? [], text: split?.rest ?? shown, comments: split?.comments ?? [], lead: split?.quote,
-                               fold: fold)
-                    .opacity(msg.state == .failed || msg.state == .waiting ? 0.6 : 1)
-                    .messageLongPress(id: msg.id.uuidString, opens: { fold.openOnPress(scope: memoScope, pin: pin) }) {
-                        UserBubbleBody(quotes: ContextRef.quotes(parsed.refs) ?? [], text: split?.rest ?? shown, comments: split?.comments ?? [], lead: split?.quote)
-                    }
             }
             if msg.state == .waiting {
                 Text("Sends when connected").font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
                     .transition(.opacity)
+            } else if msg.state == .failed, msg.editGroupID != nil {
+                HStack(spacing: Theme.Space.s) {
+                    if let failure = msg.failure, !failure.isEmpty {
+                        Text(failure)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(Theme.danger)
+                            .lineLimit(2)
+                    }
+                    Button(action: retry) {
+                        Label("Retry send [Rewind Edit]", systemImage: Theme.Icon.retry)
+                            .font(Theme.Font.labelStrong)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .themedButton()
+                    .accessibilityIdentifier("chat.editRetrySend")
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         // The bar's last item on one only on this phone (#4626): what its mark's menu says, doing the same.
         .messageActionBar(id: msg.id.uuidString, text: shown, isUser: true, date: msg.createdAt, pending: true,
                           delete: .of(msg, run: discard))
-        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .transition(animatesTransition ? .move(edge: .bottom).combined(with: .opacity) : .identity)
+        .task(id: SendingClockTaskKey(id: msg.id, active: shouldRevealClock)) {
+            showSendingClock = false
+            guard shouldRevealClock else { return }
+            try? await Task.sleep(for: .milliseconds(Self.sendMarkDelayMS))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : Theme.Motion.reveal) {
+                showSendingClock = true
+            }
+        }
     }
 }
 
@@ -504,6 +629,9 @@ struct UndeliveredBubble: View {
     var message: UndeliveredMessage
     var canManage: Bool
     var retryDisabled = false
+    /// Rows inside the flipped chat `LazyVStack` omit row-level transitions so SwiftUI does not destabilize adjacent
+    /// lazy row layout during scrolling.
+    var animatesTransition = true
     var retry: () -> Void
     var discard: () -> Void
     @State private var confirmingDelete = false
@@ -517,13 +645,22 @@ struct UndeliveredBubble: View {
     var body: some View {
         let parsed = ContextRef.parse(message.text)
         let shown = AttachedFile.parse(parsed.rest).rest
+        let quotes = ContextRef.quotes(parsed.refs) ?? []
         let heldStatus = message.heldStatus
         let reason = message.error ?? String(localized: "The assistant could not start")
         VStack(alignment: .trailing, spacing: Theme.Space.sm) {
+            if quotes.isEmpty, !parsed.refs.isEmpty { ContextGroup(refs: parsed.refs, key: "undelivered-" + message.id) }
             let files = AttachedFile.parse(message.text).files
             if !files.isEmpty { AttachedFileCards(files: files) }
-            HStack(alignment: .bottom, spacing: Theme.Space.s) {
-                Spacer(minLength: 40)
+            UserBubbleGutterLayout {
+                let split = MessageComments.inBubble(shown)
+                let fold = BubbleFoldKey(id: "undelivered-" + message.id)
+                UserBubbleBody(quotes: quotes, text: split?.rest ?? shown, comments: split?.comments ?? [], lead: split?.quote,
+                               fold: fold)
+                    .opacity(0.6)
+                    .messageLongPress(id: "undelivered-" + message.id, opens: { fold.openOnPress(scope: memoScope, pin: pin) }) {
+                        UserBubbleBody(quotes: quotes, text: split?.rest ?? shown, comments: split?.comments ?? [], lead: split?.quote)
+                    }
                 Menu {
                     if message.canRetry {
                         Button(action: retry) { Label("Retry", systemImage: Theme.Icon.retry) }
@@ -534,17 +671,21 @@ struct UndeliveredBubble: View {
                     Group {
                         if message.gaveUp {
                             ThemedIcon(Theme.Icon.errorFilled).font(Theme.Font.body).foregroundStyle(Theme.danger)
+                        } else if message.isQueued {
+                            ThemedIcon(Theme.Icon.time).font(Theme.Font.caption).foregroundStyle(.secondary)
+                                .scaledFrame(width: Theme.Size.icon, height: Theme.Size.icon)
                         } else {
                             ThemedIcon(Theme.Icon.time).font(Theme.Font.caption).foregroundStyle(Theme.cautionText)
                                 .scaledFrame(width: Theme.Size.icon, height: Theme.Size.icon)
                         }
                     }
-                    .frame(minWidth: message.heldForComputer ? Theme.Size.tapTarget : nil,
-                           minHeight: message.heldForComputer ? Theme.Size.tapTarget : nil)
+                    .padding(.trailing, Theme.Space.s)
+                    .frame(minWidth: Theme.Size.tapTarget, minHeight: Theme.Size.tapTarget, alignment: .trailing)
                     .contentShape(.rect)
                 }
                 .disabled(!canManage)
                 .accessibilityLabel(heldStatus != nil || message.deleteOnly == true ? Text(verbatim: heldStatus ?? reason) :
+                    message.isQueued ? Text(verbatim: message.error?.isEmpty == false ? message.error! : String(localized: "Queued — will send when the current work finishes")) :
                     message.gaveUp ? Text("Not delivered. Retry or delete.") : Text("Not delivered yet. It will be sent automatically."))
                 // The menu's items as actions too (VoiceOver's Actions rotor, the Runtime CLI), as on PendingBubble.
                 .accessibilityActions {
@@ -553,20 +694,15 @@ struct UndeliveredBubble: View {
                         Button("Delete", action: requestDelete)
                     }
                 }
-                let split = MessageComments.inBubble(shown)
-                let fold = BubbleFoldKey(id: "undelivered-" + message.id)
-                UserBubbleBody(quotes: ContextRef.quotes(parsed.refs) ?? [], text: split?.rest ?? shown, comments: split?.comments ?? [], lead: split?.quote,
-                               fold: fold)
-                    .opacity(0.6)
-                    .messageLongPress(id: "undelivered-" + message.id, opens: { fold.openOnPress(scope: memoScope, pin: pin) }) {
-                        UserBubbleBody(quotes: ContextRef.quotes(parsed.refs) ?? [], text: split?.rest ?? shown, comments: split?.comments ?? [], lead: split?.quote)
-                    }
             }
             Group {
                 if let heldStatus {
                     Text(verbatim: heldStatus).foregroundStyle(message.gaveUp ? Theme.danger : Theme.cautionText)
                 } else if message.deleteOnly == true {
                     Text(verbatim: reason).foregroundStyle(Theme.danger)
+                } else if message.isQueued {
+                    Text(verbatim: message.error?.isEmpty == false ? message.error! : String(localized: "Queued — will send when the current work finishes"))
+                        .foregroundStyle(.secondary)
                 } else if message.gaveUp {
                     Text("Not delivered: \(reason)").foregroundStyle(Theme.danger)
                 } else {
@@ -583,11 +719,11 @@ struct UndeliveredBubble: View {
         // Copy, and Delete, from the long-press bar as on a message only on this phone (#6427).
         .messageActionBar(id: "undelivered-" + message.id, text: shown, isUser: true, date: message.at, pending: true,
                           delete: canManage ? MessageBarDelete(title: String(localized: "Delete"), run: requestDelete) : nil)
-        .alert("Delete this held message?", isPresented: $confirmingDelete) {
+        .accessibleConfirmationDialog("Delete this held message?", isPresented: $confirmingDelete, titleVisibility: .visible, hasCancel: true) {
             Button("Delete", role: .destructive, action: discard)
             Button("Cancel", role: .cancel) {}
         }
-        .transition(.opacity)
+        .transition(animatesTransition ? .opacity : .identity)
     }
 }
 
@@ -617,6 +753,9 @@ struct SentPhotos: View {
                         .overlay { ChatThumbnail(payload: p) }
                         .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
+                        // Taps and VoiceOver's frame on the square only: the photo filling it is laid out past it (a tall
+                        // or wide picture, by its whole length), and the clip hides that, not its taps (#18234).
+                        .contentShape([.interaction, .accessibility], .rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(again ? Text("Image didn't load. Tap to retry") : Text("Image \(i + 1), tap to view full size"))
@@ -698,7 +837,7 @@ struct AttachedImages: View {
             }
             .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous).stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
-            .contentShape(.rect)
+            .contentShape([.interaction, .accessibility], .rect) // its square only (`SentPhotos`)
     }
 }
 
@@ -727,13 +866,20 @@ struct AssistantText: View, Equatable {
 
     /// The answer's words, in their box when there is one (also what a long press lifts).
     private func answer(_ d: AssistantRowText) -> some View {
-        AssistantRichMarkdown(text: item.text ?? "", itemID: item.id, memo: d, memoKey: RowMemo.key(memoScope, item.id))
+        let key = RowMemo.key(memoScope, item.id)
+        let translation = ReplyTranslations.shared.row(key)
+        // Its translation in its place, or under its blocks, while one shows (#20662).
+        return ReplyTranslationSwitch(row: translation, text: item.text ?? "") { entry in
+            ReplyTranslationWords(entry: entry, itemID: item.id, memoKey: key)
+        } original: {
+            AssistantRichMarkdown(text: item.text ?? "", itemID: item.id, memo: d, memoKey: key)
+        }
             // Inside the theme (applied first), or the theme's text style wins (docs/lessons/ios.md).
             .modifier(QuietMarkdown(on: quiet))
             .markdownTheme(.persona)
             .readingContent()
             .environment(\.replyKey, RowMemo.key(memoScope, item.id)) // its quotes' folds, the lifted copy's too
-            .selectableInLift(item.text ?? "", as: .reply(quiet: quiet)) // #603
+            .selectableInLift(item.text ?? "", as: .reply(quiet: quiet), translation: translation) // #603; what shows, #21598
             .frame(maxWidth: .infinity, alignment: .leading)
             .chatBoxed(Theme.ChatBox.persona, on: boxed)
     }
@@ -746,10 +892,6 @@ struct AssistantText: View, Equatable {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             answer(d)
                 .task(id: item.id) { await Self.preloadLinks(item) }
-                #if os(macOS)
-                // Drag to select and ⌘C, as on the web (#2542); iOS keeps the long-press menu's Select.
-                .textSelection(.enabled)
-                #endif
                 .contentShape(.rect)
                 // A boxed answer is lifted in its own box, a bare one on a card.
                 .messageLongPress(id: item.id, card: !boxed) { answer(d) }
@@ -764,11 +906,6 @@ struct AssistantText: View, Equatable {
         .markdownSoftBreakMode(.lineBreak)
         .lookUpFiles(d.asked)
         .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item)
-        #if os(macOS)
-        // Under an answer, while the pointer is over it: Copy, and Quote where the chat quotes (#2113). Not under an
-        // agent's words between its steps (`quiet`).
-        .modifier(AnswerHoverActions(on: !quiet, id: item.id, text: item.text ?? ""))
-        #endif
     }
 
     /// Links in a fresh answer open instantly: their pages load in the background. Only for recent answers — every
@@ -793,27 +930,6 @@ private struct QuietMarkdown: ViewModifier {
     }
 }
 
-#if os(macOS)
-private struct AnswerHoverActions: ViewModifier {
-    @Environment(MessageMenu.self) private var menu: MessageMenu?
-    var on: Bool
-    var id: String
-    var text: String
-
-    func body(content: Content) -> some View {
-        if on {
-            content.macHoverFooter {
-                MacHoverButton(title: String(localized: "Copy [Readiness Views d37380]"), symbol: Theme.Icon.copy) { MacHover.copy(text) }
-                if let quote = menu?.quote {
-                    MacHoverButton(title: String(localized: "Quote"), symbol: Theme.Icon.quote) { quote(text, id, false, nil) }
-                }
-            }
-        } else {
-            content
-        }
-    }
-}
-#endif
 
 struct CopyButton: View {
     var text: String
@@ -1377,9 +1493,7 @@ final class StreamRevealClock {
     /// Bumped when what is shown changed: the view's only dependency.
     private var revision = 0
     @ObservationIgnored private var reveal: StreamReveal?
-    #if os(iOS) || os(visionOS)
     @ObservationIgnored private var link: CADisplayLink?
-    #endif
 
     /// What of `text` to draw. `text` is the newest the view was given; `receive` takes it in right after this redraw,
     /// so until then what was shown stays (or, first time, `StreamReveal`'s start; a text that does not continue it,
@@ -1392,16 +1506,10 @@ final class StreamRevealClock {
     }
 
     func receive(_ text: String) {
-        #if os(iOS) || os(visionOS)
         let now = CACurrentMediaTime()
         if reveal == nil { reveal = StreamReveal(text) } else { reveal?.receive(text, at: now) }
         revision &+= 1
         if reveal?.caughtUp == false { start() }
-        #else
-        reveal = StreamReveal(text)
-        reveal?.finish()
-        revision &+= 1
-        #endif
     }
 
     func finish() {
@@ -1411,20 +1519,15 @@ final class StreamRevealClock {
     }
 
     func stop() {
-        #if os(iOS) || os(visionOS)
         link?.invalidate()
         link = nil
-        #endif
     }
 
     /// Back on screen: what still waits goes on (a stream that paused meanwhile sends nothing to restart it).
     func resume() {
-        #if os(iOS) || os(visionOS)
         if reveal?.caughtUp == false { start() }
-        #endif
     }
 
-    #if os(iOS) || os(visionOS)
     private func start() {
         guard link == nil else { return }
         // The link holds its target strongly: a weak hop, so a view gone without onDisappear frees this.
@@ -1454,7 +1557,6 @@ final class StreamRevealClock {
             }
         }
     }
-    #endif
 }
 
 /// The block of a streaming reply still being written, as it is drawn (#2916): made whole for the moment
@@ -1584,6 +1686,18 @@ nonisolated enum RowMemo {
     static func prewarm(_ items: [Item], scope: String) {
         for it in items {
             if Task.isCancelled { return }
+            if it.botmux?.isInbound == true {
+                let shown = BotmuxPresentation.user(it)
+                _ = user(key(scope, shown.id)) { _ in UserRowText(shown.text ?? "") }
+            }
+            if let reply = it.botmux, reply.kind == "reply" {
+                let shown = BotmuxPresentation.reply(reply, from: it)
+                _ = assistant(key(scope, shown.id)) { _ in AssistantRowText(reply.text) }
+            }
+            for (index, reply) in (it.fold?.botmux ?? []).enumerated() where reply.kind == "reply" {
+                let shown = BotmuxPresentation.reply(reply, from: it, index: index)
+                _ = assistant(key(scope, shown.id)) { _ in AssistantRowText(reply.text) }
+            }
             if it.kind == .toolUse { ToolDiffMemo.prewarm(it) }
             if it.kind == .toolUse || it.kind == .toolResult { ToolTextMemo.prewarm(it, scope: scope) }
             guard it.kind == .text else { continue }

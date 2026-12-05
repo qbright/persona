@@ -8,6 +8,7 @@ import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { tr } from '../design/Strings';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
 export struct AssistantDetailPage {
@@ -15,9 +16,11 @@ export struct AssistantDetailPage {
   @Param active: boolean = false;
   @Require @Param itemId: string;
   @Require @Param kind: string;
+  @Event onOpenTriage: () => void = () => {};
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onLink: (address: string) => void = (_address: string) => {};
   @Local feed: AssistantFeedModel = new AssistantFeedModel();
+  @Local private env: NativeEnvironment = nativeEnvironment;
   private capturedIdentity: string = '';
   private capturedSource: ResourceRow | undefined;
   private attempt: number = 0;
@@ -148,7 +151,10 @@ export struct AssistantDetailPage {
       else {
         Text(tr(this.feed.itemLookupStatus === 'missing' || this.feed.itemLookupStatus === 'mismatch' ?
           'assistant_detail_not_found' : this.feed.error || 'failed'))
-          .fontSize(Tokens.body).fontColor(Colors.secondary).width('100%')
+          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontColor(Colors.secondary).width('100%')
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick(() => this.retryLookup()).id('assistant.detail.retry')
       }
     }.width('100%').alignItems(HorizontalAlign.Center).padding(Tokens.page)
@@ -159,7 +165,7 @@ export struct AssistantDetailPage {
       Scroll() {
         Column({ space: Tokens.gap }) {
           if (!this.active || !this.routeActive || this.feed.itemLookupStatus !== 'found' || !this.currentItem()) this.unavailable()
-          else AssistantCards({ model: this.model, feed: this.feed, item: this.currentItem(), detailOnly: true,
+          else AssistantCards({ model: this.model, feed: this.feed, item: this.currentItem(), detailOnly: true, onOpenTriage: () => { if (this.active && this.routeActive) this.onOpenTriage(); },
             active: this.active && this.model.connected, onOpenTodo: (row: ResourceRow) => { if (this.active && this.routeActive) this.onOpenResource(row); }, onOpenSession: (row: ResourceRow) => { if (this.active && this.routeActive) this.onOpenResource(row); }, onOpenResource: (row: ResourceRow) => {
               if (this.active && this.routeActive) this.onOpenResource(row);
             }, onLink: (address: string) => { if (this.active && this.routeActive) this.onLink(address); } })

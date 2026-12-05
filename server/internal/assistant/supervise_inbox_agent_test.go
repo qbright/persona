@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -12,19 +14,6 @@ import (
 
 // New messages from other people on a task's GitHub thread go straight to the task's agent, with supervisor fallbacks
 // (#7346 and #9916, supervise_inbox.go inboxToAgent).
-
-const linkedPRURL = "https://github.com/example/repo/pull/12"
-
-// agentTask is a supervised task of conv1 whose agent is the secretary sec00001 on box.
-func agentTask(t *testing.T, s *Service, f *fakeHub) Todo {
-	t.Helper()
-	secretary(f)
-	if _, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "sec00001",
-		"text": "修登录崩溃", "task": map[string]any{"title": "修登录崩溃", "done_when": []string{"PR 合并"}}}); err != nil {
-		t.Fatal(err)
-	}
-	return onlyTodo(s)
-}
 
 // linkedPRItem is a GitHub PR thread linked to task todo, a new comment just received.
 func linkedPRItem(s *Service, todo, last, preview string) *InboxItem {
@@ -228,6 +217,20 @@ func TestInboxReviewsKeepReachingSupervisorAfterAcceptance(t *testing.T) {
 	if !strings.Contains(notices[0], "Add a regression case") || !strings.Contains(notices[1], "Check the empty-state wording") ||
 		!strings.Contains(notices[1], "待办已验收") || !strings.Contains(notices[1], linkedPRURL) {
 		t.Fatalf("notices: %q", notices)
+	}
+	// A third review waits behind the supervisor's turn. Closing the PR before the queue drains retires it.
+	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
+	b.mu.Lock()
+	receive(b, it, "review:3", "Please check the final wording.", 1)
+	b.mu.Unlock()
+	s.linkInboxTaskURLs(ctx)
+	waitFor(t, "post-acceptance review to queue", func() bool { return s.queuedFor("conv1") == 1 })
+	b.mu.Lock()
+	it.Connector.ThreadState = "closed"
+	b.mu.Unlock()
+	drainQueuedDigest(t, s, f)
+	if len(f.notices()) != 2 || s.queuedFor("conv1") != 0 {
+		t.Fatalf("queued review after PR closure: notices=%q queue=%d", f.notices(), s.queuedFor("conv1"))
 	}
 	if after := todoNow(s, task.ID); after.DoneAt == nil || !acceptanceStands(after) || len(sentToAgent(f)) != before {
 		t.Fatalf("post-acceptance notifications changed the work: %+v, sends=%v", after.Supervision, sentToAgent(f))

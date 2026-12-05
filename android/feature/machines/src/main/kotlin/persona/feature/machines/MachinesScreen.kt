@@ -1,5 +1,7 @@
 package persona.feature.machines
 
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -11,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -23,6 +26,7 @@ import persona.core.contracts.api.HubManager
 import persona.core.contracts.api.ManagerRoster
 import persona.core.designsystem.*
 import persona.core.designsystem.dense
+import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcons
 import persona.core.navigation.*
 
@@ -93,9 +97,17 @@ internal fun MachinesScreen(
     val locale = currentLocale
     val healthState = health?.state?.collectAsStateWithLifecycle()?.value ?: MachineHealthState()
     val subscriptionUsage = LocalSidebarUsage.current?.value ?: healthState.usage
+    val (hiddenUsage, showUsage) = rememberHiddenUsageProviders()
     var allChecks by rememberSaveable(machineId) { mutableStateOf(false) }
     var allAgents by rememberSaveable(machineId) { mutableStateOf(false) }
     var confirmFix by remember { mutableStateOf(false) }
+    // A Too many processes / Too many open files row's sheet (#20496): it reads the computer's latest sample while open.
+    var limitSheet by remember(machineId) { mutableStateOf<LimitSheetRequest?>(null) }
+    limitSheet?.let { request ->
+        val live = if (machineId == null) metrics[request.machineId] else state.history?.metrics?.live(machine)
+        val cores = (live?.system ?: machines.firstOrNull { it.id == request.machineId }?.system)?.cores
+        MachineLimitSheet(request.machineName, liveLimitAlert(request.alert, live?.current(state.now), cores)) { limitSheet = null }
+    }
     if (health != null && machineId != null) {
         LaunchedEffect(health, machineId, machine?.online) { health.open(machineId, machine?.online == true) }
         LaunchedEffect(health, machine?.browser) { health.browserFromList(machine?.browser) }
@@ -145,7 +157,11 @@ internal fun MachinesScreen(
         state.failure?.let { failure -> item("failure") { JNotice(stringResource(failure.text)) } }
         if (state.sessionsFailure) item("sessions-failure") { JNotice(stringResource(R.string.machines_sessions_failure)) }
         if (machineId == null) {
-            usageWindows(subscriptionUsage, java.time.Instant.ofEpochSecond(state.now))
+            usageWindows(subscriptionUsage, java.time.Instant.ofEpochSecond(state.now), hiddenUsage, showUsage)
+            val tokenShares = entries.mapNotNull { entry ->
+                entry.metrics.usage?.let { (entry.machine?.displayName ?: entry.id) to it }
+            }
+            if (tokenShares.isNotEmpty()) item("today-tokens") { TodayTokensCard(tokenShares) }
             // An offline assistant with no computer the hub still keeps: out of reach, not a first run (no Add).
             if (!state.loading && ids.isEmpty() && assistant.offline != null) item("offline") { JAssistantOffline(assistant) }
             else if (!state.loading && ids.isEmpty()) item("empty") {
@@ -161,10 +177,12 @@ internal fun MachinesScreen(
                 val entry = entriesById.getValue(id)
                 MachineCard(entry.machine, entry.metrics, entry.tally, state.now, state.dashboard?.step ?: 60,
                     modifier = cardModifier, fillsRow = true, deploy = deployLine,
-                    onConfirm = if (adds) confirmComputer else null) {
+                    onConfirm = if (adds) confirmComputer else null,
+                    onLimit = { limitSheet = LimitSheetRequest(id, entry.machine?.displayName ?: id, it) }) {
                     navigator.navigate(MachineDetailRoute(id))
                 }
             }
+            usageWindows(subscriptionUsage, java.time.Instant.ofEpochSecond(state.now))
             if (entries.any { entry ->
                 val cores = (entry.metrics.system ?: entry.machine?.system)?.cores
                 loadPerCore(entry.metrics.current(state.now)?.load, cores) != null
@@ -176,7 +194,8 @@ internal fun MachinesScreen(
             val agents = machineSessions(sessions, machineId, model.sessions.supportsFeature(machineId, "sessions_hierarchy"))
             item("machine") {
                 MachineCard(machine, metric, AgentTally(agents), state.now, state.history?.step ?: state.range.step, deploy = deployLine,
-                    onConfirm = if (adds) confirmComputer else null, linkSwitchExpected = linkSwitchBusy, showLoadReading = false)
+                    onConfirm = if (adds) confirmComputer else null, linkSwitchExpected = linkSwitchBusy, showLoadReading = false,
+                    onLimit = { limitSheet = LimitSheetRequest(machineId, machine?.displayName ?: machineId, it) })
             }
             if (machine != null && actions != null) item("link-switch") {
                 MachineLinkSwitchSection(machine, linkAttempt,
@@ -327,6 +346,8 @@ internal fun MachineCard(
     linkSwitchExpected: Boolean = false,
     /** The detail page shows load in its monitoring section instead. */
     showLoadReading: Boolean = true,
+    /** Opens the limit sheet from a Too many processes / Too many open files row (#20496); null leaves the rows as text. */
+    onLimit: ((MetricAlert) -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
     val current = metrics.current(now)
@@ -342,7 +363,17 @@ internal fun MachineCard(
         MachineConcern.Offline -> Status.Offline
         MachineConcern.None -> Status.Unread
     }
-    JCard(modifier.padding(bottom = Tokens.Space.m), onClick = onClick, status = status) {
+    val glass = PersonaTheme.style == AppStyle.Glass
+    val glassAlertBorder = if (glass) when (concern) {
+        MachineConcern.Critical -> PersonaTheme.palette.danger.dot.copy(alpha = 0.6f)
+        MachineConcern.Warning -> PersonaTheme.palette.working.dot.copy(alpha = 0.6f)
+        else -> null
+    } else null
+    val cardModifier = modifier.padding(bottom = Tokens.Space.m).let { base ->
+        if (glassAlertBorder != null) base.border(Tokens.Size.line, glassAlertBorder, PersonaTheme.shapes.cardShape) else base
+    }
+    // On Glass, offline and healthy cards keep a clean neutral surface (matching iOS); only alert cards carry an edge.
+    JCard(cardModifier, onClick = onClick, status = if (glass) null else status) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp.dense)) {
             OsBadge(system)
             Column(Modifier.weight(1f)) {
@@ -391,7 +422,10 @@ internal fun MachineCard(
         }
         if (deploy != null && showsDeploy(machine)) deploy(machine)
         else if (machine?.nodeMismatch == true) Warning(stringResource(R.string.machines_node_mismatch))
-        alerts.forEach { Warning(stringResource(it.label)) }
+        alerts.forEach { alert ->
+            val text = alertText(alert, locale)
+            if (onLimit != null && alert.opensLimitSheet) Warning(text, onClick = { onLimit(alert) }) else Warning(text)
+        }
         if (showLoadReading) loadPerCoreText(current?.load, system?.cores, locale)?.let { load ->
             Row(Modifier.fillMaxWidth().padding(top = Tokens.Space.s), horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                 Text(stringResource(R.string.machines_metric_load), Modifier.weight(1f), style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink2)
@@ -421,11 +455,16 @@ private fun MachineLoadDefinition() {
         style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
 }
 
+/** An alert line on a card; with [onClick] (a machine problem's limit sheet, #20496) a button that says where it goes. */
 @Composable
-private fun Warning(text: String) {
-    Row(Modifier.padding(top = 8.dp.dense), horizontalArrangement = Arrangement.spacedBy(6.dp.dense)) {
+private fun Warning(text: String, onClick: (() -> Unit)? = null) {
+    val action = onClick?.let { stringResource(R.string.machines_limit_open) }
+    Row(Modifier.padding(top = 8.dp.dense).then(if (onClick != null && action != null) {
+        Modifier.clickable(onClickLabel = action, role = Role.Button, onClick = onClick).testTag("machine-limit-row")
+    } else Modifier), horizontalArrangement = Arrangement.spacedBy(6.dp.dense)) {
         JIcon(PhIcons.Warning, null, size = 18.dp, tint = PersonaTheme.palette.danger.dot)
-        Text(text, color = PersonaTheme.palette.danger.text, style = PersonaTheme.type.caption)
+        Text(text, Modifier.weight(1f, fill = false), color = PersonaTheme.palette.danger.text, style = PersonaTheme.type.caption)
+        if (onClick != null) JIcon(PersonaIcons.disclosure, null, size = Tokens.Size.iconXS, tint = PersonaTheme.palette.ink3)
     }
 }
 

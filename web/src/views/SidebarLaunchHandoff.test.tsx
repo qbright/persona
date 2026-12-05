@@ -119,6 +119,8 @@ describe("Sidebar launch handoff (#12380)", () => {
     expect(todoNoneRow()).toMatch(/10 个 Agent完成未看$/);
 
     // Phase 2: POST /sessions returns an idle session while POST /messages is still in flight -> no duplicate in todo:none, no 11 Done unread flash.
+    // Delivery loads its module on intent; wait until the real request has installed its resolver before completing it.
+    await act(async () => vi.waitFor(() => expect(resolveCreate).toBeTypeOf("function")));
     await act(async () => { resolveCreate(json({ session: created })); });
     await flush();
     expect(getState().launches[launchId].phase).toBe("sending");
@@ -126,22 +128,23 @@ describe("Sidebar launch handoff (#12380)", () => {
     expect(todoNoneRow()).toMatch(/10 个 Agent完成未看$/);
 
     // Phase 3: POST /messages succeeds -> phase becomes ready while hub has not yet pushed working (and even if a transient unread arrives with no reply).
+    await act(async () => vi.waitFor(() => expect(resolveSend).toBeTypeOf("function")));
     await act(async () => { resolveSend(json({ ok: true })); });
     await flush();
     expect(getState().launches[launchId].phase).toBe("ready");
     expect(startingSection()).toBeUndefined();
-    expect(todoNoneRow()).toMatch(/11 个 Agent工作中$/);
+    expect(todoNoneRow()).toMatch(/11 个 Agent进行中$/);
     expect(todoNoneRow()).not.toContain("完成未看");
 
     // Even if a transient hub push reports idle/unread with no reply before working arrives, it stays Working.
     act(() => sock.push({ type: "sessions", machine_id: "mac", sessions: [...base, { ...created, state: "unread", status: "idle" }] }));
     await flush();
-    expect(todoNoneRow()).toMatch(/11 个 Agent工作中$/);
+    expect(todoNoneRow()).toMatch(/11 个 Agent进行中$/);
 
     // Phase 4: Hub confirms working -> stays Working and settles handoffAt.
     act(() => sock.push({ type: "sessions", machine_id: "mac", sessions: [...base, { ...created, state: "working", status: "working" }] }));
     await flush();
-    expect(todoNoneRow()).toMatch(/11 个 Agent工作中$/);
+    expect(todoNoneRow()).toMatch(/11 个 Agent进行中$/);
     expect(getState().launches[launchId].handoffAt).toBeUndefined();
 
     // Phase 5: Turn finishes -> transitions cleanly from Working to Done unread.
@@ -198,6 +201,6 @@ describe("Sidebar launch handoff (#12380)", () => {
     await flush();
     expect(getState().launches[failId].phase).toBe("failed");
     expect(getState().launches[failId].handoffAt).toBeUndefined();
-    expect(todoNoneRow()).not.toContain("工作中");
+    expect(todoNoneRow()).not.toContain("进行中");
   });
 });

@@ -80,6 +80,7 @@ describe("markId", () => {
     expect(markId("paseo", "Grok · Official")).toBe("grok");
     expect(["grok-chat", "grok-cli", "Grok Build", "Google Antigravity", "DeepSeek Harness", "Kimi CLI", "GitHub Copilot CLI"]
       .map((name) => markId(name))).toEqual(["grok", "grok", "grok", "agy", "dsh", "kimi", "copilot"]);
+    expect(markId("deepseek")).toBe("dsh");
     expect(markId("paseo", "Oh My Pi")).toBe("paseo");
     expect(markId("paseo", "  ")).toBe("paseo");
     expect(markId("paseo", "· Official")).toBe("paseo");
@@ -87,6 +88,9 @@ describe("markId", () => {
     // an agent with a mark of its own keeps it, whatever its label says
     expect(markId("codex", "Cursor")).toBe("codex");
     expect(markId("dsh", "DSH")).toBe("dsh");
+    // built-in traex keeps its traex agentId while drawing the TRAE brand mark
+    expect(agentId("traex")).toBe("traex");
+    expect(markId("traex")).toBe("trae");
   });
 });
 

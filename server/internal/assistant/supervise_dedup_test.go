@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -55,25 +57,29 @@ func TestSupervisionDraftPRDedupRetriesUndeliveredBeforeGoingPermanent(t *testin
 	url := "https://github.com/example/app/pull/12"
 	e := prompts.SuperviseEntry{ID: "todo_example", Kind: sigDraftPR}
 	g := superviseSignal{Todo: e.ID, Kind: sigDraftPR, Key: url + "@head-a", PRURL: url}
+	stopSupervisionTimers(s)
 	s.signal(g) // durable delivery obligation, still unacknowledged after the reservation below
 	out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now)
 	if err != nil || len(out) != 1 {
 		t.Fatalf("first reservation = %v, %v", out, err)
 	}
+	if pending := storedSupervisePending(t, s); pending[g.id()].Key != g.Key {
+		t.Fatalf("delivery obligation was not retained before restart: %+v", pending)
+	}
 
 	// A restart loses rollback but not the dedup reservation or the pending obligation. The permanent head must not
 	// suppress this retry: no delivery or queue admission happened between those two durable writes.
-	restarted, _ := newQuietServiceOn(t, st)
-	out, _, _, err = restarted.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(time.Hour))
+	simulateSupervisionRestart(t, s)
+	out, _, _, err = s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(time.Hour))
 	if err != nil || len(out) != 1 {
-		t.Fatalf("undelivered permanent draft was suppressed: %d entries, %v; pending=%+v", len(out), err, storedSupervisePending(t, restarted))
+		t.Fatalf("undelivered permanent draft was suppressed: %d entries, %v; pending=%+v", len(out), err, storedSupervisePending(t, s))
 	}
-	restarted.ackSupervisePending([]superviseSignal{g}) // the retry really went out
-	restarted.supervise.dedupMu.Lock()
-	restarted.ackSupervisionDedupLocked(ctx, []superviseSignal{g})
-	restarted.supervise.dedupMu.Unlock()
-	afterAck, _ := newQuietServiceOn(t, st)
-	out, _, _, err = afterAck.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(2*time.Hour))
+	s.ackSupervisePending([]superviseSignal{g}) // the retry really went out
+	s.supervise.dedupMu.Lock()
+	s.ackSupervisionDedupLocked(ctx, []superviseSignal{g})
+	s.supervise.dedupMu.Unlock()
+	simulateSupervisionRestart(t, s)
+	out, _, _, err = s.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(2*time.Hour))
 	if err != nil || len(out) != 0 {
 		t.Fatalf("an acknowledged draft head repeated permanently: %v, %v", out, err)
 	}
@@ -116,7 +122,7 @@ func TestSupervisionPRConflictAndAllStoppedDedupHaveIndependentLifetimes(t *test
 	if out, _, _, err := s.reserveSupervision(ctx, entries, signals, now); err != nil || len(out) != 2 {
 		t.Fatalf("initial reservation = %d, %v", len(out), err)
 	}
-	if !stopped.urgent() || !conflict.urgent() {
+	if !stopped.immediate() || !conflict.immediate() {
 		t.Fatal("both actionable signals must remain urgent")
 	}
 
@@ -228,17 +234,13 @@ func TestSupervisionPRConflictReservationRollbackAndFailure(t *testing.T) {
 	if err != nil || len(out) != 1 {
 		t.Fatalf("rolled-back conflict was lost after restart: %v, %v", out, err)
 	}
-	st.mu.Lock()
-	st.failPut = errors.New("synthetic dedup write failure")
-	st.mu.Unlock()
+	st.FailPuts(errors.New("synthetic dedup write failure"))
 	g.Key = "https://github.com/example/app/pull/12@head-b"
 	_, kept, _, err := restarted.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(2*time.Hour))
 	if err == nil || len(kept) != 1 {
 		t.Fatalf("unpersisted reservation was accepted: %v, %v", kept, err)
 	}
-	st.mu.Lock()
-	st.failPut = nil
-	st.mu.Unlock()
+	st.FailPuts(nil)
 	out, _, _, err = restarted.reserveSupervision(ctx, []prompts.SuperviseEntry{e}, []superviseSignal{g}, now.Add(3*time.Hour))
 	if err != nil || len(out) != 1 {
 		t.Fatalf("failed reservation poisoned the new head: %v, %v", out, err)
@@ -247,7 +249,7 @@ func TestSupervisionPRConflictReservationRollbackAndFailure(t *testing.T) {
 
 func TestSupervisionPRConflictFailedDispatchReleasesReservation(t *testing.T) {
 	st := &memStore{}
-	st.failKey(relayKey, errors.New("synthetic relay queue read failure"))
+	st.FailKey(relayKey, errors.New("synthetic relay queue read failure"))
 	s, f, task := newPRConflictTask(t, st)
 	ctx := context.Background()
 	if err := s.applyPRStatus(ctx, task, TodoPRStatus{
@@ -265,7 +267,7 @@ func TestSupervisionPRConflictFailedDispatchReleasesReservation(t *testing.T) {
 	if s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{g}, "", time.Now(), time.Time{}) {
 		t.Fatal("failed dispatch and queue admission were accepted")
 	}
-	st.failKey(relayKey, nil)
+	st.FailKey(relayKey, nil)
 	f.mu.Lock()
 	f.failAssistant = nil
 	f.mu.Unlock()

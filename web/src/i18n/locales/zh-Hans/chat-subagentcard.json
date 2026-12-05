@@ -6,7 +6,7 @@
   "show_full_result": "展开完整结果",
   "hide_full_result": "收起结果",
   "harness_workflow": "Workflow",
-  "status_running": "运行中",
+  "status_running": "进行中",
   "status_completed": "已完成",
   "status_failed": "失败",
   "status_stopped": "已停止",
@@ -17,5 +17,6 @@
   "running_for": "已运行 {duration}",
   "open_in_background": "在后台任务面板中打开 {name}",
   "workflow_progress_line": "{phase} · {done}/{total} Agent",
-  "workflow_progress_count": "{done}/{total} Agent"
+  "workflow_progress_count": "{done}/{total} Agent",
+  "view_full": "查看完整内容"
 }

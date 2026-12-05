@@ -22,12 +22,15 @@ const ALIASES: Record<string, string> = {
 
 // Alternate product names for the artwork. Provider IDs still key filters and launchers.
 const MARK_ALIASES: Record<string, MarkedAgent> = {
+  traex: "trae",
   grokbuild: "grok",
   grokchat: "grok",
   grokcli: "grok",
   antigravity: "agy",
   antigravitycli: "agy",
+  antigravitydesktop: "agy",
   googleantigravity: "agy",
+  deepseek: "dsh",
   deepseekharness: "dsh",
   kimicli: "kimi",
   copilotcli: "copilot",

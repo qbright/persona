@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -18,11 +19,13 @@ func (s *Service) taskSourceParams(ctx context.Context, t Task, text, cwd string
 	if cwd != "" {
 		params["cwd"], params["task_execution"] = cwd, true
 	}
-	return params, s.sendModel(ctx, t.MachineID, t.SessionID, params, lang)
+	err := s.sendModel(ctx, t.MachineID, t.SessionID, params, lang)
+	params["model_source"] = modelhttp.Source{Role: "routine", Todo: t.TodoID, Routine: t.ID}.Safe()
+	return params, err
 }
 
 func taskResumeParams(t Task, text string, ex TaskExecution) map[string]any {
-	params := map[string]any{"session_id": t.RunSessionID, "text": text, "message_source": taskMessageSource(t), "permission_mode": t.PermissionMode, "resume_only": true, "cwd": ex.Cwd, "task_execution": true}
+	params := map[string]any{"model_source": modelhttp.Source{Role: "routine", Todo: t.TodoID, Routine: t.ID}, "session_id": t.RunSessionID, "text": text, "message_source": taskMessageSource(t), "permission_mode": t.PermissionMode, "resume_only": true, "cwd": ex.Cwd, "task_execution": true}
 	if ex.LegacyCompatible {
 		params[devicewire.LegacyTaskExecution] = true
 	}
@@ -30,7 +33,7 @@ func taskResumeParams(t Task, text string, ex TaskExecution) map[string]any {
 }
 
 func taskStartParams(t Task, text string, ex TaskExecution) startParams {
-	return startParams{Text: text, Source: taskMessageSource(t), PermissionMode: t.PermissionMode,
+	return startParams{modelSource: modelhttp.Source{Role: "routine", Todo: t.TodoID, Routine: t.ID}, Text: text, Source: taskMessageSource(t), PermissionMode: t.PermissionMode,
 		Purpose: "task." + t.ID, Space: t.Space, Origin: OriginTask, OriginRef: t.ID, MachineID: ex.MachineID, Cwd: ex.Cwd,
 		TaskExecution: true, LegacyTaskExecution: ex.LegacyCompatible, PromptSelections: t.PromptSelections,
 		TaskModel: &ModelBinding{Provider: launcherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort, PermissionMode: ex.PermissionMode}}
@@ -86,7 +89,12 @@ func taskRunCompatibilityEvidence(ctx context.Context, run *ScheduleRun) {
 func (s *Service) failTaskRun(ctx context.Context, t Task, run ScheduleRun, err error, unknown bool) (proto.Session, error) {
 	taskRunCompatibilityEvidence(ctx, &run)
 	run.Status, run.Error, run.DeliveryUnknown = runFailed, err.Error(), unknown
-	s.recordRun(run)
+	id, streak := s.recordRunResult(run)
+	run.ID = id
+	if t.PageID != "" {
+		s.pageChanged(t.PageID, pageStatus)
+		return proto.Session{}, err
+	}
 	if !unknown && run.Execution != nil {
 		ex := run.Execution
 		s.logf("task %s refused before dispatch: retried=%t launcher=%q model=%q effort=%q: %v", t.ID, run.Retried, ex.Launcher, ex.Model, ex.Effort, err)
@@ -94,6 +102,11 @@ func (s *Service) failTaskRun(ctx context.Context, t Task, run ScheduleRun, err 
 	if unknown {
 		s.oneOffFailed(ctx, t, run)
 	} else {
+		// A confirmed failure before dispatch is an actual run outcome: one alert per error, with the order and
+		// recovery bookkeeping that ordinary watched runs get. One-offs, manual runs and briefings keep their paths.
+		if failureNoticeTracked(t, run) {
+			s.settleFailureNoticeFailure(ctx, t, run, run.Error, streak)
+		}
 		s.oneOffNotStarted(ctx, t, run, err)
 	}
 	return proto.Session{}, err

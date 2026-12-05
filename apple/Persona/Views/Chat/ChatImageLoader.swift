@@ -1,8 +1,6 @@
 import PersonaKit
 import SwiftUI
-#if canImport(UIKit)
 import UIKit
-#endif
 
 /// Images in a conversation. Inline ones decode from their base64; lazy ones (history leaves the bytes out) come from
 /// the hub the first time they are shown, then from memory and from disk: an item's image never changes.
@@ -207,8 +205,9 @@ nonisolated enum ChatImageLoader {
     }
 }
 
-/// A square thumbnail filling its frame (the caller sizes and clips it). One that did not load says so; its caller's
-/// button asks again (`ImageRetries`).
+/// A square thumbnail filling its frame (the caller sizes and clips it, and keeps taps and VoiceOver's frame to it with
+/// `.contentShape([.interaction, .accessibility], .rect)`: the picture is laid out past the frame, #18234). One that did
+/// not load says so; its caller's button asks again (`ImageRetries`).
 struct ChatThumbnail: View {
     var payload: ImagePayload
     var side: CGFloat = 360

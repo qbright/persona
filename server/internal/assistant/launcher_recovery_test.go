@@ -1,27 +1,18 @@
+//go:build !assistant_shard || assistant_launcher
+
 package assistant
 
 import (
 	"context"
 	"errors"
+	"maps"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func fastLauncherRecovery(t *testing.T) {
-	t.Helper()
-	old := launcherRecoveryPoll
-	launcherRecoveryPoll = 2 * time.Millisecond
-	t.Cleanup(func() { launcherRecoveryPoll = old })
-}
-
-func setLauncherRecovery(f *fakeHub, waitSeconds int, fallbacks map[string][]string) {
-	f.hello.Models.LauncherRecovery = map[string]LauncherRecovery{
-		"server": {WaitSeconds: waitSeconds, Fallbacks: fallbacks},
-	}
-}
 
 func launcherListCalls(f *fakeHub) []map[string]any {
 	f.mu.Lock()
@@ -31,6 +22,7 @@ func launcherListCalls(f *fakeHub) []map[string]any {
 
 func TestMainChatLauncherRecoversWithFreshDiscovery(t *testing.T) {
 	fastLauncherRecovery(t)
+	productionWait(t, &launcherRecoverySecond)
 	s, f := kindFixture(t)
 	setLauncherRecovery(f, 1, nil)
 	f.launcherList = []proto.Launcher{{Name: "cx", Agent: "codex"}}
@@ -94,6 +86,54 @@ func TestMainChatLauncherRefreshFailureDoesNotCountAsRecovery(t *testing.T) {
 	}
 }
 
+func TestMainChatLauncherRefreshFailurePreservedOnBudgetCutoff(t *testing.T) {
+	t.Run("preserves_earlier_error", func(t *testing.T) {
+		old := launcherRecoveryPoll
+		launcherRecoveryPoll = 20 * time.Millisecond
+		t.Cleanup(func() { launcherRecoveryPoll = old })
+		s, f := kindFixture(t)
+		f.launcherList = []proto.Launcher{{Name: "cx", Agent: "codex"}}
+		f.failLauncherRefresh = true
+		gate := make(chan struct{})
+		t.Cleanup(func() { close(gate) })
+		done := make(chan mainChatFitResult, 1)
+		go func() {
+			done <- s.waitMainChatLauncher(context.Background(), "server", "wrap", 250*time.Millisecond)
+		}()
+		waitFor(t, "first failed refresh", func() bool {
+			for _, call := range launcherListCalls(f) {
+				if call["refresh"] == true {
+					return true
+				}
+			}
+			return false
+		})
+		f.mu.Lock()
+		f.launcherGate = gate
+		f.mu.Unlock()
+		select {
+		case r := <-done:
+			if r.fit != mainChatGone || r.discoveryErr == nil || !strings.Contains(r.discoveryErr.Error(), "launcher refresh failed") {
+				t.Fatalf("budget cutoff overwrote earlier refresh failure: %+v", r)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waitMainChatLauncher did not return at budget expiry")
+		}
+	})
+
+	t.Run("returns_deadline_when_first_refresh_hangs", func(t *testing.T) {
+		s, f := kindFixture(t)
+		f.launcherList = []proto.Launcher{{Name: "cx", Agent: "codex"}}
+		gate := make(chan struct{})
+		t.Cleanup(func() { close(gate) })
+		f.launcherGate = gate
+		r := s.waitMainChatLauncher(context.Background(), "server", "wrap", 50*time.Millisecond)
+		if r.fit != mainChatGone || !errors.Is(r.discoveryErr, context.DeadlineExceeded) {
+			t.Fatalf("hanging first refresh = %+v, want DeadlineExceeded", r)
+		}
+	})
+}
+
 func TestMainChatLauncherIncompleteRefreshDoesNotCountAsRecovery(t *testing.T) {
 	s, f := kindFixture(t)
 	// An older node, or a response whose shell entries are all hidden, may contain only managed/built-in entries.
@@ -106,6 +146,7 @@ func TestMainChatLauncherIncompleteRefreshDoesNotCountAsRecovery(t *testing.T) {
 }
 
 func TestMainChatLauncherUsesCatalogFromWithinRecoveryBudget(t *testing.T) {
+	productionWait(t, &launcherRecoverySecond)
 	old := launcherRecoveryPoll
 	launcherRecoveryPoll = 2 * time.Second
 	t.Cleanup(func() { launcherRecoveryPoll = old })
@@ -243,38 +284,34 @@ func TestMainChatLauncherFallbackDiscoveryHonorsCancellation(t *testing.T) {
 	f.launcherList = []proto.Launcher{{Name: "cx", Agent: "codex"}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	params := map[string]any{"launcher": "wrap", "model": "claude-opus-5-5"}
-	done := make(chan error, 1)
-	go func() {
-		_, err := s.finishMainChatModel(ctx, "server", "assistant", params, false)
-		done <- err
-	}()
-	waitFor(t, "the first fresh discovery", func() bool {
-		for _, call := range launcherListCalls(f) {
-			if call["refresh"] == true {
-				return true
-			}
-		}
-		return false
-	})
-	gate := make(chan struct{})
+	type fallbackLookup struct{}
+	ctx = context.WithValue(ctx, fallbackLookup{}, true)
+	var lookedUp atomic.Bool
 	f.mu.Lock()
-	f.launcherGate = gate
-	f.mu.Unlock()
-	t.Cleanup(func() { close(gate) })
-	waitFor(t, "the fallback discovery", func() bool { return len(launcherListCalls(f)) >= 4 })
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("fallback discovery cancellation returned %v", err)
+	f.onLauncherModels = func(callCtx context.Context, name string) {
+		if name == "claude" && callCtx.Value(fallbackLookup{}) == true {
+			lookedUp.Store(true)
+			cancel()
 		}
-	case <-time.After(time.Second):
-		t.Fatal("cancellation left fallback discovery blocked")
+	}
+	f.mu.Unlock()
+	wanted := map[string]any{"launcher": "wrap", "model": "claude-opus-5-5", "permission_mode": "plan"}
+	params := maps.Clone(wanted)
+	ctx, reported := withLauncherNote(ctx)
+	note, err := s.finishMainChatModel(ctx, "server", "assistant", params, false)
+	if !lookedUp.Load() {
+		t.Fatal("the configured fallback never reached model discovery")
+	}
+	if !errors.Is(err, context.Canceled) || note != "" || *reported != "" {
+		t.Fatalf("fallback discovery cancellation returned note %q, error %v", note, err)
+	}
+	if !maps.Equal(params, wanted) {
+		t.Fatalf("cancellation changed the requested launch: %v", params)
 	}
 }
 
 func TestLauncherRecoveryWaitDefaultsAndIsBounded(t *testing.T) {
+	productionWait(t, &launcherRecoverySecond)
 	s, f := kindFixture(t)
 	if wait, _ := s.launcherRecovery(context.Background(), "server", "wrap"); wait != 30*time.Second {
 		t.Fatalf("default wait = %s", wait)
@@ -332,6 +369,7 @@ func TestTaskBaselineUsesOnlyConfiguredRemoteFallback(t *testing.T) {
 
 func TestTaskBaselineWaitsForRemoteLauncherRecovery(t *testing.T) {
 	fastLauncherRecovery(t)
+	productionWait(t, &launcherRecoverySecond)
 	f := newFakeHub().withMachine()
 	f.sessions["remote"] = nil
 	f.zshrc = map[string][]proto.Launcher{

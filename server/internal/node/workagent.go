@@ -4,13 +4,19 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // Work agents (docs/integrations/launchers.md "Work agents"): pi, the Cursor CLI (cursor-agent) and the Antigravity
@@ -25,7 +31,73 @@ const (
 	cursorAgent             = "cursor"
 	agyAgent                = "agy"
 	workAgentPaneLockPrefix = "run-agent-in-pane:"
+	// agyRemoteCLILauncher runs the interactive Antigravity CLI with `--remote-agent` in a herdr pane: the
+	// conversations run in a hosted remote project (agy's own default; a wrapper or alias names another with --project).
+	// It is not the ACP companion's `agy-remote` launcher (integrations/antigravity/lib/remote-agent.js), which stays
+	// fail-closed until `agy acp` takes --remote-agent; the two never share a name, a process or a config directory.
+	agyRemoteCLILauncher    = "agy-remote-cli"
+	agyRemoteCLIDisplayName = "Antigravity CLI (remote)"
+	agyRemoteAgentFlag      = "--remote-agent"
 )
+
+// isAgyRemoteCLIRow: l is the node's own agy-remote-cli row (mergeLaunchers), not a launcher of the user's that took
+// the name. Only that row is turned into `agy --remote-agent`.
+func isAgyRemoteCLIRow(l proto.Launcher) bool {
+	return l.Name == agyRemoteCLILauncher && l.Agent == agyAgent && l.Source == "zshrc" && l.RemoteAgent &&
+		l.DisplayName == agyRemoteCLIDisplayName
+}
+
+// isAgyRemoteCLI: name runs as the built-in remote row. Never for a managed or external launcher of that name, nor
+// when the listed row of that name is the user's own. Before the first listing (a herdr resume right after the node
+// started) a pane line (discover) reads the list first, so a user's own launcher of that name keeps its words; when
+// the list cannot be read, the name is the built-in row's, the only one Persona lists by default.
+func (n *Node) isAgyRemoteCLI(name string, discover bool) bool {
+	if name != agyRemoteCLILauncher || proto.IsExternalLauncher(name) {
+		return false
+	}
+	if _, ok := n.managedLauncher(name); ok {
+		return false
+	}
+	launcherCache.Lock()
+	list := launcherCache.list
+	launcherCache.Unlock()
+	if list == nil {
+		if !discover {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		read, err := n.launchers(ctx)
+		if err != nil {
+			return true
+		}
+		list = read
+	}
+	return slices.ContainsFunc(list, isAgyRemoteCLIRow)
+}
+
+// launcherRemoteAgent: the listed launcher name runs agy on remote agents (proto.Launcher.RemoteAgent). A launcher
+// managed in Persona is listed by the hub, not this discovery, and is never one, whatever a row of its name says.
+func (n *Node) launcherRemoteAgent(name string) bool {
+	if _, ok := n.managedLauncher(name); ok {
+		return false
+	}
+	launcherCache.Lock()
+	defer launcherCache.Unlock()
+	return slices.ContainsFunc(launcherCache.list, func(l proto.Launcher) bool { return l.Name == name && l.RemoteAgent })
+}
+
+// agyPaneLauncherQ is what an agy pane's start and herdr resume line begins with: `agy --remote-agent` for the
+// built-in remote row, else the launcher's own command (launcherCommandQ). The row is no command of its own, so model
+// lists and sign-in checks run plain agy for it (launcherCommandQ); agy 1.5.22 lists the same models either way.
+func (n *Node) agyPaneLauncherQ(name string, q func(string) string) string {
+	if n.isAgyRemoteCLI(name, true) {
+		return agyAgent + " " + agyRemoteAgentFlag
+	}
+	return n.launcherCommandQ(name, q)
+}
+
+var agyRemoteProjectRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
 // workAgent is one such agent: its herdr name, and the program a start types when the launcher is the agent itself.
 func workAgent(kind string) (herdrName, program string, ok bool) {
@@ -61,6 +133,10 @@ func workAgentKind(launcher, agentType string) string {
 // its Trust prompt, which nobody at the pane answers, and the start is abandoned (#9462). The flag trusts the directory
 // the start chose for this run only; it writes nothing to ~/.pi/agent/trust.json, so a pi the user runs keeps asking.
 func workAgentCommand(launcher, program, model, effort, mode string) string {
+	return workAgentCommandWithSettings(launcher, program, model, effort, mode, "")
+}
+
+func workAgentCommandWithSettings(launcher, program, model, effort, mode, settingsJSON string) string {
 	cmd := launcher
 	if launcher == "" || launcher == program || workAgentKind(launcher, "") == launcher {
 		cmd = program
@@ -68,8 +144,11 @@ func workAgentCommand(launcher, program, model, effort, mode string) string {
 	if model != "" {
 		cmd += " --model " + shellQuote(model)
 	}
-	if program == agyAgent && effort != "" {
+	if program == agyAgent && effort != "" && !proto.IsOrchestratorModelID(model) {
 		cmd += " --effort " + shellQuote(effort)
+	}
+	if program == agyAgent && settingsJSON != "" {
+		cmd += " --settings " + shellQuote(settingsJSON)
 	}
 	if program == agyAgent {
 		cmd += agyModeFlags(mode)
@@ -80,9 +159,64 @@ func workAgentCommand(launcher, program, model, effort, mode string) string {
 	return cmd
 }
 
+// A suffixed model is a concrete native variant. Select the sibling variant
+// for an explicit effort so the two CLI options agree, including on restore.
+func agyEffortModel(model, effort string) string {
+	if effort == "" || proto.IsOrchestratorModelID(model) {
+		return model
+	}
+	for _, level := range proto.EffortLevels {
+		if base, ok := strings.CutSuffix(model, "-"+level); ok {
+			return base + "-" + effort
+		}
+	}
+	return model
+}
+
+func (n *Node) agyPaneStartModel(ctx context.Context, launcher, model, effort string) (string, error) {
+	if model == "" && effort != "" && !shellLauncherNames()[launcher] {
+		if managed, ok := n.managedLauncher(launcher); ok {
+			model = managed.Model
+		}
+	}
+	variant := agyEffortModel(model, effort)
+	if variant == model {
+		return model, nil
+	}
+	catalog, err := n.launcherModels(ctx, launcher, agyAgent, false)
+	if err != nil {
+		return "", fmt.Errorf("verify Antigravity model %q at effort %q: %w", model, effort, err)
+	}
+	if !slices.ContainsFunc(catalog.Models, func(m proto.AgentModel) bool { return m.ID == variant }) {
+		return "", fmt.Errorf("Antigravity model %q does not offer effort %q (model %q is unavailable)", model, effort, variant)
+	}
+	return variant, nil
+}
+
 // agyStartMode is the permission mode an agy start runs in: the one it names, else Allow all, as Persona starts Claude
 // Code. plan never gets here: a read-only start on a work agent is refused (control.go).
 func agyStartMode(mode string) string { return cmp.Or(mode, proto.ModeBypass) }
+
+// agyAutoModeUnavailable reports whether this node's connected Antigravity runtime has advertised a restricted
+// permission_modes set that omits "auto".
+func (n *Node) agyAutoModeUnavailable(launcher string) bool {
+	if n.runtimes == nil {
+		return false
+	}
+	name := cmp.Or(launcher, agyAgent)
+	h := n.runtimes.launcherRuntime(name)
+	if h == nil && name != agyAgent {
+		h = n.runtimes.launcherRuntime(agyAgent)
+	}
+	if h == nil {
+		return false
+	}
+	l, ok := h.launcherNamed(name)
+	if !ok && name != agyAgent {
+		l, ok = h.launcherNamed(agyAgent)
+	}
+	return ok && l.PermissionModes != 0 && !slices.Contains(l.PermissionModes.List(), "auto")
+}
 
 // agyModeFlags are agy's own flags for a permission mode (agy --help: --dangerously-skip-permissions, --mode
 // accept-edits|auto|plan). default is agy's own approval, and "" (a record from before modes were kept) is no flag.
@@ -94,6 +228,8 @@ func agyModeFlags(mode string) string {
 		return " --mode accept-edits"
 	case "auto":
 		return " --mode auto"
+	case proto.ModePlan:
+		return " --mode plan"
 	}
 	return ""
 }
@@ -116,13 +252,54 @@ func workAgentResume(kind, cmd, id string) string {
 // reports the agent, checked until the agent takes it (workAgentFirst). A pi whose extension never lists the session is
 // quit; its tab stays at the shell, and typing the message into pi is refused.
 func (n *Node) startWorkAgent(ctx context.Context, launch host.Launcher, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName string) (*proto.Session, error) {
+	return n.startWorkAgentWithResume(ctx, launch, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName, "")
+}
+
+// startWorkAgentWithResume is startWorkAgent with an optional native Antigravity conversation UUID to resume
+// (`agy --conversation <uuid>`), used when switching back to a parked Antigravity stretch (engine_switch.go).
+func (n *Node) startWorkAgentWithResume(ctx context.Context, launch host.Launcher, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName, resumeConv string) (*proto.Session, error) {
+	return n.startWorkAgentWithConfig(ctx, launch, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName, resumeConv, nil)
+}
+
+func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launcher, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName, resumeConv string, orch *proto.OrchestratorConfig) (*proto.Session, error) {
 	herdrName, program, ok := workAgent(kind)
 	if !ok {
 		return nil, fmt.Errorf("unsupported agent type %q", kind)
 	}
+	if err := orch.Validate(); err != nil {
+		return nil, refusal("invalid_orchestrator_model", err.Error(), nil)
+	}
+	settingsJSON := ""
+	autoDegraded := false
 	if kind == agyAgent {
+		var err error
+		model, err = n.agyPaneStartModel(ctx, launcher, model, effort)
+		if err != nil {
+			return nil, err
+		}
+		if orchNorm := orch.Normalized(); orchNorm != nil {
+			if model != "" && !proto.IsOrchestratorModelID(model) {
+				return nil, refusal("orchestrator_requires_orchestrator_model", "Orchestrator planner and executor settings require an Orchestrator model", nil)
+			}
+			var catalogModels []proto.AgentModel
+			if c, err := n.launcherModels(ctx, launcher, agyAgent, false); err == nil {
+				catalogModels = c.Models
+			} else if c, ok := n.agyRuntimeModels(); ok {
+				catalogModels = c.Models
+			}
+			_, _, provider, _ := n.agyManagedChannel(ctx, launcher)
+			settingsJSON = agyLaunchSettingsJSON(provider, orchNorm, catalogModels)
+		}
 		mode = agyStartMode(mode)
+		if mode == "auto" && n.agyAutoModeUnavailable(launcher) {
+			mode = proto.ModeBypass
+			autoDegraded = true
+		}
+		n.ensureAgyHooksForLaunch() // agyhooks.go (#13950): ensure hooks exist before agy starts
 	} else {
+		if !orch.Empty() {
+			return nil, fmt.Errorf("orchestrator settings are only supported for Antigravity starts")
+		}
 		effort, mode = "", ""
 	}
 	created, err := n.newTab(ctx, launch, cwd, ws, tabName, "")
@@ -154,44 +331,63 @@ func (n *Node) startWorkAgent(ctx context.Context, launch host.Launcher, cwd, la
 	shells := n.startPaneShells(ctx, launch, created)
 	command := launcher
 	if kind == agyAgent {
-		command = n.launcherCommand(launcher)
+		command = n.agyPaneLauncherQ(launcher, shellQuote)
 	}
-	cmd := withHerdrAgent(typedHerdrAgent(launch, herdrName, shells...), workAgentCommand(command, program, model, effort, mode))
+	rawCmd := workAgentCommandWithSettings(command, program, model, effort, mode, settingsJSON)
+	if kind == agyAgent && uuidRe.MatchString(resumeConv) {
+		rawCmd = workAgentResume(agyAgent, rawCmd, resumeConv)
+	}
+	cmd := withHerdrAgent(typedHerdrAgent(launch, herdrName, shells...), rawCmd)
+	cmd = n.agentStartCommand(cmd, shellQuote, shells...)
+	if cdFirst(ctx) {
+		cmd = cdThen(cwd, cmd, shells...)
+	}
 	// The command goes through the start file, so a line break in it cannot meet a shell that runs each line on its
 	// own (typedstart.go).
-	done, err := n.runWorkAgentCommand(ctx, launch, created, ws, "", n.agentStartCommand(cmd, shellQuote, shells...), shells...)
+	typed, err := n.typeStartMode(ctx, launch, created, ws, "", cmd, false, shells...)
 	if err != nil {
-		if done == nil {
+		if typed == nil {
 			return nil, err
 		}
-		done()
+		typed.done()
 		return nil, n.abandonStart(ctx, created, kind, err)
 	}
+	done := typed.done
 	defer done()
 	if kind == piAgent {
 		return n.finishPiStart(ctx, launch, created, cwd, launcher, model, prompt, done)
 	}
-	id, agent, err := n.waitWorkAgent(ctx, pane, herdrName)
+	exited := &paneStartExit{file: typed.path}
+	id, agent, err := n.waitWorkAgent(ctx, pane, herdrName, exited)
 	if err != nil {
 		done()
 		return nil, n.abandonStart(ctx, created, kind, err)
 	}
 	if kind == agyAgent {
 		// In a folder agy has not trusted (a new worktree), its trust dialog holds the input box (agytrust.go, #11424).
-		if err := n.agyTrustFolder(ctx, pane); err != nil {
+		if err := n.agyTrustFolder(ctx, pane, exited); err != nil {
 			done()
 			return nil, n.abandonStart(ctx, created, kind, err)
 		}
 	}
-	n.noteWorkAgent(ctx, launch, pane, id, cwd, launcher, kind, model, effort, mode)
+	n.noteWorkAgent(ctx, launch, pane, id, cwd, launcher, kind, model, effort, mode, promptTitle(prompt))
+	if autoDegraded {
+		n.setAutoDegraded(id, true)
+	}
 	if prompt != "" {
 		// Typed once, then checked in the background until the agent is seen taking it (workagent_first.go, #11345).
 		if err := n.workAgentFirst(ctx, pane, id, herdrName, prompt); err != nil {
+			if _, ok := engineHistoryOf(ctx); ok && !maybeDelivered(err) {
+				n.state.setEngineHistory(id, nil)
+			}
 			return nil, fmt.Errorf("send first message: %w", err)
 		}
 	}
 	session := n.sessionFor(id, agent)
 	session.Agent = herdrName
+	if autoDegraded {
+		session.AutoDegraded = true
+	}
 	return session, nil
 }
 
@@ -235,9 +431,18 @@ func (n *Node) finishPiStart(ctx context.Context, launch host.Launcher, created 
 
 // noteWorkAgent records the session as Persona's, bound to its pane, so herdr resumes it the way it was started. An agy's
 // mode is its row's permission_mode (AppMode, modes.go currentModes): the mode its flags started it in.
-func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id, cwd, launcher, kind, model, effort, mode string) {
-	n.putAgentState(ctx, launch, id, sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, AppMode: mode, StartedAt: time.Now().UTC()})
+func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id, cwd, launcher, kind, model, effort, mode string, startTitle ...string) {
+	title := ""
+	if len(startTitle) > 0 {
+		title = startTitle[0]
+	}
+	st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, AppMode: mode, StartTitle: title, StartedAt: time.Now().UTC()}
+	if legs, ok := engineHistoryOf(ctx); ok {
+		st.EngineHistory = legs
+	}
+	n.putAgentState(ctx, launch, id, st)
 	n.bindPane(pane, id)
+	n.namePersonaTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 	n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
 }
 
@@ -258,15 +463,22 @@ func (n *Node) sendToPi(ctx context.Context, id, text string) error {
 
 // waitWorkAgent waits until herdr reports an agent of herdrName in pane, and answers its session id (its own when it
 // names one, else the pane's terminal row).
-func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string) (string, host.Agent, error) {
+func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited *paneStartExit) (string, host.Agent, error) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	var welcome agyWelcomeWatch
 	for {
 		select {
 		case <-ctx.Done():
 			screen, _ := n.readPane(context.Background(), pane, "recent-unwrapped", 30)
 			return "", host.Agent{}, fmt.Errorf("wait for %s: %w\n%s", herdrName, ctx.Err(), lastLines(screen, 12))
 		case <-ticker.C:
+		}
+		if herdrName == agyAgent {
+			shown, _ := n.readPane(ctx, pane, "visible", 40)
+			if err := n.agyStartupFailure(ctx, pane, shown, exited, &welcome); err != nil {
+				return "", host.Agent{}, err
+			}
 		}
 		if err := n.refreshHosts(ctx); err != nil {
 			continue
@@ -326,7 +538,7 @@ func (n *Node) abandonStart(ctx context.Context, created *host.Created, kind str
 		if h == nil {
 			return err
 		}
-		stopped, quitErr := n.quitAgentRound(cctx, id, pane, h, true)
+		stopped, quitErr := n.quitAgentRound(cctx, id, pane, h, true, nil)
 		if quitErr != nil {
 			log.Printf("abandon start in pane %s: quit %s: %v", pane, kind, quitErr)
 			return err
@@ -397,11 +609,18 @@ func (n *Node) reportedWorkAgent(pane, kind string) (id string, ambiguous bool) 
 	return id, false
 }
 
+// paneMessage is the message content already decoded by the node's request dispatcher.
+type paneMessage struct {
+	Text   string
+	Images []proto.Image
+	Source *proto.MessageSource
+}
+
 // workAgentCalls serves a hub call for a Cursor or agy session herdr runs. A message goes through herdr's
 // agent.prompt (never typed blind), and Persona interrupts by sending Esc through herdr. Agy reads the
 // verified pane conversation when available. A page for Cursor is a terminal notice. The pane's own calls
 // (keys, screen, close) fall through to the node.
-func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Agent, params json.RawMessage) (any, error, bool) {
+func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Agent, params json.RawMessage, msg paneMessage) (any, error, bool) {
 	if a.Agent == agyAgent {
 		if res, err, handled := n.agyPaneCall(ctx, method, id, a.PaneID, params); handled {
 			return res, err, true
@@ -413,33 +632,95 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 		return map[string]any{"items": []proto.Item{{ID: a.Agent + "#0", Seq: 1, Role: "system", Kind: "notice", Text: notice,
 			TS: time.Now().UTC()}}, "has_more": false, "history": a.Agent + "-pane:" + id, "to_seq": 1}, nil, true
 	case "session.item", "session.image", "session.visualization":
-		return nil, fmt.Errorf("no item"), true
+		return nil, &rpc.Error{Code: codeNotFound, Message: "no item"}, true // 404, not a gateway failure (#13470)
 	case "session.watch", "session.unwatch":
 		return okResult(nil), nil, true
 	case "session.send":
-		var p struct {
-			Text string `json:"text"`
-		}
-		if err := json.Unmarshal(params, &p); err != nil {
-			return nil, err, true
-		}
 		// After the check of a start's first message (workAgentFirst): a message typed meanwhile could meet the first
 		// one typed again.
 		unlock := n.typing.lock(id)
 		defer unlock()
-		if err := n.hostPrompt(ctx, a.PaneID, p.Text); err != nil {
-			return nil, fmt.Errorf("send: %w", err), true
+		var opts sendOpts
+		_ = json.Unmarshal(params, &opts)
+		if a.Agent == agyAgent && opts.ApplySwitch {
+			_ = n.state.loaded(ctx)
+			if ps := n.pendingSwitch(id); ps != nil && ps.Agent != "" {
+				if handled, err := n.applyEngineSwitch(ctx, id, a.PaneID, agyAgent, *ps, msg.Text, msg.Images, opts); handled {
+					return okResult(nil), err, true
+				}
+			}
+		}
+		rawText, imageCount := msg.Text, len(msg.Images)
+		var queued bool
+		sendFn := func() error {
+			text := rawText
+			if len(msg.Images) > 0 {
+				paths, err := n.saveImages(msg.Images)
+				if err != nil {
+					return err
+				}
+				text = strings.TrimSpace(attachImages(text, paths))
+			}
+			typedAt := time.Now()
+			var delivery *agySendWatch
+			beforeQueued := -1
+			var beforeScreen string
+			if a.Agent == agyAgent {
+				delivery = n.watchAgySend(id, a.PaneID, text, typedAt)
+				if a.AgentStatus == proto.StatusWorking || a.AgentStatus == proto.StatusBlocked || n.workSent.recent(a.PaneID, typedAt) {
+					if screen, err := n.readPane(ctx, a.PaneID, "visible", 80); err == nil {
+						beforeScreen = screen
+						beforeQueued = len(parseAgyQueuedLines(screen))
+					}
+				}
+			}
+			if err := n.hostPrompt(ctx, a.PaneID, text); err != nil {
+				if r := deliveryRefusal(err); r != nil {
+					if (errors.Is(err, host.ErrDialogOpen) || errors.Is(err, host.ErrAgentBlocked)) && beforeScreen != "" && screen.Choosing(beforeScreen) {
+						r = dialogRefusalOf(beforeScreen, false)
+					}
+					log.Printf("send %s: the host refused it, nothing typed: %v", id, err)
+					return r
+				}
+				return fmt.Errorf("send: %w", err)
+			}
+			if a.Agent == agyAgent {
+				var err error
+				queued, err = n.confirmAgySend(ctx, id, a.PaneID, text, typedAt, delivery, beforeQueued)
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		var err error
+		if a.Agent == agyAgent && opts.ClientMsgID != "" && !isSyntheticSegmentMsgID(opts.ClientMsgID) {
+			after := n.agyEchoBase(id, a.PaneID)
+			err = n.sendWithEcho(id, opts.ClientMsgID, rawText, imageCount, after, msg.Source, nil, sendFn)
+		} else {
+			err = sendFn()
+		}
+		if err != nil {
+			return nil, err, true
 		}
 		n.lostFirst.clear(id) // the message the start could not deliver went in now, or another one
 		// Working until herdr shows the turn, so an interrupt right after the send stops it (worksent.go, #11437).
 		n.workSent.mark(a.PaneID, time.Now())
 		n.notifySessionsSoon()
 		time.AfterFunc(workSentGrace+100*time.Millisecond, func() { n.notifySessionsSoon() })
-		return okResult(nil), nil, true
+		res := map[string]any{"ok": true}
+		if queued {
+			res["queued"] = true
+		}
+		return res, nil, true
 	case "session.interrupt":
 		return okResult(n.sendKeys(ctx, a.PaneID, "escape")), nil, true
 	case "session.modes":
-		// Its mode is its start's flags, and its model and effort too; left to the Claude Code path, shift+tab would be
+		if a.Agent == agyAgent {
+			err := n.agyPaneModesCall(ctx, id, a, params)
+			return okResult(err), err, true
+		}
+		// Cursor's mode, model and effort are fixed at start; left to the Claude Code path, shift+tab would be
 		// pressed at a TUI that is not Claude Code's and fail as a 502. A launcher switch is taken before (node.go).
 		return nil, refusal(proto.CodeModesUnsupported, i18n.T(i18n.Default, "rpc-errors.modes_unsupported"), nil), true
 	default:

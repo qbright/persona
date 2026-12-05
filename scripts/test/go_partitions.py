@@ -8,6 +8,8 @@ CI's ten-minute step (#5328, #5594, #7644). CI's shards (scripts/ci/server-shard
 drift. Each partition is a whole `go test` process with an exact `-run '^(A|B|…)$'` list: every listed test runs in
 exactly one of them, and subtests follow their parent.
 """
+import math
+import os
 import re
 import subprocess
 
@@ -15,8 +17,18 @@ import subprocess
 # -p and its own -timeout. internal/node has grown beyond two processes: 4,096 tests took about 569 and 572 seconds in
 # its two partitions before the unchanged 600-second lane cut both off while their subtests were still advancing.
 # Three keeps every test exactly once. internal/assistant took 570 s serially on the hub machine (#7644); its tests
-# mostly wait on timers and Postgres, and three took about 150 to 200 s each.
-PACKAGES = {"./internal/node": 3, "./internal/assistant": 3}
+# mostly wait on timers and Postgres. By 2026-11-22 it had about 7,300 tests and three partitions took 420 to 500 s
+# each on the CI machine while using about 13% of a core each; with the test database's fsync off
+# (scripts/ci/server.sh), eight took at most 165 s, with the same CPU time. internal/node, likewise mostly waiting
+# (4,300 tests, about 1,060 s of test time, under a core and a half of CPU): three took 360 s, six 186 s.
+# internal/devices (about 580 tests, 260 s in one process, mostly link-switch timers) and internal/extmgr (about 1,040
+# tests, 145 s) were the other shard's longest packages once the database stopped syncing; three each took 106 s and
+# 59 s. internal/hub (about 2,000 tests) took 283 s in one process beside the other managers' partitions; three took
+# 112 s. internal/voice, now internal/modules/voice (about 300 tests, many playing audio in real time) then held the managers shard: 314 s in one
+# process for under ten seconds of CPU; four took 97 s. internal/db (about 440 tests, isolated per process via
+# dbtest.Main) took 175 s serially in core-other; four partitions bring it in line with devices and extmgr.
+PACKAGES = {"./internal/node": 6, "./internal/assistant": 8, "./internal/hub": 3, "./internal/devices": 4,
+            "./internal/extmgr": 3, "./internal/modules/voice": 4, "./internal/db": 4}
 # The PACKAGES whose plain `go test` (no -run) splits itself: internal/node's TestMain lists its tests and runs them in
 # concurrent processes of its own binary, half the CPUs but at least three and at most six
 # (server/internal/node/partition_test.go, #5734). go_test_partitioned.py leaves them to that split when it expands a
@@ -47,11 +59,42 @@ def patterns(test_names, partitions=2, package="the package"):
     return result
 
 
-def list_patterns(cwd, package, env=None):
-    """List one partitioned package's tests in the server module at cwd and split them."""
-    listing = subprocess.check_output(["go", "test", "-list", ".*", package], cwd=cwd, env=env, text=True,
-                                      timeout=600)
-    return patterns(names(listing), PACKAGES[package], package)
+# Under -race each test runs ~3-5x slower while Go still enforces -timeout=10m per process. Scale partitions by test
+# count up to the host's CPU count (capped at RACE_MAX_PARTITIONS) so large packages like internal/assistant (~9,000
+# tests) split into ~32 partitions on high-core hosts instead of hitting the 10-minute per-process timeout.
+RACE_TESTS_PER_PARTITION = 280
+RACE_MAX_PARTITIONS = 32
+
+
+def has_race_flag(flags):
+    return any(flag in ("-race", "--race") for flag in flags)
+
+
+def partition_count(package, test_count, *, race=False, cpus=None):
+    """Number of -run partitions for package. Non-race runs keep PACKAGES[package]; -race runs scale with test_count
+    and available CPUs so no single process runs more than ~RACE_TESTS_PER_PARTITION serial tests under -race."""
+    base = PACKAGES[package]
+    if not race:
+        return base
+    avail = cpus if cpus is not None else (os.cpu_count() or 1)
+    cap = max(base, min(RACE_MAX_PARTITIONS, avail))
+    needed = max(base, math.ceil(test_count / RACE_TESTS_PER_PARTITION))
+    return min(needed, cap)
+
+
+def list_patterns(cwd, package, env=None, prefix=(), flags=(), partitions=None):
+    """List one partitioned package's tests in the server module at cwd and split them.
+
+    prefix prepends a wrapper command (such as scripts/test/server_test_env.py) and flags forwards build-affecting
+    go test flags (such as -tags, -race, -trimpath) so listing warms GOCACHE with the exact same build action ID
+    as the partition runs that follow. When -race is among flags (and partitions is not overridden), the partition
+    count scales automatically by test count and host CPU count.
+    """
+    listing = subprocess.check_output([*prefix, "go", "test", *flags, "-list", ".*", package], cwd=cwd, env=env,
+                                      text=True, timeout=600)
+    test_names = names(listing)
+    count = partitions if partitions is not None else partition_count(package, len(test_names), race=has_race_flag(flags))
+    return patterns(test_names, count, package)
 
 
 def partitioned(package):

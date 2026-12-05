@@ -1,7 +1,6 @@
 package persona.core.data
 
 import android.content.Context
-import androidx.room.Room
 import persona.core.contracts.HubScope
 import persona.core.contracts.Item
 import persona.core.contracts.Session
@@ -13,6 +12,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import java.io.File
@@ -91,7 +92,8 @@ class ChatDataRepositories private constructor(
     }
     val interactions = HubInteractionCenter(transport, connection, scope, snapshots, sessions.sessions)
     /** [sessions] as the pages show them: an agent whose card was just answered here is at work (#4525). */
-    val shownSessions: StateFlow<List<Session>> = answeredSessions(sessions.sessions, interactions)
+    val shownSessions: StateFlow<List<Session>> = agentViewedSessions(answeredSessions(sessions.sessions, interactions),
+        interactions.pending, preferences?.preferences?.map { it.mutes } ?: flowOf(persona.core.contracts.api.HubPreferenceSet()))
         .stateIn(scope, SharingStarted.Eagerly, sessions.sessions.value)
     /** [sessions] with [shownSessions] as its list, for the pages that take a repository (the Persona tab). */
     val shownRepository = sessions.showing(shownSessions)
@@ -118,8 +120,7 @@ class ChatDataRepositories private constructor(
 
         private fun openLegacyCache(context: Context, scope: HubScope): ItemsDatabase {
             val directory = legacyDirectory(context, scope).apply { mkdirs() }
-            return Room.databaseBuilder(context.applicationContext, ItemsDatabase::class.java,
-                File(directory, "items.db").absolutePath).addMigrations(ItemsDatabase.MIGRATION_1_2, ItemsDatabase.MIGRATION_3_4, ItemsDatabase.MIGRATION_4_5, ItemsDatabase.MIGRATION_5_6, ItemsDatabase.MIGRATION_6_7).build()
+            return openItemsDatabase(context.applicationContext, File(directory, "items.db"))
         }
     }
 }

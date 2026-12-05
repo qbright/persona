@@ -1,9 +1,10 @@
 import SwiftUI
+import PersonaModuleAPI
 
 extension SettingsPage {
     @MainActor func belongsToCurrentAssistant(in model: AppModel) -> Bool {
         switch self {
-        case .models, .agents, .assistant, .claude, .codex, .agy, .modelConfiguration, .triage, .standingAuthorizations, .agentFollowUp,
+        case .models, .agents, .labs, .assistant, .claude, .codex, .agy, .modelConfiguration, .triage, .standingAuthorizations, .agentFollowUp,
              .connectors, .plugins, .channels,
              .mail, .feishuBot, .sent, .skills,
              .knowledgeSelection, .pluginMarket, .marketExtension, .pluginMarkets, .inboxSources, .sourcesGraph, .computers:
@@ -31,14 +32,51 @@ extension AppModel {
     }
 }
 
+/// One place in Settings: what search finds (its name and aliases) and, for the rows Settings' lists draw, where and when
+/// (#13395, `SettingsCatalog.core` / `advanced`).
 struct SettingsEntry: Identifiable {
     enum Group: String, CaseIterable { case assistant, device, hub }
+    /// Where Settings draws the entry: on its home, on Settings › Advanced, or only inside another page. Search finds
+    /// every entry, whatever its tier.
+    enum Tier { case core, advanced, nested }
+    /// When its row shows. Settings search applies the same rule when it has the current model.
+    enum Shown {
+        case always
+        /// While the hub reports the feature.
+        case hubFeature(String)
+        /// A module allowed by the shared HubModules rule: an older or unanswered hub leaves it on.
+        case hubModule(String)
+        /// While the hub has the extension manager.
+        case extensionManager
+        /// With a hub paired: not in demo mode.
+        case pairedHub
+    }
     let id: String
     let title: String
     let symbol: String
     let group: Group
     let page: SettingsPage
     let aliases: String
+    var shown: Shown = .always
+    /// The row's accessibility identifier, which UI tests find it by; nil: `settings-<id>`.
+    var row: String? = nil
+
+    var rowID: String { row ?? "settings-" + id }
+
+    var tier: Tier {
+        SettingsCatalog.core.contains(id) ? .core : SettingsCatalog.advanced.contains(id) ? .advanced : .nested
+    }
+
+    @MainActor func shows(in model: AppModel) -> Bool {
+        switch shown {
+        case .always: true
+        case .hubFeature(let feature): model.hubFeatures.contains(feature)
+        case .hubModule(let id):
+            HubModules(hello: model.hubFeatures).allows(ModuleDescriptor(id: ModuleID(rawValue: id), hubGated: true, slots: []))
+        case .extensionManager: model.hubFeatures.hasExtensionFeature("manager")
+        case .pairedHub: !model.isDemo
+        }
+    }
 
     func matches(_ query: String) -> Bool {
         let words = query.split(whereSeparator: \.isWhitespace)
@@ -48,26 +86,37 @@ struct SettingsEntry: Identifiable {
 }
 
 enum SettingsCatalog {
-    static let entries: [SettingsEntry] = {
+    /// Every entry: the core's, then the active modules' (`ModuleSlot.settings`, Live Screen).
+    @MainActor static var entries: [SettingsEntry] { coreEntries + Modules.registry.settingsEntries.map(\.info) }
+
+    /// The core's own entries.
+    private static let coreEntries: [SettingsEntry] = {
         var rows: [SettingsEntry] = [
-            .init(id: "models", title: String(localized: "Models"), symbol: Theme.Icon.model, group: .assistant, page: .models,
+            .init(id: "templates", title: String(localized: "Templates"), symbol: Theme.Icon.style, group: .device, page: .templates,
+                  aliases: String(localized: "Agent console")),
+                        .init(id: "models", title: String(localized: "Models"), symbol: Theme.Icon.model, group: .assistant, page: .models,
                   aliases: String(localized: "settings.search.models")),
             .init(id: "assistant", title: String(localized: "Assistant Profile"), symbol: Theme.Icon.ai, group: .assistant, page: .assistant,
                   aliases: String(localized: "settings.search.assistant")),
             .init(id: "channels", title: String(localized: "Channels"), symbol: Theme.Icon.channels, group: .assistant, page: .channels,
                   aliases: String(localized: "settings.search.channels")),
             .init(id: "connectors", title: String(localized: "Connectors"), symbol: Theme.Icon.connectors, group: .assistant, page: .connectors,
-                  aliases: String(localized: "settings.search.connectors")),
+                  aliases: String(localized: "settings.search.connectors"), row: "settings.connectors"),
             .init(id: "inbox-sources", title: String(localized: "Inbox Sources"), symbol: Theme.Icon.subscriptions, group: .assistant,
-                  page: .inboxSources, aliases: String(localized: "settings.search.inbox_sources")),
+                  page: .inboxSources, aliases: String(localized: "settings.search.inbox_sources"),
+                  shown: .hubFeature(SubscriptionsUI.sourcesFeature)),
             .init(id: "plugins", title: String(localized: "Extensions"), symbol: Theme.Icon.plugins, group: .assistant, page: .plugins,
-                  aliases: String(localized: "settings.search.extensions")),
+                  aliases: String(localized: "settings.search.extensions"), shown: .extensionManager),
             .init(id: "agents", title: String(localized: "Agent"), symbol: Theme.Icon.options, group: .assistant, page: .agents,
                   aliases: String(localized: "settings.search.agents")),
+            .init(id: "labs", title: String(localized: "Labs [Settings Entry]"), symbol: Theme.Icon.labs, group: .assistant, page: .labs,
+                  aliases: String(localized: "settings.search.labs"), shown: .pairedHub, row: "settings-labs"),
             .init(id: "appearance", title: String(localized: "Appearance & Display"), symbol: Theme.Icon.style, group: .device, page: .appearance,
                   aliases: String(localized: "settings.search.appearance")),
             .init(id: "language", title: String(localized: "Language & Dictation"), symbol: Theme.Icon.language, group: .device, page: .language,
                   aliases: String(localized: "settings.search.language")),
+            .init(id: "messages", title: String(localized: "Messages [Settings Entry]", defaultValue: "Messages", comment: "Settings › Messages category"), symbol: Theme.Icon.messages, group: .device, page: .messages,
+                  aliases: String(localized: "settings.search.messages", defaultValue: "messages tab sources ai assistants coding agents", comment: "Settings search aliases for Messages")),
             .init(id: "notifications", title: String(localized: "Notifications"), symbol: Theme.Icon.notifications, group: .device, page: .notifications,
                   aliases: String(localized: "settings.search.notifications")),
             .init(id: "translation", title: String(localized: "Translation"), symbol: Theme.Icon.translate, group: .device, page: .translation,
@@ -77,15 +126,15 @@ enum SettingsCatalog {
             .init(id: "about", title: String(localized: "About"), symbol: Theme.Icon.info, group: .device, page: .about,
                   aliases: String(localized: "settings.search.about")),
             .init(id: "hubs", title: String(localized: "Hub Connection"), symbol: Theme.Icon.hubGroup, group: .hub, page: .hubs,
-                  aliases: String(localized: "settings.search.hubs")),
+                  aliases: String(localized: "settings.search.hubs"), shown: .pairedHub, row: "settings.hubs"),
             .init(id: "hub", title: String(localized: "Hub Version"), symbol: Theme.Icon.server, group: .hub, page: .hub,
-                  aliases: String(localized: "settings.search.version")),
+                  aliases: String(localized: "settings.search.version"), shown: .pairedHub, row: "settings.hub"),
             .init(id: "managers", title: String(localized: "Assistants"), symbol: Theme.Icon.managers, group: .hub, page: .managers,
-                  aliases: String(localized: "settings.search.assistants")),
+                  aliases: String(localized: "settings.search.assistants"), shown: .pairedHub, row: "settings.managers"),
             .init(id: "persona", title: String(localized: "Avatar"), symbol: Theme.Icon.avatar, group: .hub, page: .persona,
                   aliases: String(localized: "settings.search.avatar")),
             .init(id: "devices", title: String(localized: "Devices & Pairing"), symbol: Theme.Icon.credentials, group: .hub, page: .pairing,
-                  aliases: String(localized: "settings.search.devices")),
+                  aliases: String(localized: "settings.search.devices"), row: "settings-pairing"),
             .init(id: "triage", title: String(localized: "Session Triage"), symbol: Theme.Icon.triage, group: .assistant, page: .triage,
                   aliases: String(localized: "settings.search.triage")),
             .init(id: "standing-authorizations", title: String(localized: "Standing Authorizations"), symbol: Theme.Icon.standingAuthorization,
@@ -103,44 +152,68 @@ enum SettingsCatalog {
             .init(id: "style", title: String(localized: "Interface Style"), symbol: Theme.Icon.style, group: .device, page: .style,
                   aliases: String(localized: "settings.search.style"))
         ]
-        #if os(iOS) || os(visionOS)
         rows.append(.init(id: "colorScheme", title: String(localized: "Light & Dark"), symbol: Theme.Icon.colorScheme, group: .device, page: .colorScheme,
                           aliases: String(localized: "settings.search.scheme")))
-        #endif
         #if os(iOS)
         rows += [
             .init(id: "knowledgeSelection", title: String(localized: "Knowledge Selection"), symbol: Theme.Icon.knowledge, group: .assistant, page: .knowledgeSelection,
-                  aliases: String(localized: "settings.search.knowledge")),
+                  aliases: String(localized: "settings.search.knowledge"), row: "settings-knowledge-selection"),
             .init(id: "meetings", title: String(localized: "Meetings"), symbol: Theme.Icon.meeting, group: .assistant, page: .meetings,
-                  aliases: String(localized: "settings.search.meetings")),
-            .init(id: "live-screen", title: String(localized: "Live Screen"), symbol: Theme.Icon.screen, group: .device, page: .liveScreen,
-                  aliases: String(localized: "settings.search.live_screen")),
+                  aliases: String(localized: "settings.search.meetings"), shown: .hubModule("recording")),
             .init(id: "layout", title: String(localized: "Agents List Layout"), symbol: Theme.Icon.listView, group: .device, page: .layout,
                   aliases: String(localized: "settings.search.layout")),
+            .init(id: "sidebarPages", title: String(localized: "Sidebar Pages", defaultValue: "Sidebar Pages", comment: "Settings search title for sidebar page arrangement"), symbol: Theme.Icon.sidebar, group: .device, page: .sidebarPages,
+                  aliases: String(localized: "settings.search.sidebar_pages", defaultValue: "sidebar navigation order visibility pages", comment: "Settings search aliases for Sidebar Pages"),
+                  shown: .pairedHub),
             .init(id: "health", title: String(localized: "Health"), symbol: Theme.Icon.health, group: .device, page: .health,
-                  aliases: String(localized: "settings.search.health")),
+                  aliases: String(localized: "settings.search.health"), shown: .hubModule("health")),
             .init(id: "phoneData", title: ConnectorText.device, symbol: Theme.Icon.thisDevice, group: .device, page: .phoneData,
-                  aliases: String(localized: "settings.search.phoneData"))
+                  aliases: String(localized: "settings.search.phoneData"), row: "settings-phone-data")
         ]
         if AlarmsAccess.isSupported {
             rows.append(.init(id: "alarms", title: String(localized: "Alarms and Timers"), symbol: Theme.Icon.alarmClock, group: .device,
                               page: .alarms, aliases: String(localized: "settings.search.alarms")))
         }
         #endif
-        rows.append(.init(id: "computers", title: String(localized: "Machines"), symbol: Theme.Icon.machines, group: .assistant, page: .computers,
-                          aliases: String(localized: "settings.search.computers")))
+        rows.append(.init(id: "computers", title: String(localized: "Resources"), symbol: Theme.Icon.machines, group: .assistant, page: .computers,
+                          aliases: String(localized: "settings.search.computers"), row: "settings-machines"))
         return rows
     }()
 
-    static func search(_ query: String) -> [SettingsEntry] {
+    /// Settings home (#13395): at most `coreLimit` rows, in this order within each scope (`SettingsEntry.Group`), then
+    /// one Advanced row.
+    static let core = ["models", "assistant", "channels", "connectors", "inbox-sources", "plugins", "computers",
+                       "notifications", "about", "hubs"]
+    /// Settings › Advanced: every other row Settings home had, in the order it had them.
+    static let advanced = ["knowledgeSelection", "meetings", "agents", "labs",
+                           "messages", "appearance", "language", "live-screen", "weekly-review", "translation", "storage", "health", "alarms", "phoneData",
+                           "hub", "managers", "persona", "devices"]
+    static let coreLimit = 10
+
+
+    /// The rows of one tier in one scope, as `model` shows them now: an entry this platform does not have (Health off
+    /// the iPhone) or whose condition is not met (`SettingsEntry.Shown`) is left out.
+    @MainActor static func rows(_ tier: SettingsEntry.Tier, in group: SettingsEntry.Group, _ model: AppModel) -> [SettingsEntry] {
+        let all = entries
+        if NativeTemplateStore.shared.shortSettings, tier == .advanced {
+            // The console's More Settings is the complete native Settings home's categories, not a second dead end.
+            return all.filter { $0.shows(in: model) && ($0.group == group || group == .hub) }
+        }
+        return (tier == .core ? core : tier == .advanced ? advanced : []).compactMap { id in all.first { $0.id == id } }
+            .filter { $0.group == group && $0.shows(in: model) }
+    }
+
+    @MainActor static func search(_ query: String, for model: AppModel? = nil) -> [SettingsEntry] {
         guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
-        return entries.filter { $0.matches(query) }
+        return entries.filter { entry in
+            entry.matches(query) && (model.map { entry.shows(in: $0) } ?? true)
+        }
     }
 }
 
 struct AppearanceSettingsPage: View {
     var body: some View {
-        SettingsForm { AppearanceSection(settingsHome: false) }
+        SettingsForm { AppearanceSection() }
             .themedGroupedPage()
             .detailTitle(String(localized: "Appearance & Display"))
     }

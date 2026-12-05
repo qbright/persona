@@ -58,6 +58,8 @@ type codexWait struct {
 	// herdr is the thread herdr's codex integration names for the pane, titled the one its title names (setAgentsAt,
 	// codexTitleThread); "" for none.
 	herdr, titled string
+	// excluded is the previous thread of a pane restarted by Clear Context.
+	excluded string
 	// judged counts the looks each new thread in the directory went through without being attached: after
 	// codexJudgeLooks it no longer makes every look scan the processes (one Codex outside herdr in the same repository
 	// would have it scan every second for as long as the row waits).
@@ -97,7 +99,7 @@ func codexBusyStarting(text string) bool { return strings.Contains(text, "Starti
 // The folder trust dialog and an update offer are answered on the way as
 // waitCodexThread does. nil once the box shows with the model known; errCodexBoxLate when codex runs but its box did
 // not come in time; the launcher's failure (codex-start's line) at once.
-func (n *Node) waitCodexBox(ctx context.Context, pane string, maxWait time.Duration) error {
+func (n *Node) waitCodexBox(ctx context.Context, pane string, maxWait time.Duration, exit ...*paneStartExit) error {
 	deadline := time.Now().Add(maxWait)
 	for time.Now().Before(deadline) {
 		select {
@@ -109,8 +111,11 @@ func (n *Node) waitCodexBox(ctx context.Context, pane string, maxWait time.Durat
 		if err != nil {
 			continue
 		}
-		if i := strings.LastIndex(text, codexStartError); i >= 0 {
-			return errors.New(strings.TrimSpace(strings.SplitN(text[i:], "\n", 2)[0]))
+		if err := n.codexStartupFailure(ctx, pane, text, exit); err != nil {
+			return err
+		}
+		if codexSignInScreen(text) { // no input box comes before someone signs in (codex_start.go)
+			return codexNotLoggedIn()
 		}
 		if n.answerCodexStartDialog(ctx, pane, text) {
 			continue
@@ -139,12 +144,7 @@ func (n *Node) waitCodexBox(ctx context.Context, pane string, maxWait time.Durat
 // the folder is trusted (they chose it), an update offer is skipped — with Skip's own key only, never enter, which
 // would take the highlighted "Update now" and run the installer. true when it pressed a key.
 func (n *Node) answerCodexStartDialog(ctx context.Context, pane, text string) bool {
-	if keys := codexTrustKeys(text); keys != nil {
-		_ = n.sendKeys(ctx, pane, keys...)
-		_ = sleepCtx(ctx, codexDialogPause)
-		return true
-	}
-	if keys := codexSkipUpdateKeys(text); keys != nil {
+	if d, keys := matchStartDialog(codexStartDialogs, text, startDialogPolicy{}); d != nil { // startdialogs.go
 		_ = n.sendKeys(ctx, pane, keys...)
 		_ = sleepCtx(ctx, codexDialogPause)
 		return true
@@ -178,10 +178,22 @@ func codexSkipUpdateKeys(text string) []string {
 // openCodexWait makes the waiting row of a Codex the start opened with no message and answers with it.
 func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode string, execution modelExecution, began time.Time) *proto.Session {
 	w := &codexWait{id: codexWaitID(), pane: pane, cwd: cwd, began: began}
-	st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort}
-	if mode == "plan" { // as a start with a message keeps it (codex_start.go), for the thread to take
+	if id, ok := ctx.Value(clearRestoreWaitKey{}).(string); ok {
+		w.id = id
+	}
+	if p := clearingSession(ctx); p != nil {
+		w.excluded = p.id
+	}
+	st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier}
+	st.OrcaBackendWorkspace = backendLaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca
+	if mode == proto.ModeBypass { // as a start with a message keeps it (codex_start.go), for the thread to take
 		st.AppMode = mode
 	}
+	if codexModeIsReadOnly(mode) {
+		st.AppMode = proto.ModePlan
+		st.PlanThen = proto.PlanAfterMode(execution.PlanThen)
+	}
+	keepClearMetadata(ctx, &st)
 	n.state.put(w.id, st)
 	n.mu.Lock()
 	previous := n.codexWaiting[pane]
@@ -193,10 +205,16 @@ func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode stri
 	}
 	n.logf("codex %s: open with no first message, row %s", pane, w.id)
 	_ = n.refreshHosts(ctx)
-	a, ok := n.agent(w.id)
-	if !ok {
-		a = host.Agent{Agent: "codex", PaneID: pane, Cwd: cwd, AgentStatus: proto.StatusIdle}
+	if w.excluded != "" {
+		// Some Codex versions already report the new native thread. A lazy thread stays on its empty waiting row.
+		if thread, how := n.codexWaitThread(w, n.codexHeldThreads()); thread != "" {
+			n.attachCodexWait(ctx, w, thread, how)
+		}
+		if thread := n.codexAttachedThread(w.id); thread != "" {
+			return n.sessionFor(thread, n.codexStartAgent(ctx, thread, pane, cwd, proto.StatusIdle))
+		}
 	}
+	a := n.codexStartAgent(ctx, w.id, pane, cwd, proto.StatusIdle)
 	s := n.sessionFor(w.id, a)
 	codexWaitRow(s, a)
 	s.UpdatedAt = began.UTC()
@@ -356,9 +374,20 @@ func (n *Node) codexHeldThreads() codexHeld {
 	held.ok = listed && read
 	for _, p := range tuis {
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
-		pane := ""
-		if p.pane != "" {
-			pane = n.herdrPaneIn(p.pane, p.herdrSession)
+		var pane string
+		switch {
+		case p.pane != "":
+			if n.hosts != nil {
+				pane = n.herdrPaneIn(p.pane, p.herdrSession)
+			} else {
+				pane = p.pane
+			}
+		case p.herdrCore != "":
+			pane = host.PaneRef{Kind: host.HerdrCore, ID: p.herdrCore}.String()
+		case p.ternPane != "":
+			pane = host.PaneRef{Kind: host.Tern, ID: p.ternPane}.String()
+		case p.orcaPane != "":
+			pane = host.PaneRef{Kind: host.Orca, ID: p.orcaPane}.String()
 		}
 		for _, path := range open[p.pid] {
 			if !pathWithin(path, home) {
@@ -369,6 +398,10 @@ func (n *Node) codexHeldThreads() codexHeld {
 				continue
 			}
 			id := n.codexPublicID(home, thread)
+			if n.herdrSessionBlocked(p.herdrSession) && !n.isAssistantSession(id) && !n.keptSessions()[id] {
+				n.noteHerdrSessionID(id, p.herdrSession)
+				continue
+			}
 			held.owner[id] = pane
 			if pane != "" {
 				held.byPane[pane] = append(held.byPane[pane], heldThread{home: home, id: id, path: path})
@@ -391,16 +424,11 @@ func (n *Node) newCodexThreads(w *codexWait, held codexHeld) []newThread {
 	if r, err := filepath.EvalSymlinks(w.cwd); err == nil {
 		resolved = r
 	}
-	homes := []string{n.codexHome()}
-	for _, h := range n.codexInventory().Homes {
-		if h != homes[0] {
-			homes = append(homes, h)
-		}
-	}
 	var out []newThread
 	seen := map[string]bool{}
-	for _, home := range homes {
-		for _, r := range rollouts(home) {
+	scanBy := time.Now().Add(n.codexHomeListBudget())
+	for _, home := range n.codexRolloutHomes(w.pane) {
+		for _, r := range n.firstMessageRollouts(home, scanBy) {
 			if r.sub || (r.cwd != w.cwd && r.cwd != resolved) || r.mtime.Before(w.began.Add(-time.Second)) {
 				continue
 			}
@@ -454,7 +482,7 @@ func (n *Node) codexWaitThread(w *codexWait, held codexHeld) (string, string) {
 // the pane's Codex home has that whole name: what a /resume in that Codex shows, which on the shared app-server no
 // process of the pane's holds (rule 1) and no new thread begins (rules 3, 4). A name cut short ("…") or shared by two
 // threads names none.
-func (n *Node) codexTitleThread(a host.Agent) string {
+func (n *Node) codexTitleThread(home string, a host.Agent) string {
 	i := strings.LastIndex(a.Title, " | ")
 	if i <= 0 {
 		return ""
@@ -465,7 +493,6 @@ func (n *Node) codexTitleThread(a host.Agent) string {
 	if name == "" || strings.HasSuffix(name, "...") || strings.HasSuffix(name, "…") {
 		return ""
 	}
-	home := n.codexPaneHome(a.PaneID)
 	var found []string
 	for _, id := range threadsNamed(home, func(t string) bool { return t == name }) {
 		if p := rolloutPath(home, id); p != "" && metaOf(home, p).sub {
@@ -690,6 +717,9 @@ func (n *Node) codexWaitNote(w *codexWait, note string) {
 // attachCodexWait binds w's pane to the thread and forwards requests that still name the waiting row. An app
 // start's record follows its thread. A manually opened tab stays the user's.
 func (n *Node) attachCodexWait(ctx context.Context, w *codexWait, thread, how string) bool {
+	if thread == w.excluded {
+		return false
+	}
 	n.mu.Lock()
 	waits := n.codexWaiting[w.pane] == w
 	n.mu.Unlock()
@@ -700,8 +730,12 @@ func (n *Node) attachCodexWait(ctx context.Context, w *codexWait, thread, how st
 	// would find the pane still bound to the row's id and make the row again (codexWaitOf).
 	if !w.manual {
 		st, _ := n.state.get(w.id)
-		n.state.put(thread, sessionState{Pane: w.pane, Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelEffort: st.ModelEffort,
-			StartedAt: st.StartedAt, AppMode: st.AppMode, CreationID: st.CreationID, Incarnation: st.Incarnation})
+		n.state.put(thread, sessionState{Pane: w.pane, Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelEffort: st.ModelEffort, CodexStartTier: st.CodexStartTier,
+			StartedAt: st.StartedAt, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, CreationID: st.CreationID, Incarnation: st.Incarnation,
+			OrcaBackendWorkspace: st.OrcaBackendWorkspace, PersonaTab: st.PersonaTab, PlanThen: st.PlanThen,
+			InheritedTitle: st.InheritedTitle, TaskID: st.TaskID, WorkspaceID: st.WorkspaceID, WorkspaceHost: st.WorkspaceHost,
+			WorkspaceLabel: st.WorkspaceLabel, SideOf: st.SideOf, IsSubagent: st.IsSubagent, ParentSessionID: st.ParentSessionID,
+			ParentMachineID: st.ParentMachineID, SubagentOrigin: st.SubagentOrigin})
 	}
 	n.mu.Lock()
 	occupied := n.agents[thread].PaneID
@@ -733,6 +767,19 @@ func (n *Node) attachCodexWait(ctx context.Context, w *codexWait, thread, how st
 	n.logf("codex %s: thread %s attached to row %s (%s)", w.pane, thread, w.id, how)
 	if !w.manual {
 		n.namePersonaTab(ctx, w.pane, thread)
+		if w.excluded != "" {
+			n.mu.Lock()
+			a := n.agents[w.id]
+			mark := n.personaTabLocked(a)
+			n.mu.Unlock()
+			if mark == w.id {
+				if h, ref, err := n.paneHost(w.pane); err == nil {
+					if launch, ok := h.(host.Launcher); ok {
+						n.markPersonaTab(ctx, launch, ref, thread)
+					}
+				}
+			}
+		}
 	}
 	_ = n.refreshHosts(ctx)
 	n.notifySessions()
@@ -869,10 +916,14 @@ func (n *Node) codexBoxFor(ctx context.Context, pane string) error {
 
 // codexWaitCalls answers what a waiting row has no thread for: an empty conversation, nothing to watch, no modes.
 // Its terminal calls are the pane's as usual (handled false).
-func (n *Node) codexWaitCalls(method, id string) (any, error, bool) {
+func (n *Node) codexWaitCalls(method, id string, userInputs bool) (any, error, bool) {
 	switch method {
 	case "session.items":
-		return map[string]any{"items": []proto.Item{}, "has_more": false, "history": "codex-wait:" + id, "to_seq": 0}, nil, true
+		history := "codex-wait:" + id
+		if userInputs {
+			return proto.UserInputIndex{Inputs: []proto.UserInputPosition{}, History: history}, nil, true
+		}
+		return map[string]any{"items": []proto.Item{}, "has_more": false, "history": history, "to_seq": 0}, nil, true
 	case "session.item", "session.image", "session.visualization":
 		return nil, fmt.Errorf("no item"), true
 	case "session.watch", "session.unwatch":
@@ -940,11 +991,17 @@ func (n *Node) sendFirstCodexCall(ctx context.Context, w *codexWait, params json
 
 // withSessionID is params with session_id replaced: calls that read their own fields from params see the same id.
 func withSessionID(params json.RawMessage, id string) json.RawMessage {
+	return withParam(params, "session_id", id)
+}
+
+// withParam is params with key set to value, for the calls that read their own fields from params (an @-quote's note
+// in a message's text, session_mention.go); params as they are when they are no JSON object.
+func withParam(params json.RawMessage, key string, value any) json.RawMessage {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(params, &m) != nil || m == nil {
 		return params
 	}
-	m["session_id"], _ = json.Marshal(id)
+	m[key], _ = json.Marshal(value)
 	b, err := json.Marshal(m)
 	if err != nil {
 		return params

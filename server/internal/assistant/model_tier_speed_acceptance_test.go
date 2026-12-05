@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -12,7 +14,7 @@ import (
 )
 
 func TestModelTierSpeedSummaryKeepsStandardModel11141(t *testing.T) {
-	got := (ModelTier{Launcher: "codex", Model: "standard", Speed: "fast"}).runs()
+	got := (ModelTier{Launcher: "codex", Model: "standard", Speed: "fast"}).Runs()
 	if !strings.Contains(got, "standard") || !strings.Contains(got, "fast") {
 		t.Fatalf("tier summary dropped a model named standard: %q", got)
 	}
@@ -53,7 +55,8 @@ func TestModelTierSpeedSettingRoundTrip11141(t *testing.T) {
 	if ok, err := s.store().Setting(context.Background(), modelProfilesKey, &saved); err != nil || !ok {
 		t.Fatalf("read saved tiers: ok %v err %v", ok, err)
 	}
-	if len(saved.Profiles) == 0 || saved.Profiles[0].Tiers["standard"].Speed != "fast" {
+	// stored under its kind-of-work name (#14700)
+	if len(saved.Profiles) == 0 || saved.Profiles[0].Tiers["dev"].Speed != "fast" {
 		t.Fatalf("speed did not persist through persona_settings: %+v", saved)
 	}
 	got := s.Tool(context.Background(), ToolCall{MachineID: "server", SessionID: "c1", Name: "persona_settings",
@@ -122,7 +125,7 @@ func TestSpeedInPresetRoutes11141(t *testing.T) {
 
 func TestSpeedInSnapshotPresetLine11141(t *testing.T) {
 	s := newSpeedPresetService11141(t, "fast")
-	snapshot := s.contextSnapshot(context.Background(), "", false)
+	snapshot := s.contextSnapshot(context.Background(), "", false, nil)
 	if !strings.Contains(snapshot, "deep") || !strings.Contains(snapshot, "fast") {
 		t.Fatalf("snapshot preset line omitted speed:\n%s", snapshot)
 	}

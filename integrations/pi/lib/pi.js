@@ -17,7 +17,7 @@ import { basename } from 'node:path'
 import { readFileSync, statSync } from 'node:fs'
 import { createRuntime, installCurrent, interactionId, light, page, RpcError, snippet, summaryOf, verifyPackage } from '../../runtime-sdk/index.js'
 import { a2aTools } from '../../runtime-sdk/lib/a2a.js'
-import { ALLOW_ENTRY, alwaysAllowed, branchItems, branchKey, entryItems, firstText, HOST_ENTRY, imageOf, lastHost, lastText, partialText, toolInput, toolName } from './map.js'
+import { ALLOW_ENTRY, alwaysAllowed, branchItems, branchKey, callName, entryItems, firstText, HOST_ENTRY, imageOf, lastHost, lastText, partialText, toolInput, toolName } from './map.js'
 
 export const RUNTIME_VERSION = '0.4.0'
 const DISK_EVERY = 30_000 // ms: list the sessions on disk at most this often (pi-web)
@@ -26,38 +26,34 @@ const RELOAD_COMMAND = 'persona-reload' // the command a session runs on itself 
 const IDLE_EVERY = 5000 // ms: how often to look whether the process is idle enough to switch versions
 const INTERRUPT_SETTLE = 10_000 // ms: how long an interrupt waits for the turn to end before it reports failure
 const BROWSERS_EVERY = 10_000 // ms: how often pi-web is asked which sessions a browser has open
+const SHELL_TOOLS = new Set(['bash', 'shell', 'exec_command', 'execute_command', 'run_command', 'run_terminal_command'])
 
-/**
- * @typedef {object} PiDeps
- * @property {{ listAll(): Promise<object[]>, open(path: string): object }} SessionManager - pi's (sessions on disk).
- * @property {{ port: number, host: string, password?: string } | undefined} web - pi-web's HTTP API (inside its
- *   server, or the companion's).
- * @property {(url: string, init: object) => Promise<Response>} [fetch]
- * @property {(msg: string) => void} [log]
- * @property {(path: string) => import('node:net').Socket} [connect] - tests.
- * @property {number} [pid]
- * @property {string} [paneId] - the terminal pane this pi runs in (HERDR_PANE_ID of a pi in herdr; not pi-web's).
- */
+function isShellToolName(name) {
+  if (typeof name !== 'string') return false
+  const normalized = name.trim().toLowerCase()
+  return SHELL_TOOLS.has(normalized) || toolName(normalized) === 'Bash'
+}
 
-/**
- * @param {PiDeps} deps
- * @param {{ socketPath?: string, answerFirst?: 'auto'|'phone'|'local', approve?: string[], listDays?: number,
- *   maxSessions?: number, retryMs?: number, pushDelayMs?: number, listDisk?: boolean, runtime?: string, interruptSettleMs?: number,
- *   agent?: string, name?: string, instancePrefix?: string, interactionPrefix?: string, resumeCommand?: string[],
- *   instance?: string, update?: { name: string, hash: string, store: string, exit?: (hash: string) => void } }} [options]
- *   listDisk: list the recent sessions on disk too, and start new ones (the companion; needs web). update: this code
- *   runs from a version in a store (selfPackage), so it takes the node's version (docs/integrations/pi.md "Automatic updates"): installs it
- *   as the store's current, then — exit given (the companion) — calls exit for its supervisor to start the new code,
- *   or reloads this process's sessions onto it once they are all idle and no card of theirs is on the phone.
- *   instance: this process's identity on the node, kept by the next version's host in the same process.
- *   agent: the agent this host serves (pi; omp for the pi fork of the same extension API). name: the agent's name in
- *   the apps. instancePrefix: the `<prefix>-<pid>` the runtime and, when instance is not given, the instance take.
- *   interactionPrefix: what a card's id starts with. resumeCommand: how its terminal resumes a session on disk.
- *   interruptSettleMs: how long an interrupt waits for the turn to end (tests).
- */
+function inspectShellCommands(e) {
+  const commands = []
+  for (const container of [e?.input, e?.args]) {
+    if (container == null) continue
+    if (typeof container !== 'object' || Array.isArray(container)) return null
+    for (const key of ['command', 'cmd']) {
+      const value = container[key]
+      if (value == null) continue
+      if (typeof value !== 'string' || !value.trim()) return null
+      commands.push(value)
+    }
+  }
+  return commands.length ? commands : null
+}
+
+/** Create the pi runtime host for live sessions or the pi-web disk companion. */
 export function createPiHost(deps, options = {}) {
   const web = deps.web
   const agent = options.agent ?? 'pi'
+  const settleEvents = options.settleEvents ?? ['agent_settled']
   const instancePrefix = options.instancePrefix ?? 'pi'
   const interactionPrefix = options.interactionPrefix ?? 'pi'
   // --approve: the resume runs in a herdr tab nobody watches, where pi's project Trust prompt would hold it (#9462).
@@ -79,6 +75,9 @@ export function createPiHost(deps, options = {}) {
   let installing = false
   let retired = false // stopped to hand this process over to a new version
   let idleTimer
+  let updateRetry
+  let updateRetryHash = ''
+  let updateOfferHash = ''
   const settleMs = options.interruptSettleMs ?? INTERRUPT_SETTLE
   // pi-web: the sessions a browser has open (its event streams), as its debug snapshot said last; undefined: not known.
   let browsers = { at: 0, open: undefined, asking: undefined }
@@ -112,7 +111,7 @@ export function createPiHost(deps, options = {}) {
     log,
     connect: deps.connect,
     instance: options.instance ?? (options.instancePrefix ? `${instancePrefix}-${pid}` : undefined),
-    ...(update ? { package: { name: update.name, hash: update.hash }, onUpdate: (offer) => void takeUpdate(offer) } : {}),
+    ...(update ? { package: { name: update.name, hash: update.hash }, onHello: helloUpdate, onUpdate: (offer) => void takeUpdate(offer) } : {}),
     retryMs: options.retryMs,
     pushDelayMs: options.pushDelayMs,
     // Listing sessions only on disk is safe only where the runtime running a session answers for it.
@@ -198,14 +197,20 @@ export function createPiHost(deps, options = {}) {
     }
   }
 
+  function modifiedMs(value) {
+    const t = value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(value)
+    return Number.isFinite(t) && Math.abs(t) <= 8.64e15 ? t : 0
+  }
+
   async function listSessions() {
     const rows = [...live.values()].filter((s) => s.ctx && !assistantState(s.ctx.sessionManager)?.closed).map(liveRow)
     if (listDisk) {
       await refreshDisk()
       // The running ones always; on disk, those the phone touched and the recent ones (the SDK's rule).
       const off = rt.recent(disk.rows.filter((d) => !live.has(d.id)), { days: listDays, max: Math.max(0, maxSessions - rows.length),
-        id: (d) => d.id, updatedAt: (d) => new Date(d.modified).getTime() })
+        id: (d) => d.id, updatedAt: (d) => modifiedMs(d.modified) })
       for (const d of off) {
+        const mod = modifiedMs(d.modified)
         const host = hostOfFile(d.path)
         const resume = TERMINAL_HOSTS.has(host) && rt.nodeHas('resume_argv')
         rows.push({
@@ -213,8 +218,8 @@ export function createPiHost(deps, options = {}) {
           title: d.name || snippet(d.firstMessage ?? '') || basename(d.cwd || ''),
           cwd: d.cwd ?? '',
           status: 'offline', // on disk: pi-web opens it when the phone sends to it
-          updated_at: new Date(d.modified).toISOString(),
-          rev: new Date(d.modified).getTime(),
+          updated_at: new Date(mod).toISOString(),
+          rev: mod,
           space_id: d.cwd ?? '',
           space_name: basename(d.cwd || ''),
           // It ran in a terminal (herdr): the node resumes it there (`pi --session`), not here in pi-web.
@@ -231,10 +236,10 @@ export function createPiHost(deps, options = {}) {
   }
 
   function splitItemID(itemID) {
-    const [seqText, idxText] = String(itemID).split('#')
-    const seq = Number(seqText)
-    const idx = Number(idxText)
-    if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(idx) || seq < 1) throw new RpcError(`bad item id ${itemID}`, 'bad_request')
+    const m = /^([1-9]\d*)#(0|[1-9]\d*)$/.exec(String(itemID))
+    const seq = m ? Number(m[1]) : Number.NaN
+    const idx = m ? Number(m[2]) : Number.NaN
+    if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(idx)) throw new RpcError(`bad item id ${itemID}`, 'bad_request')
     return { seq, idx }
   }
 
@@ -372,7 +377,7 @@ export function createPiHost(deps, options = {}) {
     browsers.asking = (async () => {
       try {
         const res = await doFetch(`http://${web.host}:${web.port}/api/agent/debug`, { method: 'GET', headers, signal: AbortSignal.timeout(5000) })
-        const data = res.ok ? await res.json() : undefined
+        const data = res.ok ? await res.json() : (await res.body?.cancel?.().catch(() => {}), undefined)
         const rows = Array.isArray(data?.sessions) ? data.sessions : undefined
         browsers.open = rows ? new Set(rows.filter((r) => typeof r?.sessionId === 'string' && r.eventStreams > 0).map((r) => r.sessionId)) : undefined
       } catch {
@@ -488,8 +493,11 @@ export function createPiHost(deps, options = {}) {
       return s
     }
     const drop = (id) => {
-      wakeSettled(live.get(id))
-      if (live.get(id)?.pi === pi) live.delete(id)
+      const s = live.get(id)
+      if (s?.pi !== pi) return
+      s.asking?.withdraw()
+      wakeSettled(s)
+      live.delete(id)
       rt.streamEnd(id)
       rt.sessionsChanged()
     }
@@ -508,7 +516,10 @@ export function createPiHost(deps, options = {}) {
       track(ctx).running = true
       rt.sessionsChanged(0)
     })
-    pi.on('agent_settled', (_e, ctx) => {
+    // settleEvents: pi's agent_settled, or the agent's own word for a turn that is over (omp's agent_end; the events
+    // of an agent that dispatches more than one of them settle on the first, as the same turn's later ones change
+    // nothing).
+    for (const event of settleEvents) pi.on(event, (_e, ctx) => {
       const s = track(ctx)
       s.running = false
       wakeSettled(s)
@@ -539,13 +550,27 @@ export function createPiHost(deps, options = {}) {
     }
   }
 
+  function piA2APropertySchema(Type, property) {
+    if (property.type === 'boolean') return Type.Boolean()
+    if (property.type === 'integer' || property.type === 'number') {
+      const opts = {}
+      if (property.minimum !== undefined) opts.minimum = property.minimum
+      if (property.maximum !== undefined) opts.maximum = property.maximum
+      const arg = Object.keys(opts).length > 0 ? opts : undefined
+      const builder = property.type === 'integer' ? Type.Integer : Type.Number
+      if (typeof builder === 'function') return builder.call(Type, arg)
+      return typeof Type.Unsafe === 'function' ? Type.Unsafe({ ...property }) : { ...property }
+    }
+    return Type.String(property.enum ? { enum: property.enum } : undefined)
+  }
+
   function piA2ATools(Type, track) {
     return a2aTools.map(({ name, description, input }) => ({
       name,
       label: name,
       description,
       parameters: Type.Object(Object.fromEntries(Object.entries(input.properties).map(([key, property]) => {
-        const schema = property.type === 'boolean' ? Type.Boolean() : Type.String(property.enum ? { enum: property.enum } : undefined)
+        const schema = piA2APropertySchema(Type, property)
         return [key, input.required.includes(key) ? schema : Type.Optional(schema)]
       }))),
       executionMode: 'sequential',
@@ -572,20 +597,20 @@ export function createPiHost(deps, options = {}) {
    * (answerFirst), the phone also when pi has no dialog (pi -p, JSON mode); without either, no.
    */
   async function approval(s, e, ctx) {
-    const name = e.toolName ?? e.name
+    const name = e?.toolName ?? e?.name
     const asst = assistantState(ctx.sessionManager)
     if (asst?.closed) return { block: true, reason: 'This execution session is retired' }
     // Persona actions retain their dedicated approval/scope path even when
     // ordinary native tools use bypassPermissions. Failed rule reads stay closed.
-    if (asst && ['bash', 'shell'].includes(String(name).toLowerCase())) {
-      const input = e.input ?? e.args ?? {}
-      const command = input.command ?? input.cmd
-      if (typeof command !== 'string' || !command.trim()) return { block: true, reason: 'The shell command could not be checked. Nothing ran.' }
+    if (asst && [e?.toolName, e?.name].some(isShellToolName)) {
+      const commands = inspectShellCommands(e)
+      if (!commands) return { block: true, reason: 'The shell command could not be checked. Nothing ran.' }
       try {
         if (!rt.hubConnected) throw new Error('rules unavailable')
         const tools = await rt.tools({ assistant: true, sessionId: s.id, signal: ctx.signal })
-        if (!rt.hubConnected) throw new Error('rules unavailable')
-        if (matchShellGate(command, extractShellGates(tools))) return { block: true, reason: 'Use the Persona action tool instead of running this command directly.' }
+        if (!rt.hubConnected || !Array.isArray(tools)) throw new Error('rules unavailable')
+        const gates = extractShellGates(tools)
+        if (commands.some((command) => matchShellGate(command, gates))) return { block: true, reason: 'Use the Persona action tool instead of running this command directly.' }
       } catch {
         return { block: true, reason: 'Persona command rules are unavailable. Nothing ran.' }
       }
@@ -600,7 +625,7 @@ export function createPiHost(deps, options = {}) {
     const askPhone = async () => {
       const res = await rt.ask({
         id: interactionId(interactionPrefix, s.id, 'permission', e.toolCallId), kind: 'permission', session_id: s.id,
-        tool_name: toolName(name), tool_use_id: e.toolCallId, tool_input: toolInput(name, input), summary,
+        tool_name: callName(name, input), tool_use_id: e.toolCallId, tool_input: toolInput(name, input), summary,
         // Offered only where it can be kept: the grant is written into the session (ALLOW_ENTRY).
         ...(typeof s.pi.appendEntry === 'function' ? { always_label: `本会话不再问 ${toolName(name)}` } : {}),
       }, { signal: ctx.signal })
@@ -645,14 +670,58 @@ export function createPiHost(deps, options = {}) {
     return ![...live.values()].some((s) => s.running) && !rt.busy()
   }
 
-  async function takeUpdate(offer) {
-    if (!update || installing || retired || offer?.name !== update.name || offer.hash === update.hash || bad.has(offer.hash)) return
+  function helloUpdate(res) {
+    const offer = res?.update
+    updateOfferHash = offer?.name === update.name && typeof offer.hash === 'string' && offer.hash !== update.hash ? offer.hash : ''
+    clearUpdateRetry()
+  }
+
+  function currentUpdate(offer) {
+    return !retired && started && rt.ready && offer?.hash === updateOfferHash
+  }
+
+  function clearUpdateRetry() {
+    clearTimeout(updateRetry)
+    updateRetry = undefined
+    updateRetryHash = ''
+  }
+
+  function retryUpdate(offer, pkg) {
+    if (!currentUpdate(offer)) return
+    clearTimeout(updateRetry)
+    updateRetryHash = offer.hash
+    updateRetry = setTimeout(() => takeUpdate(offer, pkg), options.retryMs ?? 1000)
+    updateRetry.unref?.()
+  }
+
+  async function takeUpdate(offer, pkg) {
+    if (offer?.hash !== updateRetryHash) clearUpdateRetry()
+    if (!currentUpdate(offer) || offer.name !== update.name || offer.hash === update.hash || bad.has(offer.hash)) return
+    if (installing) {
+      retryUpdate(offer, pkg)
+      return
+    }
     installing = true
     try {
-      const { hash, files } = verifyPackage(await rt.fetchPackage(update.name), update.name)
-      if (hash === update.hash || bad.has(hash)) return
-      installCurrent(update.store, hash, files)
+      if (!pkg) {
+        let fetched
+        try {
+          fetched = await rt.fetchPackage(update.name)
+          if (!currentUpdate(offer)) return
+        } catch (err) {
+          if (currentUpdate(offer)) {
+            log(`persona: ${update.name} package fetch failed: ${err.message}; retrying`)
+            retryUpdate(offer)
+          }
+          return
+        }
+        pkg = verifyPackage(fetched, update.name)
+      }
+      const { hash, files } = pkg
+      if (!currentUpdate(offer) || hash !== offer.hash || hash === update.hash || bad.has(hash)) return
+      installCurrent(update.store, hash, files, { keep: [update.hash] })
       log(`persona: ${update.name} ${hash.slice(0, 12)} from the node is installed (running ${update.hash.slice(0, 12)})`)
+      clearUpdateRetry()
       if (update.exit) {
         rt.stop()
         update.exit(hash)
@@ -664,8 +733,14 @@ export function createPiHost(deps, options = {}) {
       idleTimer.unref?.()
       maybeReload()
     } catch (err) {
-      bad.add(offer.hash)
-      log(`persona: ${update.name} update to ${offer.hash.slice(0, 12)} failed: ${err.message}`)
+      if (!currentUpdate(offer)) return
+      if (err.code === 'ERR_RUNTIME_STORE_BUSY') {
+        retryUpdate(offer, pkg)
+        log(`persona: ${update.name} update store is busy; retrying ${offer.hash.slice(0, 12)}`)
+      } else {
+        bad.add(offer.hash)
+        log(`persona: ${update.name} update to ${offer.hash.slice(0, 12)} failed: ${err.message}`)
+      }
     } finally {
       installing = false
     }
@@ -684,10 +759,12 @@ export function createPiHost(deps, options = {}) {
       bad.add(want)
       want = ''
       clearInterval(idleTimer)
+      clearTimeout(updateRetry)
       return
     }
     retired = true
     clearInterval(idleTimer)
+    clearTimeout(updateRetry)
     log(`persona: switching ${sessions.length} session(s) to ${update.name} ${want.slice(0, 12)}`)
     rt.stop()
     for (const s of sessions) {
@@ -793,6 +870,8 @@ export function createPiHost(deps, options = {}) {
     },
     stop() {
       clearInterval(idleTimer)
+      clearTimeout(updateRetry)
+      for (const s of live.values()) { s.asking?.withdraw(); wakeSettled(s) }
       rt.stop()
       started = false
     },

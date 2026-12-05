@@ -6,6 +6,7 @@ import persona.core.contracts.Session
 import persona.core.contracts.api.AgentLauncher
 import persona.core.contracts.api.AgentModel
 import persona.core.contracts.api.LauncherModels
+import persona.core.contracts.generated.ReasonBackground
 import persona.core.domain.sort.canChangeEffortOnly
 import persona.core.domain.sort.canChangeModes
 import persona.core.domain.sort.canSend
@@ -30,6 +31,8 @@ data class PillSetup(
     /** The model's name; null while not known. */
     val model: String? = null,
     val effort: String? = null,
+    /** Non-standard acknowledged live speed (`fast`, `ultrafast`, …); null for Standard or unreported. */
+    val speed: String? = null,
 )
 
 /** What the pill says: what runs ([setup]), and while the list is read the first time ([loading]) or that failed ([failed]). */
@@ -42,6 +45,8 @@ data class PanelData(val providers: List<PanelProvider>, val state: PanelState)
 sealed interface ModeStep {
     data class Model(val model: String) : ModeStep
     data class Effort(val effort: String) : ModeStep
+    /** A standalone `POST …/modes {service_tier}` request (`session.speed`, #14495). */
+    data class Speed(val serviceTier: String) : ModeStep
     /** A switch to another launcher with the user's next message, or the session's own to drop one that waits. */
     data class Launcher(val launcher: String, val from: String, val model: String? = null, val effort: String? = null, val agent: String? = null) : ModeStep
 }
@@ -65,6 +70,12 @@ object AgentModelPanel {
 
     /** The launcher the session runs on, or the built-in launcher for its engine when none was named. */
     fun launcher(s: Session): String = s.effectiveLauncher
+
+    /** Catalog host for a session owned by the AGY companion runtime; null for terminal sessions (#14889). */
+    fun modelHost(s: Session): String? = "agy".takeIf { s.sourceKind == "runtime" && s.sourceInstanceId == "agy" }
+
+    /** Whether [s] advertises live speed switching right now (#14495). */
+    fun canSwitchSpeed(s: Session): Boolean = SessionSpeed.canSwitch(s)
 
     /** The engine a session runs, as the marks name it: each of Paseo's other providers its own ([launcherEngine]). */
     fun engine(s: Session): String = when {
@@ -107,8 +118,26 @@ object AgentModelPanel {
     /** What the pill and the panel can change now: its model, its effort. Neither: the pill is a label. */
     fun switches(s: Session): Pair<Boolean, Boolean> = canSwitchModel(s) to (s.isLive && (s.canChangeModes || s.canChangeEffortOnly))
 
-    /** Why the model can't be switched right now: the agent works or waits on the user (the node refuses then too). */
-    fun busy(s: Session): PanelReason? = PanelReason.Busy.takeIf { s.agentState == AgentState.Working || s.agentState == AgentState.NeedsYou }
+    /**
+     * Working only because background commands wait (aligned with Web `backgroundWaiting` in `web/src/lib/format.ts`):
+     * honors `view.reason` when present; otherwise treats `background_waiting: true` as waiting even when
+     * `background_working` is omitted (e.g. node/runtime rows), while explicit `background_working: false` stays busy.
+     */
+    private fun isBackgroundWaiting(s: Session): Boolean {
+        if (s.agentState != AgentState.Working) return false
+        val view = s.view
+        if (view != null) {
+            val reason = view.reason
+            return reason is ReasonBackground && reason.waiting == true
+        }
+        return s.backgroundWaiting && s.backgroundWorking != false
+    }
+
+    /** Why the model can't be switched right now: active foreground work or waiting on the user (#14889 allows background-waiting). */
+    fun busy(s: Session): PanelReason? = PanelReason.Busy.takeIf {
+        (s.agentState == AgentState.Working && !isBackgroundWaiting(s)) ||
+            s.agentState == AgentState.NeedsYou
+    }
 
     /**
      * Whether [s] may move to another launcher of its engine: on a hub that does it, a Claude Code Agent whose model the app
@@ -146,7 +175,7 @@ object AgentModelPanel {
     /** The row of [models] the session runs: the one its model names (the default entry only when no other does); none reported: the default entry. */
     fun currentModelRow(models: List<AgentModel>, model: String?): AgentModel? {
         if (model.isNullOrEmpty()) return defaultModel(models)
-        val hits = models.filter { ModelPanel.isCurrentModel(it.id, it.resolved, model) }
+        val hits = models.filter { ModelPanel.isCurrentModel(it.id, it.resolved, model, it.aliases) }
         return hits.firstOrNull { !it.isDefault } ?: hits.firstOrNull()
     }
 
@@ -156,13 +185,16 @@ object AgentModelPanel {
     /** A model of a list as a panel row ([listed] false: the model that runs, which its list doesn't name). */
     private fun panelModel(m: AgentModel, engine: String, current: Boolean, s: Session, listed: Boolean = true): PanelModel = PanelModel(
         id = m.id, name = m.label, description = m.description?.takeIf(String::isNotBlank), resolved = m.resolved?.takeIf(String::isNotBlank),
+        aliases = m.aliases,
         efforts = when {
             current && s.efforts.isNotEmpty() -> s.efforts
             listed && !m.custom -> m.efforts
             engine == "claude" -> CLAUDE_EFFORTS
             else -> emptyList()
         },
+        sessionEffortOnly = current && s.sourceKind == "claude_desktop",
         defaultEffort = m.defaultEffort?.takeIf(String::isNotBlank), custom = m.custom, providerDefault = m.isDefault,
+        speeds = if (current && SessionSpeed.canSwitch(s)) SessionSpeed.options(s) else emptyList(),
     )
 
     /** A typed id reaches the agent: Claude Code or Codex, and a launcher that doesn't pass its own `--model`. */
@@ -216,7 +248,7 @@ object AgentModelPanel {
         val model = row?.id ?: s.model
         val ps = s.pendingSwitch?.takeIf { it.launcher.isNotEmpty() && it.launcher != own }
         val state = PanelState(
-            current = model?.takeIf(String::isNotEmpty)?.let { PanelConfig(own, it, s.effort).clean() },
+            current = model?.takeIf(String::isNotEmpty)?.let { PanelConfig(own, it, s.effort, speed = SessionSpeed.current(s)).clean() },
             pending = ps?.let { PanelConfig(it.launcher, it.model?.takeIf(String::isNotEmpty) ?: defaultModel(listFor(it.launcher).list?.models.orEmpty())?.id.orEmpty(), it.effort).clean() },
             // the models that switch at once: the session's own launcher's
             recommended = if (modelSwitch) listOf(own) else emptyList(),
@@ -248,12 +280,13 @@ object AgentModelPanel {
         val models = listFor(own)?.models.orEmpty()
         val row = models.firstOrNull { it.id == config.model }
         val current = currentModelRow(models, s.model)
-        val same = if (row != null) row == current || ModelPanel.isCurrentModel(row.id, row.resolved, s.model) else config.model == s.model
+        val same = if (row != null) row == current || ModelPanel.isCurrentModel(row.id, row.resolved, s.model, row.aliases) else config.model == s.model
         if (!same && (!canSwitchModel(s) || (row == null && ModelPanel.typedModelId(config.model) == null))) return null
         return buildList {
             if (s.pendingSwitch?.launcher?.let { it.isNotEmpty() && it != own } == true) add(ModeStep.Launcher(own, own))
             if (!same) add(ModeStep.Model(config.model))
             config.effort?.takeIf { it != s.effort }?.let { add(ModeStep.Effort(it)) }
+            if (same) SessionSpeed.step(s, config.effectiveSpeed)?.let { add(it) }
         }
     }
 
@@ -278,7 +311,7 @@ object AgentModelPanel {
     fun pill(s: Session, own: ModelList, launchers: List<AgentLauncher>?): PillView {
         val row = currentModelRow(own.list?.models.orEmpty(), s.model)
         val model = row?.label ?: s.model?.takeIf(String::isNotEmpty)?.let(::modelLabel)
-        return PillView(PillSetup(engine(s), providerName(launcher(s), launchers.orEmpty()), model, s.effort?.takeIf(String::isNotEmpty)),
+        return PillView(PillSetup(engine(s), providerName(launcher(s), launchers.orEmpty()), model, s.effort?.takeIf(String::isNotEmpty), SessionSpeed.badge(s)),
             loading = !own.read && own.loading && model == null, failed = !own.read && own.error != null && model == null)
     }
 
@@ -289,7 +322,7 @@ object AgentModelPanel {
     fun pendingPill(s: Session, listFor: (String) -> ModelList, launchers: List<AgentLauncher>?, defaultModelName: String): PillSetup? {
         val ps = s.pendingSwitch?.takeIf { it.launcher.isNotEmpty() && it.launcher != launcher(s) } ?: return null
         val models = listFor(ps.launcher).list?.models.orEmpty()
-        val row = if (!ps.model.isNullOrEmpty()) models.firstOrNull { it.id == ps.model } else defaultModel(models)
+        val row = currentModelRow(models, ps.model)
         val engine = ps.agent?.takeIf(String::isNotEmpty)?.let(::engineId) ?: engine(s)
         val model = row?.label ?: ps.model?.takeIf(String::isNotEmpty)?.let(::modelLabel) ?: defaultModelName
         val effort = ps.effort?.takeIf(String::isNotEmpty) ?: if (engine != engine(s)) row?.defaultEffort else s.effort

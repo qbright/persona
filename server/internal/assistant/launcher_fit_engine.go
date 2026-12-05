@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -44,6 +45,7 @@ func (s *Service) fitEngineLauncher(ctx context.Context, m Device, host string, 
 	if !known || !hostRuntime {
 		return "", startAgent{}, nil, false
 	}
+	list = s.launchersWithinScope(ctx, m.ID, list)
 	discovered := make([]ConfiguredLauncher, 0, len(list))
 	for _, l := range list {
 		discovered = append(discovered, ConfiguredLauncher{Launcher: l})
@@ -69,6 +71,11 @@ func (s *Service) fitEngineLauncher(ctx context.Context, m Device, host string, 
 	if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == name }) {
 		return "", agentOf(name), nil, true
 	}
+	if params["require_launcher"] == true {
+		return "", startAgent{}, i18n.Err("apierr-apierr.launcher_missing", i18n.Args{
+			"machine": firstNonEmpty(m.Name, m.ID), "launcher": name,
+		}), true
+	}
 	engine := proto.EngineNames[host]
 	kind := s.launcherKindOn(ctx, m.ID, name)
 	to := sameKindLauncher(list, host, kind)
@@ -86,7 +93,7 @@ func (s *Service) fitEngineLauncher(ctx context.Context, m Device, host string, 
 	}
 	model, _ := params["model"].(string)
 	effort, _ := params["effort"].(string)
-	for _, k := range []string{"model", "effort", "model_fingerprint"} {
+	for _, k := range []string{"model", "effort", "model_fingerprint", "proc_fingerprint"} {
 		delete(params, k)
 	}
 	params["launcher"] = to
@@ -132,7 +139,7 @@ func ranLauncher(asked string, in *proto.StartInstead, ran proto.Session) string
 // launchersHereOn is launchersHere for a new Agent's start in host (machineLaunchersOn), and whether the node answered
 // that every start there goes to an engine runtime that runs only its own launchers.
 func (s *Service) launchersHereOn(ctx context.Context, machine, host string) (list []proto.Launcher, hostRuntime, known bool) {
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	cctx, cancel := launcherlist.WithBudget(ctx, 10*time.Second, launcherSyncTimeout)
 	defer cancel()
 	list, hostRuntime, _, err := s.machineLaunchersOn(cctx, machine, host)
 	if err != nil || !slices.ContainsFunc(list, func(l proto.Launcher) bool {
@@ -165,7 +172,7 @@ func (s *Service) launcherKindOn(ctx context.Context, machine, name string) stri
 		return a
 	}
 	switch name {
-	case "codex", "traex", "omp":
+	case "codex", "traex", "omp", "agy":
 		return name
 	}
 	return "claude"

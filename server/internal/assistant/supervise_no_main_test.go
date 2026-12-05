@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -35,17 +37,6 @@ func noMainLog(s *Service) func(part string) int {
 	}
 }
 
-// supervisionTo are the supervision messages sent into conversation id that carry signal kind.
-func supervisionTo(f *fakeHub, id, kind string) []string {
-	var out []string
-	for _, n := range f.noticesTo(id) {
-		if strings.Contains(n, "📋 督办") && strings.Contains(n, "signal="+kind) {
-			out = append(out, n)
-		}
-	}
-	return out
-}
-
 // With no main conversation set, a task a side conversation dispatched with task_plan whose start fails (here at its
 // workspace) is told to that conversation within the normal digest delay, instead of waiting for a main conversation
 // that may never come (#10126). Nothing waits, so the log never says anything waits.
@@ -68,8 +59,8 @@ func TestFailedStartWithoutAMainConversationGoesToTheDispatchingConversation(t *
 	}
 	waitFor(t, "the failed start", func() bool { return onlyTodo(s).StartError != "" })
 	todo := onlyTodo(s)
-	if v := todo.Supervision; v != nil || todo.Origin != "side1" {
-		t.Fatalf("dispatch origin must not become the acceptance authority: ledger = %+v (origin %q)", v, todo.Origin)
+	if v := todo.Supervision; v == nil || v.Supervisor != "side1" || todo.Origin != "side1" {
+		t.Fatalf("live side dispatcher should own its task even without main: ledger = %+v (origin %q)", v, todo.Origin)
 	}
 
 	waitFor(t, "the failed start told to the dispatching conversation", func() bool { return len(supervisionTo(f, "side1", sigFailed)) == 1 })

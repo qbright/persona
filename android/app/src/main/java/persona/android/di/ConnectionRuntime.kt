@@ -113,6 +113,7 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     /** The desktop apps (the Mac app) signed in to the selected group's hub now. */
     val desktops: StateFlow<List<HubDesktop>> = groupDesktops.selected
     override val lastHello: Hello? get() = selected.value?.hello?.value
+    override val latestCountsViews get() = selected.value?.connectionOrNull?.latestCountsViews.orEmpty()
     private var started = false
     @Volatile private var startup: Job? = null
     /** Live cadence: the app is in front, or the floating capsule is usable on an unlocked screen. */
@@ -234,6 +235,9 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         override suspend fun retry(clientMessageId: String) = gate.withLock {
             owner(clientMessageId)?.messages?.retry(clientMessageId) ?: false
         }
+        override suspend fun retryRefused(session: SessionKey, code: String) = gate.withLock {
+            groupOf(session.machineId)?.data?.messages?.retryRefused(GroupKeys.rawKey(session), code) ?: 0
+        }
         override suspend fun confirm(clientMessageId: String, delivered: Boolean) = gate.withLock {
             owner(clientMessageId)?.messages?.confirm(clientMessageId, delivered) ?: false
         }
@@ -287,13 +291,15 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         paired.value = false
         app.showHub(null)
         mutableState.value = ConnectionState.Revoked
-        scope.launch { runCatching { dataStore.publish(null) } }
+        scope.launch { val _ = runCatching { dataStore.publish(null) } }
     }
 
     /** Opens every group the registry lists (the first read migrates a single pairing); false when there is none. */
     private suspend fun restoreLocked(): Boolean {
         val document = dataStore.registry()
         dataStore.sweep()
+        val activeScopes = document.groups.flatMap { group -> group.hubs.map { it.pairing.path } + group.storage.path }.toSet()
+        val _ = runCatching { persona.feature.chat.PersistentContinuationReceiptStore.of(app).retainScopes(activeScopes) }
         applyLocked(document)
         return document.groups.isNotEmpty()
     }
@@ -351,6 +357,7 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         ways.retain(emptySet())
         pairedTunnels.value = emptyMap()
         dataStore.eraseAll()
+        val _ = runCatching { persona.feature.chat.PersistentContinuationReceiptStore.of(app).clearScope(null) }
         registry.value = GroupsDocument()
         dataStore.publish(null)
         app.pairings.clear()
@@ -383,8 +390,25 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
 
     /** Revokes this device's credential on one hub (#5538): the hub then drops its pushes and Live Activities. */
     private suspend fun revokeOnHubLocked(group: GroupRuntime?) {
-        val deviceId = group?.data?.credentials?.deviceId?.takeIf { it.isNotBlank() } ?: return
-        revokeCredential(group.connection, deviceId)
+        val credentials = group?.data?.credentials ?: return
+        val deviceId = credentials.deviceId?.takeIf { it.isNotBlank() } ?: return
+        if (revokeCredential(group.connection, deviceId)) {
+            val _ = runCatching { dataStore.forgetUnrevokedDeviceId(credentials.hubId) }
+        } else {
+            val _ = runCatching { dataStore.rememberUnrevokedDeviceId(credentials.hubId, deviceId) }
+        }
+    }
+
+    /** Previous credential ID this phone held on [hubId] (still paired or remembered after an offline sign-out). */
+    suspend fun previousDeviceId(hubId: String): String? = gate.withLock {
+        mutableGroups.value.firstNotNullOfOrNull { group ->
+            group.data?.credentials?.takeIf { it.hubId == hubId }?.deviceId?.takeIf(String::isNotBlank)
+        } ?: runCatching { dataStore.unrevokedDeviceId(hubId) }.getOrNull()
+    }
+
+    /** Clears the remembered unrevoked credential ID for [hubId] after pairing has given the hub its chance to replace it. */
+    suspend fun forgetUnrevokedDeviceId(hubId: String) {
+        val _ = runCatching { dataStore.forgetUnrevokedDeviceId(hubId) }
     }
 
     /**
@@ -411,6 +435,9 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         }
         if (erase.isNotEmpty()) {
             mutableGroups.value = kept
+            val _ = runCatching {
+                persona.feature.chat.PersistentContinuationReceiptStore.of(app).clearScopes(erase.map { it.scope.path })
+            }
             try { dataStore.erase(erase) } catch (_: Exception) { Log.w("ConnectionRuntime", "Erasure deferred until restart") }
         }
         val pairedHubs = document.groups.flatMap { group -> group.hubs.map { it.hubId } }.toSet()
@@ -453,6 +480,9 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
                 if (!unsent.isEmpty) target.adopt(unsent)
                 val change = dataStore.change { it.completeMove(move.storage) }
                 registry.value = change.document
+                val _ = runCatching {
+                    persona.feature.chat.PersistentContinuationReceiptStore.of(app).clearScopes(change.erase.map { it.scope.path })
+                }
                 dataStore.erase(change.erase)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { Log.w("ConnectionRuntime", "Cannot move a merged group's messages yet; kept for a retry") }
@@ -746,6 +776,10 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
     }
 
     override fun send(message: JsonObject): Boolean = selected.value?.connectionOrNull?.send(message) ?: false
+
+    override fun acknowledgeNotify(deliveryId: String): Boolean = acknowledgeGroupNotify(deliveryId) { namespace ->
+        groups.value.firstOrNull { it.namespace == namespace }?.connectionOrNull
+    }
 
     override fun onStart(owner: LifecycleOwner) {
         appForeground = true

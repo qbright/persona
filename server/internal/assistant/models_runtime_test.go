@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_models
+
 package assistant
 
 import (
@@ -8,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -15,24 +18,6 @@ import (
 // Every assistant conversation runs on Claude Code's CLI (#9799). The main chat's "runtime" an older hub stored or an
 // older app sends ("cli", "agentsdk") is read and accepted as the CLI: it reaches neither the apps, the node, nor the
 // next write.
-
-// rawSetting is key's value as the store holds it.
-func rawSetting(t *testing.T, s *Service, key string) string {
-	t.Helper()
-	var raw json.RawMessage
-	if _, err := s.store().Setting(context.Background(), key, &raw); err != nil {
-		t.Fatal(err)
-	}
-	return string(raw)
-}
-
-// putRawSetting stores raw under key, as an older hub wrote it.
-func putRawSetting(t *testing.T, s *Service, key, raw string) {
-	t.Helper()
-	if err := s.store().PutSetting(context.Background(), key, json.RawMessage(raw)); err != nil {
-		t.Fatal(err)
-	}
-}
 
 // GET offers no runtime: no purpose has runtimes, and none lists runtime among its fields.
 func TestModelConfigOffersNoRuntime(t *testing.T) {
@@ -178,7 +163,7 @@ func TestModelProfilesIgnoreARuntime(t *testing.T) {
 	putRawSetting(t, s, modelProfilesKey, `{"revision":1,"profiles":[{"id":"selected","name":"Selected",`+
 		`"purposes":{"assistant":{"model":"test-other","runtime":"agentsdk"}},"updated_at":"2026-01-01T00:00:00Z"}]}`)
 	v := profilesOf(t, s)
-	if len(v.Profiles) != 1 || v.Profiles[0].Purposes["assistant"] != (ModelBinding{Model: "test-other"}) ||
+	if len(v.Profiles) != 1 || v.Profiles[0].Purposes["assistant"] != (ModelBinding{Provider: "launcher.claude", Model: "test-other"}) ||
 		!slices.Equal(v.Profiles[0].Changes, []string{"assistant"}) {
 		t.Fatalf("view: %+v", v)
 	}
@@ -190,7 +175,7 @@ func TestModelProfilesIgnoreARuntime(t *testing.T) {
 			t.Fatalf("%s after the switch: %s", key, raw)
 		}
 	}
-	if r := modelRecordOf(t, s, "assistant"); r.Binding != (ModelBinding{Model: "test-other"}) {
+	if r := modelRecordOf(t, s, "assistant"); r.Binding != (ModelBinding{Provider: "launcher.claude", Model: "test-other"}) {
 		t.Fatalf("switched to %+v", r)
 	}
 	if _, err := s.rollbackModelProfile(ctx, ProfileActor{Kind: "hub"}); err != nil {
@@ -247,5 +232,45 @@ func TestModelMessagesAPIProviderRunsAsLauncher(t *testing.T) {
 	ids := detail.Purpose.ProviderIDs
 	if !slices.Contains(ids, "launcher.gw") || !slices.Contains(ids, "launcher.gw2") || slices.Contains(ids, "launcher.resp") || slices.Contains(ids, "launcher.chat") {
 		t.Fatalf("assistant providers: %v", ids)
+	}
+}
+
+// proc_fingerprint is the process key's part from the hub (docs/assistant/execution-spec.md, "Switch levels"): the
+// same for another model or effort and for a change of the launcher's models alone, another for its settings.
+func TestProcFingerprintLeavesTheTurnAndTheModelList(t *testing.T) {
+	s, _, _ := modelService(t)
+	ctx := context.Background()
+	fingerprints := func(binding string) (string, string) {
+		t.Helper()
+		putRawSetting(t, s, modelRecordKey("assistant"), `{"revision":1,"binding":`+binding+`}`)
+		params := map[string]any{}
+		if err := s.applyModel(ctx, "assistant", params); err != nil {
+			t.Fatal(err)
+		}
+		model, _ := params["model_fingerprint"].(string)
+		proc, _ := params["proc_fingerprint"].(string)
+		return model, proc
+	}
+	gw := storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1",
+		Models: []proto.ProviderModel{{ID: "m1"}, {ID: "m2"}}}, Updated: time.Unix(1, 0)}
+	putLaunchers(t, s, gw)
+	model, proc := fingerprints(`{"provider":"launcher.gw","model":"m1","effort":"high"}`)
+	if proc == "" || proc == model {
+		t.Fatalf("proc_fingerprint %q next to model_fingerprint %q", proc, model)
+	}
+	if other, p := fingerprints(`{"provider":"launcher.gw","model":"m2","effort":"low"}`); other == model || p != proc {
+		t.Fatal("another model or effort: model_fingerprint must change and proc_fingerprint must not")
+	}
+	more := gw
+	more.Models, more.Updated = append(more.Models, proto.ProviderModel{ID: "m3"}), time.Unix(2, 0)
+	putLaunchers(t, s, more)
+	if _, p := fingerprints(`{"provider":"launcher.gw","model":"m1","effort":"high"}`); p != proc {
+		t.Fatal("a model added to the launcher's list moved proc_fingerprint")
+	}
+	moved := gw
+	moved.BaseURL = "https://gw2.example"
+	putLaunchers(t, s, moved)
+	if _, p := fingerprints(`{"provider":"launcher.gw","model":"m1","effort":"high"}`); p == proc {
+		t.Fatal("another base URL kept proc_fingerprint")
 	}
 }

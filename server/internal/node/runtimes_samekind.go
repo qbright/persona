@@ -61,6 +61,17 @@ func (n *Node) runtimeOfIn(ctx context.Context, name string) *runtimeConn {
 	return n.runtimeOf(name)
 }
 
+// agyRuntimeConnected: a start naming host agy has a companion to go to (runtimeOfIn's), a connected agy runtime.
+func (n *Node) agyRuntimeConnected() bool {
+	runtimes := n.runtimes
+	if runtimes == nil {
+		return false
+	}
+	runtimes.mu.Lock()
+	defer runtimes.mu.Unlock()
+	return runtimes.byRuntime(agyAgent) != nil
+}
+
 // startRuntimeIn is startRuntime for a start in ctx: the start host's exclusive engine runtime for a name it offers,
 // else what a terminal host's start would go to.
 func (n *Node) startRuntimeIn(ctx context.Context, name string) (*runtimeConn, string) {
@@ -73,7 +84,10 @@ func (n *Node) startRuntimeIn(ctx context.Context, name string) (*runtimeConn, s
 }
 
 // usesAgyPane keeps explicitly targeted herdr starts in their pane. With herdr as the default, a
-// discovered agy CLI also takes precedence over the companion for Agent starts and model discovery.
+// discovered agy CLI also takes precedence over the builtin companion for Agent starts and model
+// discovery, while a launcher owned exclusively by another connected runtime (e.g. a separate
+// desktop companion advertising its own launcher name) stays on that runtime unless the caller
+// explicitly targeted a terminal host or a matching shell/PATH launcher exists.
 func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
 	kind := n.startKind(ctx)
 	if assistantLauncherPurpose(ctx) || (kind != proto.EngineHerdr && kind != proto.EngineHerdrCore) ||
@@ -87,8 +101,14 @@ func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
 	if err != nil {
 		return false
 	}
+	if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == name }) {
+		return true
+	}
+	if h := n.runtimeOf(name); h != nil && h.id() != agyAgent {
+		return false
+	}
 	return slices.ContainsFunc(list, func(l proto.Launcher) bool {
-		return l.Name == name || (l.Name == agyAgent && l.Agent == agyAgent)
+		return l.Name == agyAgent && l.Agent == agyAgent
 	})
 }
 

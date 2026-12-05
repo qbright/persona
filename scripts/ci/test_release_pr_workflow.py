@@ -10,6 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 PR = ROOT / ".github/workflows/release-pr.yml"
+IOS_RELEASE = ROOT / ".github/workflows/ios-release.yml"
 PUBLISH = ROOT / ".github/workflows/release-publish.yml"
 SCHEDULE = ROOT / ".github/workflows/release-schedule.yml"
 
@@ -17,6 +18,7 @@ SCHEDULE = ROOT / ".github/workflows/release-schedule.yml"
 class ReleaseWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.pr = yaml.load(PR.read_text(), Loader=yaml.BaseLoader)
+        self.ios_release = yaml.load(IOS_RELEASE.read_text(), Loader=yaml.BaseLoader)
         self.publish = yaml.load(PUBLISH.read_text(), Loader=yaml.BaseLoader)
 
     def test_only_explicit_admin_same_repository_release_prs_run(self):
@@ -27,7 +29,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", text)
         self.assertIn("github.event.pull_request.user.login == 'chyroc'", text)
         self.assertIn("github.event.pull_request.merge_commit_sha", text)
-        self.assertEqual(self.pr["permissions"], {"contents": "read", "checks": "write"})
+        self.assertEqual(self.pr["permissions"], {"actions": "read", "contents": "read", "checks": "write"})
 
     def test_all_platforms_feed_the_one_verified_plan(self):
         jobs = self.pr["jobs"]
@@ -135,14 +137,39 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]["android"]["with"]["commit"], "${{ github.sha }}")
         self.assertIn("ref: ${{ inputs.commit || github.sha }}", workflow)
         self.assertIn("lane: [lint-build-test-0, test-1]", workflow)
-        self.assertIn("android-source-receipt-${{ inputs.commit || github.sha }}-${{ matrix.lane }}", workflow)
+        self.assertIn("android-source-receipt-${{ inputs.commit || github.sha }}-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}", workflow)
         self.assertIn("JOB_STATUS: ${{ job.status }}", workflow)
+        self.assertIn("scripts/ci/android_result.py bind", workflow)
+        self.assertIn("scripts/ci/android_result.py verify", workflow)
         self.assertIn("uses: ./.github/workflows/android-test.yml", release)
         self.assertIn("commit: ${{ needs.plan.outputs.commit }}", release)
-        self.assertIn("pattern: android-source-receipt-${{ needs.plan.outputs.commit }}-*", release)
+        self.assertIn("name: android-source-result-${{ needs.plan.outputs.commit }}-${{ github.run_id }}-${{ github.run_attempt }}", release)
         self.assertIn("--release-only", release)
         self.assertIn("Android test evidence belongs to another commit", release)
+        self.assertIn("Android test evidence belongs to another workflow run", release)
+        self.assertIn("Android test evidence belongs to another workflow attempt", release)
         self.assertEqual(self.pr["jobs"]["android"]["needs"], ["plan", "android-tests"])
+
+    def test_apple_export_keychain_is_visible_to_xcode(self):
+        steps = self.pr["jobs"]["apple"]["steps"]
+        install = next(step for step in steps if step.get("name") == "Install the Apple Distribution identity and provisioning profiles")
+        script = install["run"]
+        # Importing into a temporary file and finding the identity there is not enough: xcodebuild searches the
+        # default keychain domain. Add the temporary keychain without discarding the user's existing search list.
+        self.assertIn('subprocess.check_output(["security", "list-keychains", "-d", "user"], text=True).splitlines()', script)
+        self.assertIn('subprocess.run(["security", "list-keychains", "-d", "user", "-s", sys.argv[1], *paths], check=True)', script)
+        self.assertIn('security list-keychains -d user | grep -F "$PERSONA_SIGNING_KEYCHAIN"', script)
+        self.assertNotIn('security list-keychains -d user -s "$PERSONA_SIGNING_KEYCHAIN" $existing', script)
+
+    def test_apple_archive_stages_exact_source_and_resolved_input(self):
+        text = PR.read_text()
+        for required in ('scripts/ci/apple_release_source.py', '--source "$GITHUB_WORKSPACE"',
+                         '--destination "$RUNNER_TEMP/apple-release-source"', '--meta "$meta"',
+                         'PERSONA_RELEASE_SOURCE'):
+            self.assertIn(required, text)
+        release = (ROOT / 'scripts/release/release.sh').read_text()
+        self.assertIn('cd "$PERSONA_RELEASE_SOURCE"', release)
+        self.assertLess(release.index('cd "$PERSONA_RELEASE_SOURCE"'), release.index('python3 scripts/persona_config.py xcconfig'))
 
     def test_windows_requires_native_execution_and_authenticode(self):
         text = PR.read_text()
@@ -229,7 +256,16 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("missing RELEASE_PR_TOKEN", text)
         self.assertIn("git diff --cached --quiet", text)
         schedule = yaml.load(text, Loader=yaml.BaseLoader)
+        self.assertEqual(schedule["concurrency"]["group"], "release-schedule-${{ inputs.channel || 'automatic' }}")
+        self.assertEqual(schedule["concurrency"]["cancel-in-progress"], "${{ github.event_name == 'schedule' }}")
         self.assertEqual(schedule["jobs"]["plan"]["needs"], "channel")
+        self.assertIn("release_candidate.py", text)
+        select = next(step for step in schedule["jobs"]["plan"]["steps"]
+                      if step.get("id") == "select")["run"]
+        self.assertLess(select.index("release_candidate.py"), select.index("git fetch --no-tags origin main"))
+        self.assertIn("An open release PR already owns this channel", select)
+        self.assertNotIn("gh pr close", text)
+        self.assertNotIn("gh pr edit", text)
         for step in schedule["jobs"]["plan"]["steps"]:
             if "env" in step and "CHANNEL" in step["env"]:
                 self.assertEqual(step["env"]["CHANNEL"], "${{ needs.channel.outputs.name }}")
@@ -251,7 +287,21 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("--reserved", text)
         self.assertLess(text.index('refs/heads/release/*'), text.index('schedule-version'))
         self.assertIn('releases/latest', text)
-        self.assertIn(r'select(.head.ref == \$branch)', text)
+        self.assertIn('pulls?state=open&base=main&per_page=100" --paginate > release-open-prs.json', text)
+        self.assertIn('pulls?state=open&base=main&per_page=100" --paginate > release-open-prs-current.json', text)
+        self.assertIn('cp scripts/operations/release_candidate.py scripts/operations/release_pr.py "$RUNNER_TEMP/release-ops/"', text)
+        self.assertLess(
+            select.index('git switch --detach FETCH_HEAD'),
+            select.index('cp scripts/operations/release_candidate.py scripts/operations/release_pr.py "$RUNNER_TEMP/release-ops/"'),
+        )
+        self.assertLess(
+            select.index('cp scripts/operations/release_candidate.py scripts/operations/release_pr.py "$RUNNER_TEMP/release-ops/"'),
+            select.index('git switch --detach "$green_commit"'),
+        )
+        self.assertIn('"$RUNNER_TEMP/release-ops/release_candidate.py" --repository "$REPOSITORY" --channel "$CHANNEL" --pulls release-open-prs-current.json', text)
+        self.assertIn('"$RUNNER_TEMP/release-ops/release_candidate.py" --repository "$REPOSITORY" --branch "$branch" --pulls release-open-prs-current.json', text)
+        self.assertNotIn('scripts/operations/release_candidate.py --repository "$REPOSITORY" --branch', text)
+        self.assertNotIn("--jq --arg", text)
         self.assertNotIn("--force", text)
         self.assertNotIn('refs/tags/$TAG', text)
         self.assertNotIn("gh release create", text)
@@ -348,6 +398,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('releases/latest/download', (ROOT / 'scripts/operations/ci_release_config.py').read_text())
         self.assertIn('targetCommitish', publish)
         self.assertLess(publish.index('for name in VERSION SHA256SUMS android.json latest.json'), publish.index('Independently download every uploaded artifact'))
+        self.assertLess(publish.index('latest.json|SHA256SUMS|VERSION|android.json|appcast.xml|appcast-beta.xml'), publish.index('for name in appcast.xml appcast-beta.xml'))
+        self.assertLess(publish.index('for name in appcast.xml appcast-beta.xml'), publish.index('Independently download every uploaded artifact'))
         self.assertLess(publish.index('Wait for the tag-triggered container and Release workflow'), publish.index('Upload verified downloads'))
         self.assertIn('github.event.workflow_run.actor.login', publish)
         self.assertIn('PERSONA_APPLE_DISTRIBUTION_P12_BASE64', pr)
@@ -360,6 +412,151 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('release-publish owns its exact artifacts', text)
         self.assertIn('for name in VERSION SHA256SUMS android.json latest.json', PUBLISH.read_text())
 
+    def test_darwin_sign_gate_checks_only_secret_presence_and_skips_gracefully(self):
+        required_secrets = (
+            "MAC_CSC_LINK",
+            "MAC_CSC_KEY_PASSWORD",
+            "APPLE_API_KEY",
+            "APPLE_API_KEY_ID",
+            "APPLE_API_ISSUER",
+        )
+        gate_job = self.publish["jobs"]["darwin-sign-gate"]
+        self.assertEqual(gate_job["needs"], ["source", "authorize"])
+        self.assertEqual(gate_job["runs-on"], "ubuntu-latest")
+        self.assertEqual(gate_job["timeout-minutes"], "5")
+        self.assertEqual(gate_job["environment"], "persona-desktop-release")
+        self.assertEqual(gate_job["outputs"], {"enabled": "${{ steps.gate.outputs.enabled }}"})
+        self.assertEqual(len(gate_job["steps"]), 1)
+
+        gate_step = gate_job["steps"][0]
+        self.assertEqual(gate_step["id"], "gate")
+        self.assertEqual(
+            gate_step["env"],
+            {f"HAS_{name}": f"${{{{ secrets.{name} != '' }}}}" for name in required_secrets},
+        )
+        gate_yaml = PUBLISH.read_text().split("\n  darwin-sign-gate:\n", 1)[1].split("\n  darwin-sign:\n", 1)[0]
+        for line in gate_yaml.splitlines():
+            if "secrets." in line:
+                self.assertRegex(line, r"^\s+HAS_[A-Z_]+: \$\{\{ secrets\.[A-Z_]+ != '' \}\}$")
+
+        def run_gate(present_flags):
+            with tempfile.TemporaryDirectory() as directory:
+                output = Path(directory, "github-output")
+                summary = Path(directory, "github-summary")
+                env = {
+                    "PATH": os.environ["PATH"],
+                    "GITHUB_OUTPUT": str(output),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                    **present_flags,
+                }
+                result = subprocess.run(
+                    ["bash", "-c", gate_step["run"]],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                return outputs, result.stdout, summary.read_text()
+
+        outputs, stdout, summary = run_gate({f"HAS_{name}": "true" for name in required_secrets})
+        enabled_msg = "Darwin CLI signing enabled: persona-desktop-release credentials configured."
+        self.assertEqual(outputs, {"enabled": "true"})
+        self.assertIn(f"::notice title=Darwin CLI signing::{enabled_msg}", stdout)
+        self.assertIn(enabled_msg, summary)
+
+        for label, flags in (
+            ("all-false", {f"HAS_{name}": "false" for name in required_secrets}),
+            ("all-unset", {}),
+        ):
+            with self.subTest(case=label):
+                outputs, stdout, summary = run_gate(flags)
+                skipped_all = (
+                    "Darwin CLI signing skipped: Environment secrets not configured: "
+                    + " ".join(required_secrets)
+                    + "."
+                )
+                self.assertEqual(outputs, {"enabled": "false"})
+                self.assertIn(f"::notice title=Darwin CLI signing::{skipped_all}", stdout)
+                self.assertIn(skipped_all, summary)
+
+        for absent in required_secrets:
+            with self.subTest(absent=absent):
+                flags = {
+                    f"HAS_{name}": ("false" if name == absent else "true")
+                    for name in required_secrets
+                }
+                outputs, stdout, summary = run_gate(flags)
+                skipped_one = f"Darwin CLI signing skipped: Environment secrets not configured: {absent}."
+                self.assertEqual(outputs, {"enabled": "false"})
+                self.assertIn(f"::notice title=Darwin CLI signing::{skipped_one}", stdout)
+                self.assertIn(skipped_one, summary)
+
+    def test_formal_release_pr_signs_darwin_clis_in_protected_darwin_sign_job(self):
+        pr_cli_web = self.pr["jobs"]["cli-web"]
+        self.assertNotIn("environment", pr_cli_web)
+        self.assertNotIn("secrets.", str(pr_cli_web))
+
+        darwin_sign = self.publish["jobs"]["darwin-sign"]
+        self.assertEqual(darwin_sign["needs"], ["source", "authorize", "darwin-sign-gate"])
+        self.assertEqual(darwin_sign["if"], "needs.darwin-sign-gate.outputs.enabled == 'true'")
+        self.assertEqual(darwin_sign["environment"], "persona-desktop-release")
+        self.assertEqual(darwin_sign["runs-on"], "macos-latest")
+
+        steps = darwin_sign["steps"]
+        install = next(step for step in steps if "security import" in step.get("run", ""))
+        sign = next(step for step in steps if "sign_darwin_cli.py" in step.get("run", ""))
+        rebind = next(step for step in steps if "rebind-signed-darwin" in step.get("run", ""))
+        cleanup = next(step for step in steps if step.get("name") == "Clean up temporary signing keychain")
+        upload = next(step for step in steps if step.get("uses") == "actions/upload-artifact@v4")
+
+        self.assertEqual(install["env"]["MAC_CSC_LINK"], "${{ secrets.MAC_CSC_LINK }}")
+        self.assertEqual(install["env"]["MAC_CSC_KEY_PASSWORD"], "${{ secrets.MAC_CSC_KEY_PASSWORD }}")
+        for step in steps:
+            if step is not install:
+                self.assertNotIn("secrets.MAC_CSC_", str(step))
+        self.assertEqual(sign["env"]["APPLE_API_KEY"], "${{ secrets.APPLE_API_KEY }}")
+        self.assertEqual(sign["env"]["APPLE_API_KEY_ID"], "${{ secrets.APPLE_API_KEY_ID }}")
+        self.assertEqual(sign["env"]["APPLE_API_ISSUER"], "${{ secrets.APPLE_API_ISSUER }}")
+        self.assertIn("--notarize", sign["run"])
+        self.assertEqual(cleanup["if"], "always()")
+        self.assertIn("release manifest", rebind["run"])
+        self.assertIn("release verify", rebind["run"])
+        self.assertIn("rebind-signed-darwin", rebind["run"])
+        self.assertTrue(upload["with"]["name"].startswith("release-pr-signed-"))
+        self.assertLess(steps.index(install), steps.index(sign))
+        self.assertLess(steps.index(sign), steps.index(rebind))
+        self.assertLess(steps.index(rebind), steps.index(upload))
+
+        cli_web = self.publish["jobs"]["cli-web"]
+        self.assertEqual(cli_web["needs"], ["source", "authorize", "darwin-sign-gate", "darwin-sign"])
+        self.assertIn("!cancelled()", cli_web["if"])
+        self.assertNotIn("always()", cli_web["if"])
+        self.assertIn("needs.authorize.result == 'success'", cli_web["if"])
+        self.assertIn("needs.darwin-sign-gate.result == 'success'", cli_web["if"])
+        self.assertIn(
+            "(needs.darwin-sign.result == 'success' || (needs.darwin-sign.result == 'skipped' && needs.darwin-sign-gate.outputs.enabled == 'false'))",
+            cli_web["if"],
+        )
+        downloads = [step for step in cli_web["steps"] if step.get("uses") == "actions/download-artifact@v4"]
+        self.assertEqual(len(downloads), 2)
+        self.assertEqual(downloads[0]["if"], "needs.darwin-sign-gate.outputs.enabled == 'true'")
+        self.assertTrue(downloads[0]["with"]["name"].startswith("release-pr-signed-"))
+        self.assertEqual(downloads[0]["with"]["path"], "release")
+        self.assertEqual(downloads[1]["if"], "needs.darwin-sign-gate.outputs.enabled != 'true'")
+        self.assertTrue(downloads[1]["with"]["name"].startswith("release-pr-verified-"))
+        self.assertEqual(downloads[1]["with"]["path"], "release")
+
+        verify_step = next(step for step in cli_web["steps"] if "verify-artifacts" in step.get("run", ""))
+        self.assertEqual(verify_step["env"]["DARWIN_SIGN_ENABLED"], "${{ needs.darwin-sign-gate.outputs.enabled }}")
+        self.assertIn(
+            "if os.environ.get('DARWIN_SIGN_ENABLED') == 'true':\n    assert plan.get('darwin_cli_signed') is True",
+            verify_step["run"],
+        )
+        self.assertIn("hashlib.sha256((Path('release/downloads')/name).read_bytes()).hexdigest()==by_name[name]", verify_step["run"])
+
     def test_stable_latest_promotion_follows_independent_artifact_verification(self):
         text = PUBLISH.read_text()
         self.assertLess(text.index('Independently download every uploaded artifact'), text.index('stable_release.py'))
@@ -369,8 +566,138 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(stable['if'], "needs.authorize.outputs.channel == 'release'")
         self.assertIn('--manifest release/downloads/latest.json', stable['run'])
 
+    def test_schedule_pins_newest_full_green_ci_commit_and_keeps_merge_vs_target_distinct(self):
+        schedule_text = SCHEDULE.read_text()
+        schedule = yaml.load(schedule_text, Loader=yaml.BaseLoader)
+        self.assertEqual(schedule["permissions"]["actions"], "read")
+        select = next(step for step in schedule["jobs"]["plan"]["steps"]
+                      if step.get("id") == "select")
+        self.assertEqual(select["env"]["ACTIONS_TOKEN"], "${{ secrets.GITHUB_TOKEN }}")
+        self.assertIn("scripts/operations/select_green_commit.py", select["run"])
+        self.assertIn('GH_TOKEN="$ACTIONS_TOKEN" python3 scripts/operations/select_green_commit.py', select["run"])
+        self.assertIn('git switch --detach "$green_commit"', select["run"])
+        self.assertLess(select["run"].index("select_green_commit.py"), select["run"].index('git switch --detach "$green_commit"'))
+        self.assertLess(select["run"].index('git switch --detach "$green_commit"'), select["run"].index('\ncommit="$(git rev-parse HEAD)"'))
+        self.assertIn("No newer full green CI commit found on main", select["run"])
+        self.assertIn("'ci_run_id':int(os.environ['CI_RUN_ID'])", schedule_text)
+
+        pr_text = PR.read_text()
+        self.assertEqual(self.pr["jobs"]["plan"]["outputs"]["merge_commit"], "${{ steps.plan.outputs.merge_commit }}")
+        self.assertIn("resolve-target --dir .github/release-prs", pr_text)
+        merge_check = next(step for step in self.pr["jobs"]["plan"]["steps"]
+                           if step.get("id") == "merge-check")
+        self.assertEqual(merge_check["env"]["COMMIT"], "${{ steps.plan.outputs.merge_commit }}")
+        self.assertIn('--merge-commit "$MERGE_COMMIT"', pr_text)
+        self.assertIn("--merge-commit '${{ needs.plan.outputs.merge_commit }}'", pr_text)
+
+        publish_text = PUBLISH.read_text()
+        self.assertEqual(self.publish["jobs"]["authorize"]["outputs"]["merge_commit"], "${{ steps.source.outputs.merge_commit }}")
+        self.assertIn("resolve-target --dir .github/release-prs", publish_text)
+        self.assertIn('verify-merged-pr --pr-json release/merged-pr.json --commit "$MERGE_COMMIT"', publish_text)
+        self.assertIn('git merge-base --is-ancestor "$MERGE_COMMIT" FETCH_HEAD', publish_text)
+        self.assertIn('git merge-base --is-ancestor "$COMMIT" "$MERGE_COMMIT"', publish_text)
+        self.assertIn('verify-artifacts --plan release/plan.json --commit "$COMMIT" --merge-commit "$MERGE_COMMIT"', publish_text)
+
+    def test_ios_testflight_release_workflows_use_xcode_27_for_duo_sdk(self):
+        self.assertEqual(self.pr["jobs"]["cli-web"]["runs-on"], "macos-latest")
+        cases = (
+            ("release-pr.yml", self.pr["jobs"]["apple"], "Archive, export and upload the formal iPhone/Watch build"),
+            (
+                "ios-release.yml",
+                self.ios_release["jobs"]["ios-testflight-release"],
+                "Archive, export and upload the formal iPhone/Watch build to TestFlight",
+            ),
+        )
+        for workflow_name, job, archive_step_name in cases:
+            with self.subTest(workflow=workflow_name):
+                self.assertEqual(job["runs-on"], "xcode-27")
+                steps = job["steps"]
+                select_step = next(
+                    step for step in steps if step.get("name") == "Select and verify Xcode 27 for native iPhone Duo SDK"
+                )
+                archive_step = next(step for step in steps if step.get("name") == archive_step_name)
+                self.assertLess(steps.index(select_step), steps.index(archive_step))
+                script = select_step["run"]
+                self.assertIn("/Applications/Xcode_27.2.app/Contents/Developer", script)
+                self.assertIn("/Applications/Xcode.app/Contents/Developer", script)
+                self.assertIn('sudo xcode-select --switch "$DEVELOPER_DIR"', script)
+                self.assertIn('printf \'DEVELOPER_DIR=%s\\n\' "$DEVELOPER_DIR" >> "$GITHUB_ENV"', script)
+
+                for fake_version, should_pass in (
+                    ("Xcode 27.2\nBuild version 27B52", True),
+                    ("Xcode 26.3\nBuild version 26C123", False),
+                ):
+                    with self.subTest(workflow=workflow_name, version=fake_version.splitlines()[0]), tempfile.TemporaryDirectory() as directory:
+                        root = Path(directory)
+                        bin_dir = root / "bin"
+                        bin_dir.mkdir()
+                        sudo_log = root / "sudo.log"
+                        github_env = root / "github.env"
+                        (bin_dir / "sudo").write_text(
+                            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SUDO_LOG\"\n"
+                        )
+                        (bin_dir / "sudo").chmod(0o755)
+                        (bin_dir / "xcodebuild").write_text(
+                            "#!/bin/sh\nprintf '%s\\n' \"$FAKE_XCODE_VERSION\"\n"
+                        )
+                        (bin_dir / "xcodebuild").chmod(0o755)
+                        env = {
+                            "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+                            "SUDO_LOG": str(sudo_log),
+                            "GITHUB_ENV": str(github_env),
+                            "FAKE_XCODE_VERSION": fake_version,
+                        }
+                        result = subprocess.run(
+                            ["bash", "-c", script],
+                            cwd=root,
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        if should_pass:
+                            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                            self.assertIn("xcode-select --switch ", sudo_log.read_text())
+                            self.assertRegex(github_env.read_text(), r"^DEVELOPER_DIR=/Applications/Xcode(_27\.2)?\.app/Contents/Developer$")
+                        else:
+                            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                            self.assertIn("Expected Xcode 27.x", result.stderr)
+
+        # Verify ci_release_config.prepare_apple + persona_config.env preserves the selected DEVELOPER_DIR.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe = subprocess.run(
+                [
+                    "python3",
+                    "-c",
+                    (
+                        "import json, os, sys; from pathlib import Path; "
+                        "sys.path.insert(0, 'scripts'); sys.path.insert(0, 'scripts/operations'); "
+                        "import ci_release_config, persona_config; "
+                        "cfg_path = ci_release_config.prepare_apple(Path(sys.argv[1]), {"
+                        "'GITHUB_REPOSITORY': 'nwverse/persona', 'PERSONA_APPLE_API_KEY': 'k', "
+                        "'PERSONA_APPLE_API_KEY_ID': 'kid', 'PERSONA_APPLE_API_ISSUER': 'iss', "
+                        "'PERSONA_APPLE_APP_ID': '1', 'PERSONA_APPLE_TEAM_ID': 'T', "
+                        "'PERSONA_APP_BUNDLE_ID': 'org.example.app', "
+                        "'PERSONA_TESTFLIGHT_FEEDBACK_EMAIL': 'me@example.com', "
+                        "'PERSONA_TESTFLIGHT_EXTERNAL_JSON': '{}'}); "
+                        "cfg = json.loads(cfg_path.read_text()); "
+                        "assert cfg['xcode'] == ''; "
+                        "os.environ['DEVELOPER_DIR'] = '/Applications/Xcode_27.2.app/Contents/Developer'; "
+                        "out = persona_config.env(cfg); "
+                        "assert 'DEVELOPER_DIR' not in out"
+                    ),
+                    str(root),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+
     def test_workflows_lint(self):
-        result = subprocess.run(["actionlint", str(PR), str(PUBLISH), str(SCHEDULE)], capture_output=True, text=True)
+        result = subprocess.run(["actionlint", str(PR), str(IOS_RELEASE), str(PUBLISH), str(SCHEDULE)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 

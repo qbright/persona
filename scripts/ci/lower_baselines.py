@@ -37,9 +37,10 @@ TAIL_LINES = 15  # lines of a failed update's output shown in the report
 
 
 class Ratchet:
-    """One count ratchet: its baseline files (glob patterns under the root) and the command that lowers them."""
+    """One count ratchet: its baseline files (glob patterns under the root), the command that lowers them, and how a
+    baseline file reads as counts (JSON unless it says otherwise)."""
 
-    def __init__(self, name, what, files, command, cwd=".", env=None, needs=(), timeout=600):
+    def __init__(self, name, what, files, command, cwd=".", env=None, needs=(), timeout=600, parse=json.loads):
         self.name = name
         self.what = what
         self.files = files
@@ -48,6 +49,45 @@ class Ratchet:
         self.env = env or {}
         self.needs = needs  # commands that must be on PATH, or paths (with a "/") that must exist under the root
         self.timeout = timeout
+        self.parse = parse  # bytes of a baseline file -> its counts, for only_lowers
+
+
+def domain_counts(data):
+    """The domain rules' baseline (server/internal/archguard/testdata/domain_layers/baseline.txt) as counts: each
+    count's limit, its "<key> <rule> <count>" line plus one per "<key> <rule> <Type> #PR ..." allowance, as
+    {"<key> <rule>": limit}, and each allowance as {"<key> <rule> <Type>": 1}. An allowance the count takes in (its
+    type landed) keeps the limit and removes its own entry; nothing may add one. Comments and blank lines are left out."""
+    counts = {}
+    for line in data.decode("utf-8").splitlines():
+        fields = line.split()
+        if not fields or fields[0].startswith("#"):
+            continue
+        if len(fields) == 3 and fields[2].isdigit():
+            key = " ".join(fields[:2])
+            counts[key] = counts.get(key, 0) + int(fields[2])
+        elif len(fields) > 3 and not fields[2].isdigit() and all(f.startswith("#") and f[1:].isdigit() for f in fields[3:]):
+            key = " ".join(fields[:2])
+            counts[key] = counts.get(key, 0) + 1
+            counts[" ".join(fields[:3])] = 1
+        else:
+            raise ValueError("neither <key> <rule> <count> nor <key> <rule> <Type> #PR ...: " + line)
+    return counts
+
+
+def assistant_root_counts(data):
+    """The assistant root ratchet's baseline (server/internal/archguard/testdata/assistant_root.txt) as counts:
+    {"<key>": count} of its "<key> <count>" lines. Its allowances are a file of their own that the update leaves alone,
+    and scripts/test/assistant_root_pending.py fold, not this, takes a landed one into a count. Comments and blank lines
+    are left out."""
+    counts = {}
+    for line in data.decode("utf-8").splitlines():
+        fields = line.split("#", 1)[0].split()
+        if not fields:
+            continue
+        if len(fields) != 2 or not fields[1].isdigit() or fields[0] in counts:
+            raise ValueError("not a <key> <count> line of its own: " + line)
+        counts[fields[0]] = int(fields[1])
+    return counts
 
 
 RATCHETS = (
@@ -55,8 +95,30 @@ RATCHETS = (
             [PYTHON, "scripts/ci/sleep_ratchet.py", "--update"], timeout=300),
     Ratchet("web-font", "hard-coded px font sizes in web/src", ["scripts/ci/web_font_baseline.json"],
             [PYTHON, "scripts/ci/web_font_ratchet.py", "--update"], timeout=300),
+    Ratchet("web-tokens", "hex colors, arbitrary radii, shadows and motion past the web tokens",
+            ["scripts/ci/web_token_baseline.json"],
+            [PYTHON, "scripts/ci/web_token_ratchet.py", "--update"], timeout=300),
+    Ratchet("web-e2e-waits", "networkidle waits in the browser end-to-end scripts",
+            ["scripts/ci/web_e2e_wait_baseline.json"],
+            [PYTHON, "scripts/ci/web_e2e_wait_ratchet.py", "--update"], timeout=300),
+    Ratchet("web-module-boundary", "disables of web/src's feature-module boundary rules",
+            ["scripts/ci/web_module_boundary_baseline.json"],
+            [PYTHON, "scripts/ci/web_module_boundary_ratchet.py", "--update"], timeout=300),
+    Ratchet("everyday-copy", "engineering jargon and UI anti-patterns in everyday web copy",
+            ["scripts/ci/everyday_copy_baseline.json"],
+            [PYTHON, "scripts/ci/everyday_copy_ratchet.py", "--update"], timeout=300),
+    Ratchet("docs-english", "lines of Chinese, Japanese or Korean text in docs/", ["scripts/ci/docs_english_baseline.json"],
+            [PYTHON, "scripts/ci/docs_english_ratchet.py", "--update"], timeout=300),
+    Ratchet("claude-md-size", "CLAUDE.md lines and the cross-module pitfall bullets", ["scripts/ci/claude_md_size_baseline.json"],
+            [PYTHON, "scripts/ci/claude_md_size_ratchet.py", "--update"], timeout=300),
+    Ratchet("migration-enum", "enum-like text columns without a CHECK and JSON columns without a shape in the migrations",
+            ["scripts/ci/migration_enum_baseline.json"],
+            [PYTHON, "scripts/ci/migration_enum_check.py", "--update"], timeout=300),
     Ratchet("prompt-language", "prompt templates without language handling", ["scripts/ci/prompt_language_baseline.json"],
             [PYTHON, "scripts/ci/prompt_language_ratchet.py", "--update"], timeout=300),
+    Ratchet("apple-design-rules", "SecureField, AppStyle reads outside the design layer and launchPersona() in Apple sources",
+            ["scripts/test/apple_design_rules_baseline.json"],
+            [PYTHON, "scripts/test/test_apple_design_rules.py", "--update"], timeout=300),
     Ratchet("android-i18n", "hard-coded Chinese, Japanese and English text in Android code",
             ["android/**/i18n-baseline.json", "android/**/i18n-english-baseline.json"],
             [PYTHON, "scripts/app/android_i18n_check.py", "--update"], timeout=300),
@@ -68,6 +130,12 @@ RATCHETS = (
     Ratchet("android-slot-order", "Android design-system components that end after their slot",
             ["android/core/designsystem/tools/slot-order-baseline.json"],
             [PYTHON, "scripts/app/android_slot_order.py", "--update-baseline"], timeout=300),
+    Ratchet("android-compose-budget", "Android @Composable functions over the code line, remember and effect caps",
+            ["scripts/app/android_compose_budget_baseline.json"],
+            [PYTHON, "scripts/app/android_compose_budget.py", "--update-baseline"], timeout=300),
+    Ratchet("android-nested-throwables", "nested Android exceptions whose outer class has no -keepnames rule",
+            ["scripts/app/android_nested_throwables_baseline.json"],
+            [PYTHON, "scripts/app/android_nested_throwables.py", "--update-baseline"], timeout=300),
     Ratchet("hub-hardcoded-text", "hard-coded Chinese in the hub's code and command lines",
             ["server/internal/i18n/hardcoded-baseline.json", "server/internal/i18n/hardcoded-terminal-baseline.json"],
             ["go", "test", "-count=1", "-run", "^(TestHardcodedChineseBaseline|TestHardcodedTerminalBaseline)$",
@@ -79,6 +147,17 @@ RATCHETS = (
     Ratchet("web-hardcoded-text", "hard-coded Chinese in web/src", ["web/src/i18n/hardcoded-baseline.json"],
             ["npx", "vitest", "run", "src/i18n/catalog.test.ts"], cwd="web", env={"UPDATE_I18N_BASELINE": "1"},
             needs=("npx", "web/node_modules")),
+    Ratchet("wire-types", "weak types in the contract packages and the hub's handlers",
+            ["scripts/ci/wire_types_baseline.json"], [PYTHON, "scripts/ci/wire_types_ratchet.py", "--update"],
+            needs=("go",), timeout=300),
+    Ratchet("domain-rules", "the domain rules' findings in server code that predates them",
+            ["server/internal/archguard/testdata/domain_layers/baseline.txt"],
+            ["go", "test", "-count=1", "-run", "^TestDomainLayers$", "./internal/archguard/"], cwd="server",
+            env={"DOMAIN_LAYERS_UPDATE": "1"}, needs=("go",), parse=domain_counts),
+    Ratchet("assistant-root", "files, test files, Service fields and methods, and lines of the assistant root package",
+            ["server/internal/archguard/testdata/assistant_root.txt"],
+            ["go", "test", "-count=1", "-run", "^TestAssistantRootOnlyShrinks$", "./internal/archguard/"], cwd="server",
+            env={"ASSISTANT_ROOT_UPDATE": "1"}, needs=("go",), parse=assistant_root_counts),
 )
 
 
@@ -191,9 +270,9 @@ def lower(root, ratchet, dry_run=False):
             problems.append(path + ": a new baseline file")
         elif old is not None and new is not None and old != new:
             try:
-                problems.extend(path + ": " + line for line in only_lowers(json.loads(old), json.loads(new)))
+                problems.extend(path + ": " + line for line in only_lowers(ratchet.parse(old), ratchet.parse(new)))
             except ValueError as error:
-                problems.append("{0}: not JSON after the update ({1})".format(path, error))
+                problems.append("{0}: does not read as counts after the update ({1})".format(path, error))
     if problems:
         restore(root, before)
         return "left alone", ("the update would raise or add, which is a change's business, not tidying; nothing "

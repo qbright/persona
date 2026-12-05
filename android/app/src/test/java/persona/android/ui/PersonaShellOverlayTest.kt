@@ -60,6 +60,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import persona.feature.inbox.*
 import persona.feature.settings.demoSettingsServices
+import persona.core.inbox.*
+import persona.feature.inbox.InboxRepository
 
 /** Acceptance tests use the production shell, decorators, navigator, pages and Back dispatcher. */
 @RunWith(AndroidJUnit4::class)
@@ -379,7 +381,9 @@ class PersonaShellOverlayTest {
 
             rule.runOnIdle { width.value = 1000 }
             frames()
-            assertFalse(isTextDisplayed("Weekend plans"))
+            // The opened chat's own title reads "Weekend plans", so the folded column is told apart by its toggle.
+            assertFalse(hasDisplayedContentDescription("Hide sidebar"))
+            assertTrue(hasDisplayedContentDescription("Sidebar"))
             awaitSavedColumns(sidebar = false)
         }
     }
@@ -495,6 +499,8 @@ class PersonaShellOverlayTest {
             rule.runOnIdle { styleStore.setLarkHomeMessages(true) }
             frames()
             sidebar()
+            rule.onNodeWithTag("sidebar-more-toggle").performClick()
+            frames()
             clickText("Messages")
             awaitText("Listed Lark chat")
             clickText("Listed Lark chat")
@@ -554,6 +560,8 @@ class PersonaShellOverlayTest {
         shell(styleStore = styleStore, larkMessagesFlow = messages) {
             awaitText("The trip outline is ready.")
             sidebar()
+            rule.onNodeWithTag("sidebar-more-toggle").performClick()
+            frames()
             awaitText("Messages")
             clickText("Messages")
             awaitText("Loading Lark chats")
@@ -610,6 +618,9 @@ class PersonaShellOverlayTest {
             sidebarLayout = SidebarLayout.Merged, withComputers = true) { scenario ->
             awaitText("The trip outline is ready.")
             sidebar()
+            rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasTestTag("sidebar-more-toggle"))
+            rule.onNodeWithTag("sidebar-more-toggle").performClick()
+            frames()
             rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasText("Computers"))
             val healthTop = rule.onNodeWithText("Health").fetchSemanticsNode().boundsInRoot.top
             val messagesTop = rule.onNodeWithText("Messages").fetchSemanticsNode().boundsInRoot.top
@@ -646,11 +657,60 @@ class PersonaShellOverlayTest {
     }
 
     @Config(qualifiers = "en-w1000dp-h800dp-mdpi")
-    @Test fun separateIsDefaultAndAppearanceSwitchKeepsTheOpenChatAndSettings() {
-        shell(sidebarLayout = SidebarLayout.Separate) { scenario ->
+    @Test fun mergedMainChatKeepsConversationOpenedAgentAcrossSidebarAgentSwitchAndBack() {
+        var openFromConversation: (() -> Unit)? = null
+        shell(
+            sidebarLayout = SidebarLayout.Merged,
+            assistantReply = "Main conversation reply.",
+            onConversationReady = { openFromConversation = it },
+        ) { scenario ->
+            awaitText("Main conversation reply.")
+            assertFalse(hasDisplayedContentDescription("Back"))
+
+            // Open an Agent from inside the main conversation (same path as WaitingElsewhere / card openWithCard).
+            rule.runOnIdle { requireNotNull(openFromConversation).invoke() }
+            frames()
             awaitText("The trip outline is ready.")
-            rule.onNodeWithTag("home-switcher").assertExists()
-            rule.onNodeWithTag("merged-sidebar-list").assertDoesNotExist()
+            assertTrue("an Agent opened from the conversation must show Back", hasDisplayedContentDescription("Back"))
+
+            // Pick another Agent in the merged sidebar beside the page.
+            if (!isTextDisplayed(otherAgent.displayTitle)) {
+                rule.onNodeWithTag("merged-sidebar-list").performTouchInput { swipeUp() }
+                frames()
+            }
+            awaitText(otherAgent.displayTitle)
+            clickText(otherAgent.displayTitle)
+            awaitText("The packing list is ready.")
+            assertFalse("a sidebar Agent root must not show Back", hasDisplayedContentDescription("Back"))
+
+            // Pick Main conversation in the sidebar again: the conversation's pushed Agent returns in front with Back.
+            clickText("Main conversation")
+            awaitText("The trip outline is ready.")
+            assertTrue("returning to Main conversation must restore the pushed Agent with Back", hasDisplayedContentDescription("Back"))
+
+            // Back returns from the pushed Agent to the main conversation.
+            back(scenario)
+            awaitText("Main conversation reply.")
+            assertFalse(hasDisplayedContentDescription("Back"))
+
+            // Re-picking Main conversation while the pushed Agent is already in front pops to the bare conversation.
+            rule.runOnIdle { requireNotNull(openFromConversation).invoke() }
+            frames()
+            awaitText("The trip outline is ready.")
+            assertTrue(hasDisplayedContentDescription("Back"))
+            clickText("Main conversation")
+            awaitText("Main conversation reply.")
+            assertFalse(hasDisplayedContentDescription("Back"))
+        }
+    }
+
+    @Config(qualifiers = "en-w1000dp-h800dp-mdpi")
+    @Test fun regularWindowDefaultsToMergedAndExplicitSeparatePersistsWithOpenChat() {
+        shell(sidebarLayout = null) { scenario ->
+            awaitText("The trip outline is ready.")
+            // Unset preference on a regular window auto-selects Merged without manual setup.
+            rule.onNodeWithTag("home-switcher").assertDoesNotExist()
+            rule.onNodeWithTag("merged-sidebar-list").assertExists()
             val draft = "Draft before the sidebar change"
             rule.onNode(hasSetTextAction()).performTextInput(draft)
             frames()
@@ -661,19 +721,38 @@ class PersonaShellOverlayTest {
             frames()
             rule.onNode(hasText("Appearance") and hasClickAction() and !hasSetTextAction()).performClick()
             frames()
-            rule.onNodeWithText("Separate").assertIsDisplayed().assertIsSelected()
-            clickText("Merged")
-            rule.onNodeWithText("Merged").assertIsSelected()
-            rule.onNodeWithText("Separate").assertIsNotSelected()
+            rule.mainClock.autoAdvance = true
+            try {
+                rule.onNodeWithText("Merged").performScrollTo().assertIsDisplayed().assertIsSelected()
+                rule.onNodeWithText("Separate").assertIsNotSelected()
+            } finally {
+                rule.mainClock.autoAdvance = false
+            }
+            // Picking Separate explicitly overrides the wide-window Merged default and preserves the draft.
             clickText("Separate")
             rule.onNodeWithText("Separate").assertIsSelected()
-            clickText("Merged")
+            rule.onNodeWithText("Merged").assertIsNotSelected()
             back(scenario)
             back(scenario)
             awaitText("The trip outline is ready.")
-            rule.onNodeWithTag("home-switcher").assertDoesNotExist()
-            rule.onNodeWithTag("merged-sidebar-list").assertExists()
+            rule.onNodeWithTag("home-switcher").assertExists()
+            rule.onNodeWithTag("merged-sidebar-list").assertDoesNotExist()
             rule.onNode(hasSetTextAction() and hasText(draft)).assertExists()
+            // Separate wide sidebar stays free of engineering Places (Session info / Launcher).
+            rule.onAllNodesWithText("Session info").assertCountEquals(0)
+            rule.onAllNodesWithText("Launcher").assertCountEquals(0)
+        }
+        // Reopening with persisted user preference honors Separate even on a wide window.
+        val app = ApplicationProvider.getApplicationContext<OverlayTestApplication>()
+        assertEquals(SidebarLayout.Separate, AppStyleStore(app).sidebarChoice.value)
+    }
+
+    @Config(qualifiers = "en-w411dp-h951dp-mdpi")
+    @Test fun compactWindowDefaultsToSeparateWhenUnset() {
+        shell(sidebarLayout = null) {
+            awaitText("The trip outline is ready.")
+            rule.onNodeWithTag("home-switcher").assertExists()
+            rule.onNodeWithTag("merged-sidebar-list").assertDoesNotExist()
         }
     }
 
@@ -724,15 +803,16 @@ class PersonaShellOverlayTest {
         styleStore: AppStyleStore? = null,
         larkMessagesRepository: LarkMessagesRepository? = null,
         larkMessagesFlow: MutableStateFlow<LarkMessagesRepository?>? = null,
-        sidebarLayout: SidebarLayout? = null,
+        sidebarLayout: SidebarLayout? = SidebarLayout.Separate,
         openNavigation: MutableState<((Router) -> ResolvedRoute?)?>? = null,
         files: SessionFiles? = null, assistantReply: String? = null,
+        onConversationReady: ((() -> Unit) -> Unit)? = null,
         content: (@Composable (ShellSession) -> Unit)? = null,
         check: (ActivityScenario<ComponentActivity>) -> Unit) {
         AssistantManagerChoice.choose("hub", null, "assistant")
         val app = ApplicationProvider.getApplicationContext<OverlayTestApplication>()
-        val appearance = styleStore ?: sidebarLayout?.let { AppStyleStore(app) }
-        if (sidebarLayout != null && sidebarLayout != SidebarLayout.Separate) appearance?.setSidebar(sidebarLayout)
+        val appearance = styleStore ?: AppStyleStore(app)
+        if (sidebarLayout != null) appearance.setSidebar(sidebarLayout) else appearance.clearSidebarChoice()
         Shadows.shadowOf(app.packageManager).addActivityIfNotPresent(ComponentName(app, ComponentActivity::class.java))
         val main = Session("computer", "assistant", title = "Main conversation", assistant = true)
         val recent = main.copy(sessionId = "recent", title = "Weekend plans")
@@ -846,6 +926,7 @@ class PersonaShellOverlayTest {
                 override fun notice(message: String) = false
             }
             override val terminalPanes: TerminalPanes? = null
+            override val audioFocus = persona.core.moduleapi.AudioBroker.withoutSystem()
             override fun groupTerminal(key: SessionKey): TerminalTransport? = null
             override fun exitDemo() = Unit
         }
@@ -862,6 +943,10 @@ class PersonaShellOverlayTest {
                         val assistantHost = remember {
                             AssistantHostBindings(hubScope.path, management, drafts, scope, false, repositories.machines.value,
                                 assistant, mainSender, chatContent = { key, _ ->
+                                    val elsewhere = persona.feature.chat.LocalWaitingElsewhere.current
+                                    if (key == main.key && elsewhere != null && onConversationReady != null) {
+                                        SideEffect { onConversationReady { elsewhere.open(agent.key, "req-1") } }
+                                    }
                                     persona.feature.chat.ChatDestination(ChatRoute(key.machineId, key.sessionId, ConversationKind.Assistant),
                                         unused<Navigator>(), embedded = true,
                                         showTopBar = false, renderStyle = persona.feature.chat.ChatRenderStyle.Assistant,

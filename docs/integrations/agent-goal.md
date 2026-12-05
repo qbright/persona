@@ -61,15 +61,16 @@ A new line is written when usage changes too. A `null` `goal` means cleared. The
 far along an agent is without reading its transcript and without the agent reporting (#5271's report, when there is
 one, is more specific).
 
-- **Parsing** (`transcript/plan.go`): `Meta.Plan` (`proto.PlanInfo {done, total, current, at}`) is rebuilt from the
+- **Parsing** (`transcript/plan.go`): `Meta.Plan` (`proto.PlanInfo {done, total, current, at, items?}`) is rebuilt from the
   plan tools' successful results with the same logic as the folded runs' task lists (`fold_tasks.go`
   `foldTaskSnapshots`): `TodoWrite` replaces the todo items, `TaskList` the task items, `TaskCreate` / `TaskUpdate`
   merge into an item by id, a `deleted` task goes, and a failed call changes nothing. `done` counts the `completed`
   items, `total` all of them, `current` is the first `in_progress` item's `activeForm` (else its subject) on one line,
   clipped to 120 characters. With no item in progress `current` is empty: the next pending item is not what the agent
   is doing. A list whose items are all done stays as "N/N" until the next one; an empty list is no plan. `at` moves only
-  when done, total or current change. Subagents' calls (sidechain lines) and Codex rollouts are left out (Codex's
-  `update_plan` may follow later).
+  when done, total or current change. Subagents' sidechain calls are excluded. Codex rollout parsing also accepts a native `plan_update` event or a
+  successful `update_plan` response. It emits the same todo snapshot and coalesces the two records when they describe
+  the same revision.
 - **node**: a `TodoWrite` is often far back in a long turn, so the plan is read by the same `bgScan` as the goal. Its
   markers are the call lines (`"name":"TodoWrite"`, `"TaskCreate"`, `"TaskUpdate"`, `"TaskList"`); a result line does
   not name its tool, so the scan also parses lines holding the id of a call still waiting for its result

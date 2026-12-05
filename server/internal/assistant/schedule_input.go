@@ -82,6 +82,9 @@ func (s *Service) taskInputContext(ctx context.Context, raw map[string]json.RawM
 			}
 		}
 	}
+	if err := readTopicPolicy(raw, &t); err != nil {
+		return taskInputTarget{}, err
+	}
 	_, hasCron := raw["cron"]
 	keepLegacyCronRule(previous, &t, hasCron)
 	isolateScheduledConversation(&t, s.mayBeMainNow(ctx))
@@ -111,15 +114,20 @@ func (s *Service) taskInputExecution(ctx context.Context, t Task, record *modelR
 	if t.continuesSource() {
 		c, ok := s.session(ctx, t.MachineID, t.SessionID)
 		d, online := s.device(ctx, t.MachineID)
-		if !online || !d.Online || s.isWorkMachine(t.MachineID) || !ok || !c.Assistant || c.Cwd == "" || s.isGuest(ctx, t.MachineID, t.SessionID) {
+		if !online || !d.Online || !ok || !c.Assistant || c.Cwd == "" || s.isGuest(ctx, t.MachineID, t.SessionID) {
 			return taskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 		}
 		sourceCwd := "" // Ordinary continuations use the source conversation's directory.
-		if t.Space == SpaceHealth {
+		if t.Space != "" {
+			// A space's conversation continues only in the space's canonical directory; a space without one
+			// (spaceCwd) never continues.
 			var canonical struct {
 				Cwd string `json:"cwd"`
 			}
-			if c.Space != SpaceHealth || s.call(ctx, t.MachineID, assistantwire.DeviceAssistantDirectory, map[string]any{"path": s.healthCwd(d)}, &canonical) != nil || canonical.Cwd != c.Cwd {
+			if s.spaceCwd(ctx, d, t.Space) == "" {
+				return taskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
+			}
+			if c.Space != t.Space || s.call(ctx, t.MachineID, assistantwire.DeviceAssistantDirectory, map[string]any{"path": s.spaceCwd(ctx, d, t.Space)}, &canonical) != nil || canonical.Cwd != c.Cwd {
 				return taskInputTarget{}, i18n.Err("assistant-schedule.input_context_unavailable")
 			}
 			sourceCwd = canonical.Cwd
@@ -133,10 +141,6 @@ func (s *Service) taskInputExecution(ctx context.Context, t Task, record *modelR
 		return taskInputTarget{TaskExecution: *s.sourceTaskExecution(ctx, t, params), session: t.SessionID,
 			profile: profile, strict: params["task_execution"] == true}, nil
 	}
-	base, err := s.taskModelBaseline(ctx, s.taskMachine(ctx, t))
-	if err != nil {
-		return taskInputTarget{}, err
-	}
 	if record == nil {
 		stored, err := s.modelRecord(ctx, "task."+t.ID)
 		if err != nil {
@@ -144,7 +148,21 @@ func (s *Service) taskInputExecution(ctx context.Context, t Task, record *modelR
 		}
 		record = &stored
 	}
-	b := mergeModel(base, record.Binding)
+	override := record.Binding
+	var b ModelBinding
+	var err error
+	if t.Tier != "" {
+		b, err = s.taskTierBinding(ctx, t.Tier, s.taskMachine(ctx, t))
+		override = b // as its run treats it (taskRunSnapshot)
+	} else {
+		var base ModelBinding
+		if base, err = s.taskModelBaseline(ctx, s.taskMachine(ctx, t)); err == nil {
+			b = mergeModel(base, record.Binding)
+		}
+	}
+	if err != nil {
+		return taskInputTarget{}, err
+	}
 	ex, err := s.taskExecution(ctx, t, true, b)
 	if err == nil && ex.Cwd == "" {
 		ex.Cwd, err = s.taskInputDefaultDirectory(ctx, ex.MachineID, t.Space)
@@ -156,7 +174,7 @@ func (s *Service) taskInputExecution(ctx context.Context, t Task, record *modelR
 	// startConversation uses the same signed-in profile as meetings. A compatible task-owned
 	// conversation keeps its own profile on resume (including the signed-out repair in resumeOwn).
 	if !t.startsFresh() && t.RunSessionID != "" && t.RunMachineID == ex.MachineID && t.RunLauncher == ex.Launcher &&
-		taskExecutionChangeReason(t, ex, record.Binding) == "" && !((t.pushesOnlyAsked() || t.Repeat != repeatOnce) && s.mayBeMain(ctx, t.RunSessionID)) {
+		taskExecutionChangeReason(t, ex, override) == "" && !((t.pushesOnlyAsked() || t.Repeat != repeatOnce) && s.mayBeMain(ctx, t.RunSessionID)) {
 		target.session = t.RunSessionID
 		if c, ok := s.session(ctx, ex.MachineID, t.RunSessionID); ok && signedOut(c) && (c.Agent == "" || c.Agent == "claude") {
 			target.profile = meetingProfile
@@ -174,9 +192,10 @@ func (s *Service) taskInputDefaultDirectory(ctx context.Context, machine, space 
 	if !ok || !d.Online {
 		return "", i18n.Err("assistant-schedule.execution_offline")
 	}
-	cwd := s.assistantCwd(d)
-	if space == SpaceHealth {
-		cwd = s.healthCwd(d)
+	cwd := s.spaceCwd(ctx, d, space)
+	if space != "" && cwd == "" {
+		// A space without a directory (spaceCwd) never falls back to the assistant's.
+		return "", i18n.Err("assistant-schedule.input_context_unavailable")
 	}
 	resolve := func(path string) (string, error) {
 		var result struct {
@@ -272,6 +291,11 @@ func (s *Service) taskInputRoutes() {
 		}
 		if decoder.Decode(new(any)) != io.EOF {
 			apierr.Write(w, 400, errors.New("invalid request"))
+			return
+		}
+		// A topic_policy that is not one is the request's fault, not the node's (apierr.Call would answer 502).
+		if err := readTopicPolicy(raw, &Task{}); err != nil {
+			apierr.Write(w, 400, err)
 			return
 		}
 		ex, err := s.taskInputContext(r.Context(), raw)

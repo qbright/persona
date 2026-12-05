@@ -9,12 +9,15 @@ vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
-import { initI18n } from "../i18n";
-import { handoffFrom, openFromPage } from "../lib/handoff";
+import { initI18n, t } from "../i18n";
+import { setAgentOpenMode } from "../lib/agent-open";
+import { handoffFrom, openAgent, openFromPage, pickMainChat } from "../lib/handoff";
+import { closePanel, getPanel } from "../lib/panel";
 import { useRoute } from "../lib/router";
 import { refresh, reset } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
 import { Sidebar } from "./Sidebar";
+import { SidebarRail } from "./SidebarRail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -59,8 +62,11 @@ const show = async () => {
   await flush();
 };
 const agentRow = (sid: string) => host.querySelector<HTMLAnchorElement>(`[data-sidebar-rows] a[href$="/s/mac/${sid}"]`)!;
-const pageRow = (path: string) => [...host.querySelectorAll<HTMLAnchorElement>(`a[href="${path}"]`)];
-const lit = () => [...host.querySelectorAll<HTMLElement>('[aria-current="page"]')].map((el) => el.getAttribute("href"));
+const HEAD = "assistant head";
+/** The page's own row, or the assistant head for a page its menu holds (Knowledge, Routines, Machines, Settings). */
+const pageRow = (path: string) => [...host.querySelectorAll<HTMLElement>(path === HEAD ? "[data-assistant-switcher]" : `a[href="${path}"]`)];
+/** What the sidebar lights: each lit row's address, the assistant head as HEAD. */
+const lit = () => [...host.querySelectorAll<HTMLElement>('[aria-current="page"]')].map((el) => el.hasAttribute("data-assistant-switcher") ? HEAD : el.getAttribute("href"));
 const back = () => act(() => new Promise<void>((done) => {
   addEventListener("popstate", () => setTimeout(done, 0), { once: true });
   history.back();
@@ -69,6 +75,7 @@ const back = () => act(() => new Promise<void>((done) => {
 describe("the sidebar on an Agent's page opened from inside a page (#12055)", () => {
   it.each([
     { from: "/todos?id=t1", row: "/todos", what: "a to-do's Agent row or hand-off" },
+    // the knowledge base is a row in the assistant head's menu: the head is lit for it
     { from: "/kb/projects/p1", row: "/kb", what: "a knowledge project's Agents" },
     { from: "/kb/recordings/r1", row: "/kb", what: "a meeting's hand-off" },
   ])("keeps the page's row lit: $what", async ({ from, row }) => {
@@ -128,3 +135,80 @@ describe("the sidebar on an Agent's page opened from inside a page (#12055)", ()
     expect(lit()).toEqual(["/s/mac/s1"]);
   });
 });
+
+describe("Main Chat in the sidebar, set to Full page (#13164)", () => {
+  const mainRow = () => host.querySelector<HTMLAnchorElement>(`a[aria-description="${t("sidebar.persona_main")}"]`)!;
+  const pick = async (a: HTMLAnchorElement) => {
+    act(() => a.click());
+    await flush();
+  };
+  afterEach(() => {
+    pickMainChat(true);
+    setAgentOpenMode("panel");
+    closePanel();
+  });
+
+  it("opens the Agent the conversation opened again over it, picked from another place, and Back returns to the conversation", async () => {
+    setAgentOpenMode("page");
+    await show();
+    act(() => openAgent("mac", "s1"));
+    await flush();
+    expect(lit()).toEqual(["/"]);
+    // another place: an Agent picked in the sidebar, a root
+    await pick(agentRow("s2"));
+    expect(lit()).toEqual(["/s/mac/s2"]);
+    await pick(mainRow());
+    expect(location.pathname).toBe("/s/mac/s1");
+    expect(handoffFrom()).toEqual({ path: "/" });
+    expect(lit()).toEqual(["/"]);
+    await back();
+    await flush();
+    expect(location.pathname).toBe("/");
+    expect(lit()).toEqual(["/"]);
+    // Back to the conversation dropped it: from another place Main Chat is the bare conversation
+    await pick(agentRow("s2"));
+    await pick(mainRow());
+    expect(location.pathname).toBe("/");
+  });
+
+  it("goes to the bare conversation when picked while the Agent opened from it is in front, and keeps nothing", async () => {
+    setAgentOpenMode("page");
+    await show();
+    act(() => openAgent("mac", "s1"));
+    await flush();
+    await pick(mainRow());
+    expect(location.pathname).toBe("/");
+    expect(lit()).toEqual(["/"]);
+    await pick(agentRow("s2"));
+    await pick(mainRow());
+    expect(location.pathname).toBe("/");
+  });
+
+  it("does the same from the folded sidebar's rail", async () => {
+    setAgentOpenMode("page");
+    await show();
+    act(() => openAgent("mac", "s1"));
+    await flush();
+    await pick(agentRow("s2"));
+    act(() => root.render(<Rail />));
+    await flush();
+    await pick(host.querySelector<HTMLAnchorElement>('a[href="/"]')!);
+    expect(location.pathname).toBe("/s/mac/s1");
+    expect(handoffFrom()).toEqual({ path: "/" });
+  });
+
+  it("leaves the side panel mode as it was: the Agent opens beside the chat and Main Chat is the conversation", async () => {
+    await show();
+    act(() => openAgent("mac", "s1"));
+    await flush();
+    expect(getPanel()).toEqual({ kind: "agent", mid: "mac", sid: "s1" });
+    expect(location.pathname).toBe("/");
+    await pick(agentRow("s2"));
+    await pick(mainRow());
+    expect(location.pathname).toBe("/");
+  });
+});
+
+function Rail() {
+  return <SidebarRail route={useRoute()} onSearch={() => {}} onNewAgent={() => {}} />;
+}

@@ -1367,7 +1367,7 @@
     },
     {
       "name": "finished_lists_the_last_day_seen_or_not",
-      "description": "Finished (#10922) lists the tasks handed out (by this or, in the main conversation, any conversation) that finished in the last 24 hours, seen or not, newest finished first. A task finished when the To-dos triage says: its close (t-new, t-seen, t-other, t-almost), its accepting review (t-accepted), else its last move for a finished turn the owner has already seen (t-read, which the To-dos page files under Done). Seeing a task changes only whether it is new (finished_new: the To-dos page's Just finished). Exactly 24 hours ago is out (t-day), one second less is in (t-almost); older ones (t-old), a to-do made by hand (t-by-hand) and an old failed start (t-failed) are not listed. Finished rows are not open work.",
+      "description": "Finished (#10922) lists the tasks handed out (by this or, in the main conversation, any conversation) that finished in the last 24 hours, seen or not, newest finished first. A task finished when the To-dos triage says: its close (t-new, t-seen, t-other, t-almost) or its accepting review (t-accepted). Seeing a task changes only whether it is new (finished_new: the To-dos page's Just finished). Exactly 24 hours ago is out (t-day), one second less is in (t-almost); older ones (t-old), a to-do made by hand (t-by-hand) and an old failed start (t-failed) are not listed. Finished rows are not open work. A finished turn the owner has seen on a to-do nobody closed (t-read) is open work, Check and close on the To-dos page, so it is In progress, not Finished (#19378).",
       "source": [
         "web/src/lib/assistant-entries.ts assistantEntries",
         "web/src/lib/todo-triage.ts finishedAt",
@@ -1509,12 +1509,13 @@
       },
       "expected": {
         "needs_you": [],
-        "running": [],
+        "running": [
+          "task:t-read"
+        ],
         "shelved": [],
         "finished": [
           "task:t-other",
           "task:t-new",
-          "task:t-read",
           "task:t-seen",
           "task:t-accepted",
           "task:t-almost"
@@ -3417,6 +3418,120 @@
       }
     },
     {
+      "name": "supervised_delivery_hold_with_its_supervisor",
+      "description": "An Agent's closeout held a supervised task's delivery for the owner, but no review came since: the hub sends unblock supervisor (#13191). It is its supervisor's to turn into a real decision, park or send on, so it is in In progress with its supervisor reviewing, never in Needs you; the web lists it under Persona reviewing (web_review). Once the supervisor opens needs_user, the hold is unblock user again and the task is in Needs you. A client that does not know the value treats it as not the owner's.",
+      "source": [
+        "web/src/lib/assistant-entries.ts assistantEntries",
+        "android/core/domain/src/main/kotlin/persona/core/domain/tasks/AssistantEntries.kt assistantEntries",
+        "apple/Persona/Views/Assistant/Tasks/AssistantActionBar.swift AssistantEntries.split",
+        "server/internal/assistant/delivery.go currentDelivery",
+        "docs/assistant/agent-work.md"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main-chat",
+        "main": "main-chat",
+        "now": "2026-11-10T09:00:00Z",
+        "todos": [
+          {
+            "id": "t-held",
+            "title": "Send the sample notice",
+            "origin": "main-chat",
+            "created_at": "2026-11-10T08:00:00Z",
+            "updated_at": "2026-11-10T08:40:00Z",
+            "agents": [
+              {
+                "machine_id": "mac",
+                "session_id": "w-held",
+                "linked_at": "2026-11-10T08:00:00Z"
+              }
+            ],
+            "supervision": {
+              "supervisor": "main-chat",
+              "state": ""
+            },
+            "delivery": {
+              "state": "pr",
+              "gate": "Approve the test send after the deploy",
+              "unblock": "supervisor",
+              "at": "2026-11-10T08:40:00Z"
+            }
+          },
+          {
+            "id": "t-decided",
+            "title": "Publish the sample page",
+            "origin": "main-chat",
+            "created_at": "2026-11-10T07:00:00Z",
+            "updated_at": "2026-11-10T08:40:00Z",
+            "agents": [
+              {
+                "machine_id": "mac",
+                "session_id": "w-decided",
+                "linked_at": "2026-11-10T07:00:00Z"
+              }
+            ],
+            "supervision": {
+              "supervisor": "main-chat",
+              "state": "needs_user",
+              "reviews": [
+                {
+                  "at": "2026-11-10T08:45:00Z",
+                  "verdict": "needs_user",
+                  "reason": "Approve the release"
+                }
+              ]
+            },
+            "delivery": {
+              "state": "pr",
+              "gate": "Approve the release",
+              "unblock": "user",
+              "at": "2026-11-10T08:40:00Z"
+            }
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "mac",
+            "session_id": "w-held",
+            "title": "w-held",
+            "cwd": "/home/user/project",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T08:40:00Z",
+            "state_since": "2026-11-10T08:40:00Z"
+          },
+          {
+            "machine_id": "mac",
+            "session_id": "w-decided",
+            "title": "w-decided",
+            "cwd": "/home/user/project",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T08:40:00Z",
+            "state_since": "2026-11-10T08:40:00Z"
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "needs_you": [
+          "task:t-decided"
+        ],
+        "running": [
+          "task:t-held"
+        ],
+        "shelved": [],
+        "supervisor_review": [
+          "task:t-held"
+        ],
+        "web_review": [
+          "task:t-held"
+        ]
+      }
+    },
+    {
       "name": "personal_verification_needs_you_before_ask",
       "description": "A personal-verification task has one owner-action home, not running, shelved or completed.",
       "source": [
@@ -3476,6 +3591,9 @@
       },
       "expected": {
         "needs_you": [
+          "task:t-personal-check"
+        ],
+        "web_verify": [
           "task:t-personal-check"
         ],
         "running": [],
@@ -3546,6 +3664,9 @@
       },
       "expected": {
         "needs_you": [
+          "task:t-personal-check"
+        ],
+        "web_verify": [
           "task:t-personal-check"
         ],
         "running": [],

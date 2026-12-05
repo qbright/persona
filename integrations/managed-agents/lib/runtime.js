@@ -3,44 +3,58 @@
 // as items, sends messages and interrupts, starts new sessions on a configured agent, streams live text while a
 // session is watched, and asks the phone what the agent waits on a person for.
 
-import { readFile, writeFile, mkdir, rename, stat } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { readFile, writeFile, mkdir, rename, stat, unlink } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { createRuntime, interactionId, light, page, RpcError } from '../../runtime-sdk/index.js'
 import { ApiError, createClient } from './client.js'
-import { DEFAULT_CONFIG, loadConfig } from './config.js'
+import { defaultConfigPath, loadConfig, RUNTIME_ID, RUNTIME_NAME } from './config.js'
 import { answerOf, cardOf, deltaText, eventItems, lastText, logStatus, pendingAsks } from './map.js'
 import { createSecrets } from './secrets.js'
 
 const LIST_EVERY_MS = 30_000
 const CONFIG_EVERY_MS = 10_000
 const KEEP_STARTED = 200
+const SYNC_CONCURRENCY = 4
 
 /**
  * @param {object} o
- * @param {string} [o.configPath] the config file (default ~/.persona/managed-agents.json)
+ * @param {string} [o.configPath] the config file (default $PERSONA_HOME/managed-agents.json or ~/.persona/managed-agents.json)
  * @param {object} [o.config] a parsed config instead of the file (tests)
  * @param {string} [o.statePath] where the ids of sessions started from Persona are kept (no keys, no content)
  * @param {Function} [o.fetch] fetch for the REST calls (tests)
  * @param {object} [o.env] the environment key references read (env:, extension:)
  * @param {Function} [o.log]
+ * @param {number} [o.syncConcurrency] max concurrent /events sync calls (default 4)
  * Other options go to createRuntime (socketPath, listen, retryMs, answerFirst…).
  */
 export function createManagedAgentsRuntime(o = {}) {
-  const log = o.log ?? (() => {})
-  const secrets = createSecrets({ env: o.env ?? process.env, log, run: o.run, platform: o.platform })
-  const say = (m) => log(secrets.redact(m))
-  const configPath = o.configPath ?? DEFAULT_CONFIG
-  const statePath = o.statePath ?? `${dirname(configPath)}/managed-agents-state.json`
+  const env = o.env ?? process.env
+  const rawLog = o.log ?? o.runtimeOptions?.log ?? (() => {})
+  const secrets = createSecrets({ env, log: rawLog, run: o.run, platform: o.platform })
+  const say = (m) => rawLog(secrets.redact(m))
+  const configPath = o.configPath ?? (o.config ? undefined : defaultConfigPath(undefined, env))
+  const statePath = o.statePath ?? join(dirname(configPath ?? defaultConfigPath(undefined, env)), 'managed-agents-state.json')
   const pollScale = o.pollScale ?? 1
+  const syncConcurrency = Math.max(1, o.syncConcurrency ?? SYNC_CONCURRENCY)
 
-  let config = o.config ?? { runtime: 'managed-agents', name: 'Managed Agents', profiles: [], problems: [] }
+  let config = {
+    runtime: o.config?.runtime || RUNTIME_ID,
+    name: o.config?.name || RUNTIME_NAME,
+    profiles: o.config?.profiles ?? [],
+    problems: o.config?.problems ?? [],
+  }
   let configStamp = ''
-  const profiles = new Map() // id -> { profile, client, listUnsupported, rows: Map(maId -> session) }
+  const profiles = new Map() // id -> { profile, client, listUnsupported, rows: Map(maId -> session), polling }
   const sessions = new Map() // key -> session state
   let started = [] // [{profile, id}] started from Persona: listed even where the server has no list route
   const warned = new Set()
   const timers = new Set()
+  const pollTimers = new Map() // pid -> { ms, timer }
   let stopped = false
+  let stopCtl = new AbortController()
+  let loopsRunning = false
+  let rtStarted = false
+  let startupReconcile = false
   let rt
 
   const warnOnce = (key, msg) => {
@@ -50,45 +64,111 @@ export function createManagedAgentsRuntime(o = {}) {
   }
   const keyOf = (pid, maId) => `${pid}.${maId}`
   const history = (s) => `ma:${s.key}`
+  function sessionsChanged(delay) {
+    // The initial list can contain warm rows whose timestamp is too old for the SDK's recent window until their
+    // bounded event reads recover the last event's created_at. Do not publish that partial startup projection.
+    if (!startupReconcile) rt.sessionsChanged(delay)
+  }
 
-  function applyConfig(c) {
-    config = c
-    for (const p of c.problems ?? []) warnOnce(`problem:${p}`, `config: ${p}`)
-    const want = new Set(c.profiles.map((p) => p.id))
-    for (const id of profiles.keys()) {
-      if (!want.has(id)) {
-        profiles.delete(id)
-        for (const [k, s] of sessions) if (s.pid === id) dropSession(k)
-      }
-    }
-    for (const p of c.profiles) {
-      const had = profiles.get(p.id)
-      if (had && JSON.stringify(had.profile) === JSON.stringify(p)) continue
-      profiles.set(p.id, { profile: p, client: createClient(p, secrets, { fetch: o.fetch }), listUnsupported: false, rows: had?.rows ?? new Map() })
-      for (const s of sessions.values()) if (s.pid === p.id) s.client = profiles.get(p.id).client
-    }
-    rt?.launchersChanged(launchers())
-    rt?.sessionsChanged(0)
+  const sdkOptions = {
+    runtime: o.runtimeOptions?.runtime ?? config.runtime,
+    name: o.runtimeOptions?.name ?? config.name,
+    launchers: [],
+    launcher: undefined,
   }
 
   function launchers() {
     return config.profiles.filter((p) => p.start).map((p) => ({ name: p.start.launcher, display_name: p.start.label ?? p.name, agent: config.runtime, model: '' }))
   }
 
+  function makeRuntime() {
+    return createRuntime(driver, {
+      ...o.runtimeOptions,
+      runtime: sdkOptions.runtime,
+      name: sdkOptions.name,
+      version: o.runtimeOptions?.version ?? '0.1.0',
+      launchers: sdkOptions.launchers,
+      // A daemon's link passes one launcher on, named by daemons.json: the first profile that starts sessions.
+      launcher: sdkOptions.launcher,
+      log: say,
+      onHub: (connected) => {
+        if (rt?.connected) for (const s of sessions.values()) if (s.loaded) reconcileAsks(s)
+        o.runtimeOptions?.onHub?.(connected)
+      },
+    })
+  }
+
+  function applyConfig(c) {
+    const prevRuntime = sdkOptions.runtime
+    const prevName = sdkOptions.name
+    config = {
+      runtime: c?.runtime || RUNTIME_ID,
+      name: c?.name || RUNTIME_NAME,
+      profiles: c?.profiles ?? [],
+      problems: c?.problems ?? [],
+    }
+    for (const p of config.problems) warnOnce(`problem:${p}`, `config: ${p}`)
+    const want = new Set(config.profiles.map((p) => p.id))
+    for (const id of profiles.keys()) {
+      if (!want.has(id)) {
+        profiles.delete(id)
+        for (const [k, s] of sessions) if (s.pid === id) dropSession(k)
+      }
+    }
+    const nextRuntime = o.runtimeOptions?.runtime ?? config.runtime
+    const nextName = o.runtimeOptions?.name ?? config.name
+    const identityChanged = nextRuntime !== prevRuntime || nextName !== prevName
+    for (const p of config.profiles) {
+      const had = profiles.get(p.id)
+      if (had && JSON.stringify(had.profile) === JSON.stringify(p)) continue
+      const nextClient = createClient(p, secrets, { fetch: o.fetch })
+      profiles.set(p.id, { profile: p, client: nextClient, listUnsupported: false, rows: had?.rows ?? new Map(), polling: false })
+      for (const s of sessions.values()) {
+        if (s.pid !== p.id) continue
+        s.client = nextClient
+        if (s.stream) {
+          s.stream.abort()
+          s.stream = undefined
+        }
+        if (s.watched && p.stream && !stopped && !(rtStarted && identityChanged)) openStream(s)
+      }
+    }
+    sdkOptions.runtime = nextRuntime
+    sdkOptions.name = nextName
+    sdkOptions.launchers = launchers()
+    sdkOptions.launcher = sdkOptions.launchers[0]?.name
+    syncPollTimers()
+    if (!rtStarted) {
+      rt = makeRuntime()
+    } else if (identityChanged) {
+      for (const s of sessions.values()) {
+        for (const ctl of s.asking.values()) ctl.abort()
+        s.asking.clear()
+      }
+      rt.stop()
+      rt = makeRuntime()
+      if (!stopped) void rt.start().catch((err) => say(`reconnect: ${err.message}`))
+    } else {
+      rt?.launchersChanged(sdkOptions.launchers)
+      rt?.sessionsChanged(0)
+    }
+  }
+
   async function reloadConfig() {
     if (o.config) return
     let st
     try {
-      st = await stat(configPath)
+      st = await stat(configPath, { bigint: true })
     } catch {
       st = undefined
     }
-    const stamp = st ? `${st.mtimeMs}:${st.size}` : 'none'
+    const stamp = st ? `${st.ino}:${st.mtimeNs}:${st.size}` : 'none'
     if (stamp === configStamp) return
     configStamp = stamp
     try {
       applyConfig(await loadConfig(configPath, { log: say }))
       say(`config: ${config.profiles.length} profile(s) from ${configPath}`)
+      if (loopsRunning && !stopped) void refreshList().catch((err) => say(err.message))
     } catch (err) {
       say(`config: ${err.message}`)
     }
@@ -101,15 +181,23 @@ export function createManagedAgentsRuntime(o = {}) {
     } catch {}
   }
 
-  async function saveState() {
-    try {
-      await mkdir(dirname(statePath), { recursive: true, mode: 0o700 })
-      const tmp = `${statePath}.${process.pid}.tmp`
-      await writeFile(tmp, JSON.stringify({ started }), { mode: 0o600 })
-      await rename(tmp, statePath)
-    } catch (err) {
-      say(`state: ${err.message}`)
-    }
+  let stateSeq = 0
+  let stateChain = Promise.resolve()
+  function saveState() {
+    const snapshot = [...started]
+    const run = stateChain.then(async () => {
+      const tmp = `${statePath}.${process.pid}.${++stateSeq}.tmp`
+      try {
+        await mkdir(dirname(statePath), { recursive: true, mode: 0o700 })
+        await writeFile(tmp, JSON.stringify({ started: snapshot }), { mode: 0o600 })
+        await rename(tmp, statePath)
+      } catch (err) {
+        await unlink(tmp).catch(() => {})
+        say(`state: ${err.message}`)
+      }
+    })
+    stateChain = run.catch(() => {})
+    return run
   }
 
   // --- sessions ------------------------------------------------------------------------------------------------
@@ -130,16 +218,22 @@ export function createManagedAgentsRuntime(o = {}) {
   function dropSession(key) {
     const s = sessions.get(key)
     if (!s) return
+    s.watched = false
     s.stream?.abort()
+    s.stream = undefined
     for (const a of s.asking.values()) a.abort()
+    s.asking.clear()
     sessions.delete(key)
   }
 
   function sessionByKey(key) {
+    if (typeof key !== 'string') throw new RpcError('no Managed Agents session', 'not_found')
     const s = sessions.get(key)
     if (s) return s
     const dot = key.indexOf('.')
-    if (dot > 0 && profiles.has(key.slice(0, dot))) return sessionFor(key.slice(0, dot), key.slice(dot + 1))
+    const pid = dot > 0 ? key.slice(0, dot) : ''
+    const maId = dot > 0 ? key.slice(dot + 1) : ''
+    if (pid && maId && !/[\s/?#]/.test(maId) && profiles.has(pid)) return sessionFor(pid, maId)
     throw new RpcError(`no Managed Agents session ${key}`, 'not_found')
   }
 
@@ -159,11 +253,12 @@ export function createManagedAgentsRuntime(o = {}) {
     } catch (err) {
       s.failed = err.message
       if (err instanceof ApiError && err.status === 404) {
-        if (!s.loaded) sessions.delete(s.key) // asked about a session that is not ours (the node asks every runtime)
+        if (!s.loaded) dropSession(s.key) // asked about a session that is not ours (the node asks every runtime)
         throw new RpcError(err.message, 'not_found')
       }
       throw err
     }
+    if (stopped || sessions.get(s.key) !== s) return
     s.failed = ''
     const fresh = res.events.filter((e) => e && typeof e.id === 'string' && !s.ids.has(e.id) && typeof e.type === 'string')
     const from = s.events.length
@@ -181,13 +276,13 @@ export function createManagedAgentsRuntime(o = {}) {
     const wasLoaded = s.loaded
     s.loaded = true
     if (fresh.length > 0 || !wasLoaded) {
-      rt.append(s.key, { items: added.map(light), fromSeq: from, toSeq: s.events.length, history: history(s) })
-      if (fresh.some((e) => e.type.startsWith('session.status') || e.type === 'agent.message' || e.type === 'user.message')) s.active = Date.now()
-      rt.sessionsChanged(fresh.length > 0 ? 0 : 300)
+      rt?.append(s.key, { items: added.map(light), fromSeq: from, toSeq: s.events.length, history: history(s) })
+      if (wasLoaded && fresh.some((e) => e.type.startsWith('session.status') || e.type === 'agent.message' || e.type === 'user.message')) s.active = Date.now()
+      sessionsChanged(fresh.length > 0 ? 0 : 300)
     }
     if (logStatus(s.events) !== 'working' && s.deltas.size > 0) {
       s.deltas.clear()
-      rt.streamEnd(s.key)
+      rt?.streamEnd(s.key)
     }
     reconcileAsks(s)
   }
@@ -203,6 +298,7 @@ export function createManagedAgentsRuntime(o = {}) {
         s.asking.delete(id)
       }
     }
+    if (!rt?.connected) return
     for (const ask of pending) {
       const id = ask.event.id
       if (s.asking.has(id) || s.dismissed.has(id)) continue
@@ -249,7 +345,8 @@ export function createManagedAgentsRuntime(o = {}) {
     const s = sessions.get(keyOf(pr.profile.id, meta.id))
     const many = config.profiles.length > 1
     const agentName = meta.agentName || meta.agentId || 'Managed Agents'
-    const updated = s?.events.at(-1)?.processed_at ?? meta.updatedAt
+    const lastEvent = s?.events.at(-1)
+    const updated = lastEvent?.processed_at ?? lastEvent?.created_at ?? meta.updatedAt
     return {
       session_id: keyOf(pr.profile.id, meta.id),
       title: meta.title || agentName,
@@ -298,23 +395,39 @@ export function createManagedAgentsRuntime(o = {}) {
       }
       pr.rows = rows
     }
-    rt.sessionsChanged(0)
+    sessionsChanged(0)
   }
 
-  /** Sessions whose log is followed now: watched, running, waiting on someone, or busy in the last minutes. */
-  function followed() {
+  /** Sessions of one profile whose log is followed now: watched, running, waiting on someone, or busy in the last minutes. */
+  function followedFor(pr) {
     const out = []
+    const seen = new Set()
     const now = Date.now()
-    for (const pr of profiles.values()) {
-      for (const meta of pr.rows.values()) {
-        const s = sessions.get(keyOf(pr.profile.id, meta.id))
-        const recentMs = pr.profile.recentMinutes * 60_000
-        const st = statusOf(s, meta)
-        const recent = now - (Date.parse(meta.updatedAt) || 0) < recentMs || (s && now - s.active < recentMs)
-        if (s?.watched || st === 'working' || st === 'blocked' || recent) out.push(s ?? sessionFor(pr.profile.id, meta.id))
+    const recentMs = pr.profile.recentMinutes * 60_000
+    for (const meta of pr.rows.values()) {
+      const s = sessions.get(keyOf(pr.profile.id, meta.id))
+      const st = statusOf(s, meta)
+      const recent = now - (Date.parse(meta.updatedAt) || 0) < recentMs || (s && now - s.active < recentMs)
+      if (s?.watched || st === 'working' || st === 'blocked' || recent) {
+        const sess = s ?? sessionFor(pr.profile.id, meta.id)
+        if (sess && !seen.has(sess.key)) {
+          seen.add(sess.key)
+          out.push(sess)
+        }
       }
     }
-    for (const s of sessions.values()) if (s.watched && !out.includes(s)) out.push(s)
+    for (const s of sessions.values()) {
+      if (s.pid === pr.profile.id && s.watched && !seen.has(s.key)) {
+        seen.add(s.key)
+        out.push(s)
+      }
+    }
+    return out
+  }
+
+  function followed() {
+    const out = []
+    for (const pr of profiles.values()) out.push(...followedFor(pr))
     return out
   }
 
@@ -324,18 +437,78 @@ export function createManagedAgentsRuntime(o = {}) {
     timers.add(t)
   }
 
-  let pollBusy = false
-  async function poll() {
-    if (pollBusy || stopped) return
-    pollBusy = true
+  let activeSyncs = 0
+  const syncQueue = []
+  function runBounded(fn) {
+    return new Promise((resolve, reject) => {
+      const run = () => {
+        activeSyncs++
+        Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+          activeSyncs--
+          if (syncQueue.length > 0) syncQueue.shift()()
+        })
+      }
+      if (activeSyncs < syncConcurrency) run()
+      else syncQueue.push(run)
+    })
+  }
+
+  async function syncSessions(list) {
+    await Promise.all(list.map((s) => runBounded(() => (stopped ? undefined : sync(s).catch((err) => warnOnce(`sync:${s.key}:${err.code ?? err.message}`, `${s.key}: ${err.message}`))))))
+  }
+
+  async function pollProfile(pr) {
+    if (pr.polling || stopped) return
+    pr.polling = true
     try {
-      await Promise.all(followed().map((s) => sync(s).catch((err) => warnOnce(`sync:${s.key}:${err.code ?? err.message}`, `${s.key}: ${err.message}`))))
+      await syncSessions(followedFor(pr))
     } finally {
-      pollBusy = false
+      pr.polling = false
     }
   }
 
+  function syncPollTimers() {
+    if (!loopsRunning || stopped) return
+    for (const [pid, entry] of pollTimers) {
+      const pr = profiles.get(pid)
+      const wantMs = pr ? Math.max(20, Math.round(pr.profile.pollMs * pollScale)) : undefined
+      if (!pr || entry.ms !== wantMs) {
+        clearInterval(entry.timer)
+        pollTimers.delete(pid)
+      }
+    }
+    for (const [pid, pr] of profiles) {
+      if (pollTimers.has(pid)) continue
+      const ms = Math.max(20, Math.round(pr.profile.pollMs * pollScale))
+      const timer = setInterval(() => {
+        const cur = profiles.get(pid)
+        if (cur) void pollProfile(cur).catch((err) => say(err.message))
+      }, ms)
+      timer.unref?.()
+      pollTimers.set(pid, { ms, timer })
+    }
+  }
+
+  async function poll() {
+    if (stopped) return
+    await syncSessions(followed())
+  }
+
   // --- live text -------------------------------------------------------------------------------------------------
+
+  function sleepAbortable(ms, signal) {
+    if (signal?.aborted) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', done)
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      timer.unref?.()
+      signal?.addEventListener('abort', done, { once: true })
+    })
+  }
 
   function openStream(s) {
     const p = profiles.get(s.pid)?.profile
@@ -356,7 +529,8 @@ export function createManagedAgentsRuntime(o = {}) {
           warnOnce(`streamerr:${s.key}`, `${s.key}: ${err.message}`)
           backoff = Math.min(backoff * 2, 30_000)
         }
-        await new Promise((r) => setTimeout(r, backoff))
+        if (!s.watched || ctl.signal.aborted || stopped) break
+        await sleepAbortable(backoff, ctl.signal)
       }
       if (s.stream === ctl) s.stream = undefined
     }
@@ -385,7 +559,10 @@ export function createManagedAgentsRuntime(o = {}) {
     async listSessions() {
       const rows = []
       for (const pr of profiles.values()) for (const meta of pr.rows.values()) rows.push(rowOf(pr, meta))
-      return rt.recent(rows, { pinned: (r) => r.status === 'working' || r.status === 'blocked' })
+      return rt.recent(rows, {
+        updatedAt: (r) => Date.parse(r.updated_at) || 0,
+        pinned: (r) => r.status === 'working' || r.status === 'blocked',
+      })
     },
     async items(params) {
       const s = sessionByKey(params.session_id)
@@ -407,6 +584,7 @@ export function createManagedAgentsRuntime(o = {}) {
     },
     async image(params) {
       const s = sessionByKey(params.session_id)
+      if (!s.loaded) await sync(s)
       const img = s.images.get(params.item_id)
       if (!img) throw new RpcError(`no image ${params.item_id}`, 'not_found')
       return img
@@ -426,6 +604,7 @@ export function createManagedAgentsRuntime(o = {}) {
       try {
         await s.client.sendEvents(s.maId, [{ type: 'user.message', content }])
       } catch (err) {
+        if (err.status === 404 && !s.loaded) dropSession(s.key)
         throw new RpcError(err.message, err.status === 404 ? 'not_found' : 'send_failed', { delivered: err.status >= 400 && err.status < 500 ? 'none' : 'unknown' })
       }
       s.active = Date.now()
@@ -434,17 +613,25 @@ export function createManagedAgentsRuntime(o = {}) {
     },
     async interrupt(params) {
       const s = sessionByKey(params.session_id)
-      await s.client.sendEvents(s.maId, [{ type: 'user.interrupt' }])
-      for (const ctl of s.asking.values()) ctl.abort()
+      try {
+        await s.client.sendEvents(s.maId, [{ type: 'user.interrupt' }])
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          if (!s.loaded) dropSession(s.key)
+          throw new RpcError(err.message, 'not_found')
+        }
+        throw err
+      }
       s.active = Date.now()
       const until = Date.now() + 10_000 * pollScale
-      while (Date.now() < until) {
+      while (Date.now() < until && !stopped) {
         await sync(s).catch(() => {})
-        if (logStatus(s.events) !== 'working') {
+        const st = s.loaded ? logStatus(s.events) : 'unknown'
+        if (st === 'done' || st === 'terminated') {
           rt.streamEnd(s.key)
           return { settled: true }
         }
-        await new Promise((r) => setTimeout(r, 500 * pollScale))
+        await sleepAbortable(500 * pollScale, stopCtl.signal)
       }
       return {}
     },
@@ -488,44 +675,54 @@ export function createManagedAgentsRuntime(o = {}) {
     },
   }
 
-  rt = createRuntime(driver, {
-    runtime: config.runtime,
-    name: config.name,
-    version: '0.1.0',
-    launchers: launchers(),
-    // A daemon's link passes one launcher on, named by daemons.json: the first profile that starts sessions.
-    launcher: launchers()[0]?.name,
-    log: say,
-    ...o.runtimeOptions,
-  })
+  sdkOptions.launchers = launchers()
+  sdkOptions.launcher = sdkOptions.launchers[0]?.name
+  rt = makeRuntime()
 
   return {
-    runtime: rt,
+    get runtime() { return rt },
     sessions,
     profiles,
-    /** Reads the config and state, starts the loops, and connects (or listens, as a daemon). */
+    /** Reads the config and state, reconciles followed sessions, starts the loops, and connects (or listens, as a daemon). */
     async start() {
       stopped = false
+      stopCtl = new AbortController()
+      loopsRunning = false
+      rtStarted = false
       await loadState()
       if (o.config) applyConfig(o.config)
       else await reloadConfig()
-      if (!o.config) every(CONFIG_EVERY_MS, reloadConfig)
+      startupReconcile = true
+      try {
+        await refreshList().catch((err) => say(err.message))
+        await poll().catch((err) => say(err.message))
+      } finally {
+        startupReconcile = false
+      }
+      if (stopped) return undefined
+      loopsRunning = true
+      if (!o.config) every(CONFIG_EVERY_MS * pollScale, reloadConfig)
       every(LIST_EVERY_MS * pollScale, refreshList)
-      const tick = Math.min(...config.profiles.map((p) => p.pollMs), 3000) * pollScale
-      every(Math.max(50, tick), poll)
-      await refreshList().catch((err) => say(err.message))
+      syncPollTimers()
+      rtStarted = true
       return rt.start()
     },
     async stop() {
       stopped = true
+      stopCtl.abort()
+      loopsRunning = false
+      rtStarted = false
       for (const t of timers) clearInterval(t)
       timers.clear()
+      for (const entry of pollTimers.values()) clearInterval(entry.timer)
+      pollTimers.clear()
       for (const key of [...sessions.keys()]) dropSession(key)
-      rt.stop()
+      rt?.stop()
     },
     /** Lists again now (tests; a config change). */
     refresh: () => refreshList(),
     poll: () => poll(),
+    reload: () => reloadConfig(),
     secrets,
   }
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_schedule
+
 package assistant
 
 import (
@@ -6,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -269,7 +272,9 @@ func TestSupervisorRuns(t *testing.T) {
 	ctx := context.Background()
 	m, _ := s.fleetMachine("mac")
 	ft.f.hello.Assistant.MachineID = "mac"
-	ft.sessions("mac", proto.Session{SessionID: "bg", Agent: "claude", Cwd: m.assistantCwd(), Status: proto.StatusIdle, Model: "listed-model", Effort: "high", OutputTokens: 1234})
+	reviewer := proto.Session{SessionID: "bg", Agent: "claude", Cwd: m.assistantCwd(), Status: proto.StatusIdle, Model: "listed-model", Effort: "high"}
+	reviewer.SetOutputTokens(1234)
+	ft.sessions("mac", reviewer)
 	waitUntil(t, func() bool { _, ok := s.nodeSession("mac", "bg"); return ok })
 	if model, effort := s.supervisorRuns(ctx, "bg", supervisorOther); model != "listed-model" || effort != "high" {
 		t.Fatalf("as its node lists it: %q %q", model, effort)
@@ -284,21 +289,6 @@ func TestSupervisorRuns(t *testing.T) {
 	if d := s.roundRan("mac", "gone", map[string]any{"source": roundOwner}); len(d) != 1 {
 		t.Fatalf("a round of a conversation its node does not list: %v", d)
 	}
-}
-
-// planUpdateStore is planMemStore whose plans can also change state, so a task_plan starts on it.
-type planUpdateStore struct{ *planMemStore }
-
-func (m planUpdateStore) UpdateTaskPlan(_ context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
-	m.pmu.Lock()
-	defer m.pmu.Unlock()
-	p, ok := m.plans[id]
-	if !ok || p.State != from {
-		return false, nil
-	}
-	p.State, p.Tasks, p.UpdatedAt = to, tasks, at
-	m.plans[id] = p
-	return true, nil
 }
 
 // superviseRun is main's task flow plus one legacy background supervisor's work on a fresh manager, with patch saved
@@ -327,7 +317,12 @@ func superviseRun(t *testing.T, patch string) (run map[string]any, models []map[
 	waitFor(t, "main's supervision message", func() bool { return len(f.noticesTo("conv1")) == 1 })
 	// A legacy background conversation may still finish work assigned to it; no new one is started (#5732).
 	tellLegacyBackground(t, s, f, todo.ID, bg)
-	plain := func(v string) string { return strings.ReplaceAll(strings.ReplaceAll(v, todo.ID, "<todo>"), bg, "<bg>") }
+	// The relay id is made from the message and its time, each run's own (relay_once.go): the once_id below and, since
+	// #15564, the message-source block of the text carry it.
+	relayID := regexp.MustCompile(`relay-[0-9a-f]+`)
+	plain := func(v string) string {
+		return relayID.ReplaceAllString(strings.ReplaceAll(strings.ReplaceAll(v, todo.ID, "<todo>"), bg, "<bg>"), "<relay id>")
+	}
 	run = map[string]any{}
 	review := func(verdict, note string) {
 		t.Helper()
@@ -411,6 +406,15 @@ func TestSwitchingTheSuperviseModelChangesOnlyTheModel(t *testing.T) {
 	if len(inherit["sent a"].(string)) == 0 || len(base) == 0 {
 		t.Fatalf("the run sent nothing to compare: %v", inherit)
 	}
+	// The relay id is each run's own and compared as <relay id>: both runs must still carry it in a message-source block.
+	for name, run := range map[string]map[string]any{"inherited": inherit, "its own": own} {
+		notices, _ := run["to the main conversation"].([]string)
+		if !slices.ContainsFunc(notices, func(n string) bool {
+			return strings.Contains(n, `<persona-context kind="message-source"`) && strings.Contains(n, `"relay_id":"<relay id>"`)
+		}) {
+			t.Fatalf("%s: no message-source block with a relay id in the main conversation: %q", name, notices)
+		}
+	}
 	for _, k := range slices.Sorted(maps.Keys(own)) {
 		if !reflect.DeepEqual(inherit[k], own[k]) {
 			t.Errorf("%s changed with the model:\n inherited: %s\n its own:   %s", k, clip(fmt.Sprint(inherit[k]), 400), clip(fmt.Sprint(own[k]), 400))
@@ -435,11 +439,11 @@ func TestSwitchingTheSuperviseModelChangesOnlyTheModel(t *testing.T) {
 	}
 }
 
-// The main chat's rule for a task's model (#5086) speaks of tiers and names no provider's model, and says what to do
-// when the tiers cannot be told apart.
+// The main chat's rule for a task's model (#5086) treats tier as a preset shortcut by kind of work (#14700),
+// passes explicit user-requested models verbatim without naming any provider's model, and says what to do when no preset fits.
 func TestTaskModelRuleNamesNoModel(t *testing.T) {
 	md := prompts.RenderAssistantClaudeMD(prompts.AssistantClaudeMD{})
-	_, rest, ok := strings.Cut(md, "任务用哪一档模型")
+	_, rest, ok := strings.Cut(md, "`tier` 是按活类型挑的预设快捷方式")
 	if !ok {
 		t.Fatal("CLAUDE.md has no rule for a task's model")
 	}
@@ -447,7 +451,7 @@ func TestTaskModelRuleNamesNoModel(t *testing.T) {
 	if !ok {
 		t.Fatal("the rule does not end with stating the choice in why")
 	}
-	for _, want := range []string{"低一档", "`medium`", "日常主力那一档", "最高一档", "先提高 `effort`", "`effort` 留空", "`tier`、`model`、`effort` 都留空", "而不是「模型设置」里 Agents 的默认", "永远优先"} {
+	for _, want := range []string{"不按强弱排档", "`medium`", "先提高 `effort`", "`effort` 留空", "无合适预设则留空走默认", "照原话写进 `model`", "不换模型"} {
 		if !strings.Contains(rule, want) {
 			t.Errorf("the rule lacks %q", want)
 		}

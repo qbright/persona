@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,11 +22,13 @@ import (
 // (docs/server/launcher-health.md, "A launcher the computer doesn't have").
 
 // startPick is what a start's caller named itself, before a tier and Model configuration › Agents fill in the rest.
-// ultracode is the tri-state the caller gave (nil: it said nothing, false: it explicitly asked for it off). permission
+// ultracode is the tri-state the caller gave (nil: it said nothing, false: it explicitly asked for it off). agyMode is
+// the same for Antigravity execution modes (nil: caller omitted it, "": caller explicitly opted out). permission
 // is a task's permission mode as it stood before the launcher that runs set it (launchPick only; pickOf leaves it "").
 type startPick struct {
 	launcher, effort, model, speed, tier, permission string
 	ultracode                                        *bool
+	agyMode                                          *string
 	// The caller or preset selected omp with no model before Model Settings were applied.
 	ompModelDefault bool
 }
@@ -36,19 +39,19 @@ type startPick struct {
 // neither field and still gives way to one the computer has.
 func (p startPick) explicitLauncher() bool { return p.launcher != "" || p.tier != "" }
 
-// launchPick is what task t holds of its launch now, as pickOf reads it from a start's params, with its ultracode.
+// launchPick is what task t holds of its launch now, as pickOf reads it from a start's params, with its ultracode and agy_mode.
 func (t *PlanTask) launchPick() startPick {
 	return startPick{launcher: strings.TrimSpace(t.Launcher), effort: strings.TrimSpace(t.Effort),
 		model: strings.TrimSpace(t.Model), speed: strings.TrimSpace(t.Speed), tier: strings.TrimSpace(t.Tier), permission: strings.TrimSpace(t.Permission),
-		ultracode: copyBool(t.Ultracode)}
+		ultracode: copyBool(t.Ultracode), agyMode: copyString(t.AgyMode)}
 }
 
 // startFill is what a start-defaults policy filled in on one start try: a preset (which then decided the launcher,
 // model, effort, tier, and with the agent it runs the permission mode its launcher sets), the policy's effort, its
-// ultracode. A rule that fits but fills nothing leaves it empty, and the start is the one without the feature.
-type startFill struct{ preset, effort, ultracode bool }
+// ultracode, or its agy_mode. A rule that fits but fills nothing leaves it empty, and the start is the one without the feature.
+type startFill struct{ preset, effort, ultracode, agyMode bool }
 
-func (f startFill) any() bool { return f.preset || f.effort || f.ultracode }
+func (f startFill) any() bool { return f.preset || f.effort || f.ultracode || f.agyMode }
 
 // startNamed is what a start try put in place of the launch resolved for its task, which the task names from then on
 // (storedLaunch): launcher, the launcher (its tier goes with it) the computer has for a default it lacks (#2661) or an
@@ -60,10 +63,12 @@ type startNamed struct{ launcher, noModel, effort bool }
 // (callerPick), not what this try resolved for it from a tier, Model configuration › Agents or a start-defaults
 // policy. Those are for that one start (the Agent's session shows what it runs with, a failed start's error args its
 // launcher): kept with the task, a retry (task_retry, the card's Retry), a remedy or a queued start, which read the
-// task back from the store, would take them for the task's own choice and stay on them after the default or the
-// tier's model changed (#12618). What this try put in place of the resolved launch (startNamed) is kept, as the card
+// task back from the store, would take them for the task's own choice and stay on them after the default changed
+// (#12618). The candidate a tier gave the start is recorded apart, as the hub's Dispatch: the next Agent of the task
+// keeps it while the tier still lists it (candidate_keep.go, #14701), without it ever becoming the task's own launch,
+// so a changed tier or profile still decides once the candidate is gone. What this try put in place of the resolved launch (startNamed) is kept, as the card
 // shows it, unless a policy's preset (or, for the effort, the policy's effort) decided it. The permission mode is the
-// one this try settled, except one a policy's preset brought.
+// one this try settled, except one a policy's preset brought. CallerPermission separately drives the next start.
 func (t PlanTask) storedLaunch() startPick {
 	kept := t.launchPick()
 	if t.callerPick == nil {
@@ -72,6 +77,12 @@ func (t PlanTask) storedLaunch() startPick {
 	own := *t.callerPick
 	ran := kept
 	kept.launcher, kept.model, kept.effort, kept.speed, kept.tier = own.launcher, own.model, own.effort, own.speed, own.tier
+	if t.startFilled.preset {
+		kept.permission = own.permission
+		if t.CallerPermission != nil && *t.CallerPermission == "" {
+			kept.permission = ran.permission
+		}
+	}
 	if named := t.startNamed; !t.startFilled.preset {
 		if named.launcher {
 			kept.launcher, kept.tier = ran.launcher, ""
@@ -83,11 +94,11 @@ func (t PlanTask) storedLaunch() startPick {
 			kept.effort = ran.effort
 		}
 	}
-	if t.startFilled.preset {
-		kept.permission = own.permission
-	}
 	if t.startFilled.ultracode {
 		kept.ultracode = copyBool(own.ultracode)
+	}
+	if t.startFilled.agyMode {
+		kept.agyMode = copyString(own.agyMode)
 	}
 	return kept
 }
@@ -98,6 +109,15 @@ func copyBool(b *bool) *bool {
 		return nil
 	}
 	v := *b
+	return &v
+}
+
+// copyString is a copy of an optional string override, so the copy and the original never change together.
+func copyString(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	v := *s
 	return &v
 }
 
@@ -153,14 +173,25 @@ func (a startAgent) supportsPermissionMode(mode string) bool {
 func (s *Service) fitNewLauncher(ctx context.Context, m Device, own startPick, params map[string]any) (string, startAgent, error) {
 	note, agent, err := s.fitLauncher(ctx, m, own, params)
 	if err == nil {
+		err = s.fitStartModel(ctx, m, own, agent, params) // the model on the launcher it starts with (launcher_model_fit.go)
+	}
+	if err == nil {
 		err = s.applyOmpStartDefaults(ctx, m, own, agent, params)
 	}
 	return note, agent, err
 }
 
+func ompStartModelTaskHost(m Device, params map[string]any) bool {
+	host, _ := params["host"].(string)
+	if host == "" {
+		host = proto.EngineHostsOf(m.Engine).Default
+	}
+	return host == "" || host == proto.EngineHerdr || host == proto.EngineOrca
+}
+
 func (s *Service) applyOmpStartDefaults(ctx context.Context, m Device, own startPick, agent startAgent, params map[string]any) error {
 	declared, _ := params["agent_type"].(string)
-	if params["launcher"] != "omp" || agent.agent != "omp" || (declared != "" && declared != "omp") || !herdrTaskHost(m, params) {
+	if params["launcher"] != "omp" || agent.agent != "omp" || (declared != "" && declared != "omp") || !ompStartModelTaskHost(m, params) {
 		return nil
 	}
 	if source := compat.Source(agent.source); source != "" && source != "builtin" && !machineSource(source) {
@@ -208,7 +239,7 @@ func launcherKindSnapshot(discovered, overrides []ConfiguredLauncher, name strin
 	}
 	if kind == "" {
 		switch name {
-		case "claude", "codex", "traex":
+		case "claude", "codex", "traex", "agy":
 			kind = name
 		}
 	}
@@ -249,14 +280,25 @@ func (a startAgent) allowAllOver(mode string) bool {
 // fitLauncher holds params' launcher (resolveStart's) to what computer m can start. One the caller named, or an
 // explicit tier resolved to, that m does not have is refused, naming the ones it has: both are caller choices the
 // start must not quietly replace (#12032). One a default gave (only the agent.new binding or a profile) gives way to
-// one m has (launcherInstead), with that launcher's own default model and the caller's effort; note says so in the
+// one m has (launcherInstead), with that launcher's own default model unless the caller named a model, and with the
+// caller's effort; note says so in the
 // user's language, for the task's why and the tool's answer. A list that can't be read (m offline, a timeout) counts
-// as having it, as mainChatFit does: nothing is refused or replaced on a guess. What the launcher runs comes from the
-// same list, so a caller changing permissions by it does not have to ask for it again.
+// as having it, as mainChatFit does: nothing is refused or replaced on a guess. A default of Claude's desktop app gives
+// way the same on every start but a person's New Agent, list or not (models_desktop.go). What the launcher runs comes
+// from the same list, so a caller changing permissions by it does not have to ask for it again.
 func (s *Service) fitLauncher(ctx context.Context, m Device, own startPick, params map[string]any) (note string, agent startAgent, err error) {
+	ctx = withLauncherStartRead(ctx) // the start acts on this list: ask again past a remembered read failure
 	name, _ := params["launcher"].(string)
 	if proto.IsExternalLauncher(name) {
 		return "", startAgent{}, i18n.Err("external-adapter.purpose_unsupported")
+	}
+	strict := own.explicitLauncher() || params["require_launcher"] == true
+	withoutList, scopeErr := s.launcherWithoutInventory(ctx, m.ID, name)
+	if scopeErr != nil {
+		placementOf(ctx).hit(m.ID, "launcher_missing", i18n.Args{"launcher": name})
+		if strict {
+			return "", startAgent{}, scopeErr
+		}
 	}
 	asked, _ := params["host"].(string)
 	if host := agentStartHost(m, asked); host != "" {
@@ -265,40 +307,43 @@ func (s *Service) fitLauncher(ctx context.Context, m Device, own startPick, para
 			return note, agent, err
 		}
 	}
-	if s.launcherEverywhere(ctx, name) {
-		if name == "" || name == "claude" {
-			return "", startAgent{agent: "claude", snapshot: "claude"}, nil
-		}
-		for _, l := range s.storedLaunchers(ctx) {
-			if l.Name == name {
-				return "", startAgent{agent: l.AgentType(), snapshot: l.AgentType(), source: "persona"}, nil
-			}
-		}
-		return "", startAgent{}, nil
+	if withoutList.agent != "" {
+		return "", withoutList, nil
 	}
+	// The desktop app's launcher as a default opens only a person's New Agent start in the app: any other start gives
+	// way as on a computer without it, whatever its list says (models_desktop.go).
+	appDefault := !own.explicitLauncher() && !personStart(ctx) && s.desktopAppProvider(ctx, launcherProvider(name))
 	list, known := s.launchersHere(withUnhidden(ctx, name), m.ID) // a hidden default still runs (#4659)
-	if !known {
+	if !known && !appDefault && scopeErr == nil {
 		return "", s.lastSeenAgent(ctx, m.ID, name), nil
 	}
+	list = s.launchersWithinScope(ctx, m.ID, list)
 	discovered := make([]ConfiguredLauncher, 0, len(list))
 	for _, l := range list {
 		discovered = append(discovered, ConfiguredLauncher{Launcher: l})
 	}
 	overrides := s.hello(ctx).Models.Launchers[m.ID]
 	agentOf := configuredStartAgentLookup(discovered, overrides)
-	if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == name }) {
+	here := slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == name })
+	if here && !appDefault {
 		return "", agentOf(name), nil
 	}
-	if own.explicitLauncher() {
+	if known && !here {
+		placementOf(ctx).hit(m.ID, "launcher_missing", i18n.Args{"launcher": name})
+	}
+	if strict {
 		return "", startAgent{}, i18n.Err("assistant-tasks.launcher_not_on_machine", i18n.Args{
 			"machine": firstNonEmpty(m.Name, m.ID), "launcher": name, "launchers": strings.Join(launcherNamesOn(m, list), ", "),
 		})
 	}
-	to := launcherInstead(m, list)
-	for _, k := range []string{"model", "effort", "model_fingerprint", "speed", "permission_mode"} {
+	to := launcherInsteadForFamily(m, list, s.preferredReplacementKind(ctx, m.ID, name))
+	for _, k := range []string{"model", "effort", "model_fingerprint", "proc_fingerprint", "speed", "permission_mode"} {
 		delete(params, k)
 	}
 	params["launcher"] = to
+	if own.model != "" {
+		params["model"] = own.model
+	}
 	if own.effort != "" {
 		params["effort"] = own.effort
 	}
@@ -311,10 +356,25 @@ func (s *Service) fitLauncher(ctx context.Context, m Device, own startPick, para
 	if err := s.applyModel(ctx, "agent.new", params); err != nil {
 		return "", startAgent{}, err
 	}
-	s.logf("start on %s: launcher %s is not there, using %s", m.ID, name, to)
-	note = i18n.T(s.lang(ctx), "assistant-tasks.launcher_swapped", i18n.Args{
-		"launcher": name, "machine": firstNonEmpty(m.Name, m.ID), "to": to,
-	})
+	args := i18n.Args{"launcher": name, "machine": firstNonEmpty(m.Name, m.ID), "to": to}
+	if own.model != "" {
+		args["model"] = own.model
+	}
+	key := "assistant-tasks.launcher_swapped"
+	switch {
+	case appDefault && own.model != "":
+		key = "assistant-tasks.launcher_desktop_default_model"
+	case appDefault:
+		key = "assistant-tasks.launcher_desktop_default"
+	case own.model != "":
+		key = "assistant-tasks.launcher_swapped_model"
+	}
+	if appDefault {
+		s.logf("start on %s: launcher %s opens only a person's New Agent start, using %s", m.ID, name, to)
+	} else {
+		s.logf("start on %s: launcher %s is not there, using %s", m.ID, name, to)
+	}
+	note = i18n.T(s.lang(ctx), key, args)
 	current, _ := params["launcher"].(string)
 	return note, agentOf(current), nil
 }
@@ -341,7 +401,7 @@ func (s *Service) lastSeenAgent(ctx context.Context, machine, name string) start
 			}
 		}
 		if len(configured) == 0 {
-			return startAgent{}
+			break
 		}
 		for _, l := range sessionLaunchers(configured, overrides) {
 			if l.Name == name {
@@ -351,6 +411,9 @@ func (s *Service) lastSeenAgent(ctx context.Context, machine, name string) start
 			}
 		}
 	}
+	if name == "agy" {
+		return startAgent{agent: "agy", snapshot: "agy"}
+	}
 	return startAgent{}
 }
 
@@ -359,7 +422,18 @@ func (s *Service) lastSeenAgent(ctx context.Context, machine, name string) start
 // list can't be read, or the answer names none of its own: a node that read its shell lists plain claude at least
 // (node mergeLaunchers), so such an answer is no list. The hub-added built-in is not evidence of a readable list.
 func (s *Service) launchersHere(ctx context.Context, machine string) (list []proto.Launcher, known bool) {
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if memo := taskViewMemoFrom(ctx); memo != nil && ctx.Value(launcherRefreshKey{}) != true {
+		list = memo.here.read(taskViewCatalogKeyFor(ctx, machine, ""), func() []proto.Launcher {
+			found, _ := s.readLaunchersHere(ctx, machine)
+			return found
+		})
+		return list, list != nil
+	}
+	return s.readLaunchersHere(ctx, machine)
+}
+
+func (s *Service) readLaunchersHere(ctx context.Context, machine string) (list []proto.Launcher, known bool) {
+	cctx, cancel := launcherlist.WithBudget(ctx, 10*time.Second, launcherSyncTimeout)
 	defer cancel()
 	list, err := s.machineLaunchers(cctx, machine)
 	if err != nil || !slices.ContainsFunc(list, func(l proto.Launcher) bool {
@@ -377,29 +451,115 @@ func (s *Service) launchersHere(ctx context.Context, machine string) (list []pro
 	return list, true
 }
 
-// launcherEverywhere: every machine has name (plain claude; a managed launcher, which the node runs through personad
-// launch), so its list need not be asked.
-func (s *Service) launcherEverywhere(ctx context.Context, name string) bool {
-	return !proto.IsExternalLauncher(name) && (name == "" || name == "claude" || slices.ContainsFunc(s.storedLaunchers(ctx), func(l storedLauncher) bool { return l.Name == name }))
+// launcherWithoutInventory recognizes built-ins and managed launchers whose scope permits the destination.
+// Other launchers need the destination's inventory to establish what they run.
+func (s *Service) launcherWithoutInventory(ctx context.Context, machine, name string) (startAgent, error) {
+	if name == "" || name == "claude" {
+		return startAgent{agent: "claude", snapshot: "claude"}, nil
+	}
+	if proto.IsExternalLauncher(name) {
+		return startAgent{}, nil
+	}
+	l, ok := s.managedNamed(ctx, name)
+	if !ok {
+		return startAgent{}, nil
+	}
+	if err := s.managedLauncherScopeErr(ctx, machine, l); err != nil {
+		return startAgent{}, err
+	}
+	agent := l.AgentType()
+	return startAgent{agent: agent, snapshot: agent, source: "persona"}, nil
 }
 
-// launcherInstead is the launcher a default m does not have gives way to: plain claude when m has Claude Code (its
-// node said a version, or its list names claude), else the first in its list that starts an agent with a prompt (not a
-// runtime's), else claude all the same.
-func launcherInstead(m Device, list []proto.Launcher) string {
-	if m.ClaudeVersion != "" || slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "claude" }) {
+// launchersWithinScope removes stale or colliding inventory names that a start would refuse.
+func (s *Service) launchersWithinScope(ctx context.Context, machine string, list []proto.Launcher) []proto.Launcher {
+	ctx = withManagedSnapshot(ctx, s.storedLaunchers(ctx))
+	return slices.DeleteFunc(list, func(l proto.Launcher) bool {
+		return s.launcherScopeErr(ctx, machine, l.Name) != nil
+	})
+}
+
+// preferredReplacementKind resolves the explicit agent family ("claude", "agy", "codex", ...) of a default launcher
+// from managed metadata, hub launcher overrides, persisted last-seen launcher snapshots, or canonical built-in names.
+// Unknown custom wrappers without agent metadata return "" so launcherInsteadForFamily keeps generic replacement order
+// instead of assuming Claude.
+func (s *Service) preferredReplacementKind(ctx context.Context, machine, name string) string {
+	if name == "" {
+		return ""
+	}
+	if name == claudeDesktopLauncher {
 		return "claude"
 	}
-	if i := slices.IndexFunc(list, startableLauncher); i >= 0 {
-		return list[i].Name
+	if managed, ok := s.managedNamed(ctx, name); ok {
+		return replacementAgentKind(name, managed.AgentType())
 	}
-	return "claude"
+	for _, l := range s.hello(ctx).Models.Launchers[machine] {
+		if l.Name == name && l.AgentType != "" && l.Source != proto.ExternalLauncherSource && !proto.IsExternalLauncher(l.Name) {
+			return replacementAgentKind(name, l.AgentType)
+		}
+	}
+	if last := s.lastSeenAgent(ctx, machine, name); last.snapshot != "" {
+		return replacementAgentKind(name, last.snapshot)
+	}
+	if seen, _ := s.zshrcLaunchersLastSeen(ctx); len(seen) > 0 {
+		for _, z := range seen {
+			for _, l := range z.Launchers {
+				if l.Name == name && l.Agent != "" {
+					return replacementAgentKind(name, l.Agent)
+				}
+			}
+		}
+	}
+	return replacementAgentKind(name, "")
 }
 
-// startableLauncher: l starts an agent with a prompt: one of the machine's own, or a managed one (healthLaunchers).
+// launcherInstead is the launcher a default m does not have gives way to:
+// Antigravity (agy) first when m offers it, then Claude Code (plain claude first
+// when m has it), then other non-Codex startable launchers, with Codex as a last-resort
+// fallback, and plain claude when none is listed.
+func launcherInstead(m Device, list []proto.Launcher) string {
+	return launcherInsteadForFamily(m, list, "")
+}
+
+// launcherInsteadForFamily prefers a startable launcher of preferredKind (when known and present on m) before falling
+// back to the generic launcherInstead order (agy > Claude family > other non-Codex > Codex).
+func launcherInsteadForFamily(m Device, list []proto.Launcher, preferredKind string) string {
+	var candidates []proto.Launcher
+	hasPlainClaude := m.ClaudeVersion != "" || slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "claude" })
+	if hasPlainClaude {
+		candidates = append(candidates, proto.Launcher{Name: "claude", Agent: "claude"})
+	}
+	for _, l := range list {
+		if !startableLauncher(l) || l.RemoteAgent { // agy on remote agents runs only when someone picks it
+			continue
+		}
+		if l.Name == "claude" && hasPlainClaude {
+			continue
+		}
+		candidates = append(candidates, l)
+	}
+	if len(candidates) == 0 {
+		return "claude"
+	}
+	if preferredKind != "" {
+		for _, c := range candidates {
+			if replacementAgentKind(c.Name, c.Agent) == preferredKind {
+				return c.Name
+			}
+		}
+	}
+	ordered := selectReplacementCandidates(candidates, func(l proto.Launcher) (string, string) {
+		return l.Name, l.Agent
+	}, false)
+	return ordered[0].Name
+}
+
+// startableLauncher: l starts an agent with a prompt: one of the machine's own, a managed one, or the Antigravity
+// companion (healthLaunchers). Desktop apps and external adapters stay explicit picks only.
 func startableLauncher(l proto.Launcher) bool {
+	src := compat.Source(l.Source)
 	return l.Name != "" && !proto.IsExternalLauncher(l.Name) && l.Source != proto.ExternalLauncherSource &&
-		(l.Source == "" || machineSource(l.Source) || compat.Source(l.Source) == "persona")
+		(l.Source == "" || machineSource(l.Source) || src == "persona" || src == proto.HostAgy)
 }
 
 // launcherNamesOn are the names a refusal lists: plain claude first when m has Claude Code, then its list's.

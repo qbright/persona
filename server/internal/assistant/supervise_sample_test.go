@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -30,19 +32,6 @@ func finishTurn(t *testing.T, s *Service, f *fakeHub, judge string) {
 	f.mu.Unlock()
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "做完了，证据见 PR\n交付：已上线并实测；卡点：无；谁来解：无", 0)
-}
-
-func reviewSignal(s *Service, id string) (superviseSignal, bool) {
-	b := &s.supervise
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	g, ok := b.pending[id+"|"+sigReview]
-	return g, ok
-}
-
-func sampleAt(t *testing.T, s *Service, pct int) {
-	t.Helper()
-	setSettings(t, s, func(v *Settings) { v.ReviewSamplePercent = &pct })
 }
 
 // A passed judge check is delivery evidence, never acceptance. Even when sampling would skip review, the task stays
@@ -124,7 +113,7 @@ func TestDefaultReviewsEveryTask(t *testing.T) {
 // The judge is asked for the checks only while spot-checking is on, and its answer is matched to the ledger's criteria.
 func TestJudgeAsksForChecksOnlyWhenSampling(t *testing.T) {
 	in := taskDoneInput{Owner: "Alex", Title: "Fix the login retry", Criteria: []string{"PR merged", "deployed"},
-		Replies: []prompts.TaskDoneReply{doneReply("Deployed and verified.")}}
+		Replies: []taskDoneReply{doneReply("Deployed and verified.")}}
 	m := &cannedJSON{answer: `{"verdict":"done","reason":"ok","delivery":"live","checks":[{"criterion":"x","checkable":true,"met":true,"evidence":"e"}]}`}
 	c, err := judgeTaskDoneWith(context.Background(), m, in)
 	if err != nil {
@@ -232,7 +221,7 @@ func TestMisalignedChecksDoNotPass(t *testing.T) {
 // Live counts only on the judge's own word: the agent's delivery line alone does not let it close.
 func TestAutoCheckLiveIsTheJudgesOwn(t *testing.T) {
 	in := taskDoneInput{Title: "t", Criteria: []string{"PR merged"}, Checks: true,
-		Replies: []prompts.TaskDoneReply{doneReply("done\n交付：已上线并实测；卡点：无；谁来解：无")}}
+		Replies: []taskDoneReply{doneReply("done\n交付：已上线并实测；卡点：无；谁来解：无")}}
 	m := &cannedJSON{answer: `{"verdict":"done","reason":"ok","checks":[{"criterion":"PR merged","checkable":true,"met":true,"evidence":"e"}]}`}
 	c, err := judgeTaskDoneWith(context.Background(), m, in)
 	if err != nil {

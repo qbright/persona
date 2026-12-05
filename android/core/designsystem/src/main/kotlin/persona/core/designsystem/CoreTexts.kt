@@ -136,6 +136,15 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.CodexWaiting -> R.string.designsystem_core_codex_waiting
     CoreText.Key.StateNotRunning -> R.string.designsystem_core_state_not_running
     CoreText.Key.StateUnknown -> R.string.designsystem_core_state_unknown
+    CoreText.Key.StateError -> R.string.designsystem_core_state_error
+    CoreText.Key.StateDone -> R.string.designsystem_core_state_done
+    CoreText.Key.PhaseIdle -> R.string.designsystem_core_phase_idle
+    CoreText.Key.ReasonRestarted -> R.string.designsystem_core_reason_restarted
+    CoreText.Key.ReasonRestartedResumable -> R.string.designsystem_core_reason_restarted_resumable
+    CoreText.Key.ReasonModelError -> R.string.designsystem_core_reason_model_error
+    CoreText.Key.ReasonUsageLimit -> R.string.designsystem_core_reason_usage_limit
+    CoreText.Key.ReasonCardsHeld -> R.string.designsystem_core_reason_cards_held
+    CoreText.Key.ReasonTerminalDialog -> R.string.designsystem_core_reason_terminal_dialog
     CoreText.Key.AgentsNoTodo -> R.string.designsystem_core_agents_no_todo
     CoreText.Key.AgentsManual -> R.string.designsystem_core_agents_manual
     CoreText.Key.AgentsQuietSpaces -> R.string.designsystem_core_agents_quiet_spaces
@@ -245,12 +254,21 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.EngineFound -> R.string.designsystem_core_engine_found
     CoreText.Key.EngineFoundVersion -> R.string.designsystem_core_engine_found_version
     CoreText.Key.EngineMissing -> R.string.designsystem_core_engine_missing
+    CoreText.Key.EngineStopped -> R.string.designsystem_core_engine_stopped
+    CoreText.Key.EngineStoppedVersion -> R.string.designsystem_core_engine_stopped_version
+    CoreText.Key.EngineIncompatibleVersion -> R.string.designsystem_core_engine_incompatible_version
     CoreText.Key.EngineFooter -> R.string.designsystem_core_engine_footer
     CoreText.Key.EngineFooterOffline -> R.string.designsystem_core_engine_footer_offline
     CoreText.Key.EngineFooterNone -> R.string.designsystem_core_engine_footer_none
     CoreText.Key.EngineFooterNoneOffline -> R.string.designsystem_core_engine_footer_none_offline
     CoreText.Key.EngineSwitched -> R.string.designsystem_core_engine_switched
     CoreText.Key.EngineSavedOffline -> R.string.designsystem_core_engine_saved_offline
+    CoreText.Key.EngineSetNotice -> R.string.designsystem_core_engine_set_notice
+    CoreText.Key.EngineFooterSet -> R.string.designsystem_core_engine_footer_set
+    CoreText.Key.EngineFooterSetOffline -> R.string.designsystem_core_engine_footer_set_offline
+    CoreText.Key.EngineFooterSetOne -> R.string.designsystem_core_engine_footer_set_one
+    CoreText.Key.EngineFooterSetOneOffline -> R.string.designsystem_core_engine_footer_set_one_offline
+    CoreText.Key.EngineDefaultChanged -> R.string.designsystem_core_engine_default_changed
     CoreText.Key.ToolRun -> R.string.designsystem_core_tool_run
     CoreText.Key.ToolRead -> R.string.designsystem_core_tool_read
     CoreText.Key.ToolEdit -> R.string.designsystem_core_tool_edit
@@ -383,6 +401,8 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.ChannelsUnsupported -> R.string.designsystem_core_channels_unsupported
     CoreText.Key.ChannelNotFound -> R.string.designsystem_core_channel_not_found
     CoreText.Key.InteractionGone -> R.string.designsystem_core_interaction_gone
+    CoreText.Key.CodexAnswerUnconfirmed -> R.string.designsystem_core_codex_answer_unconfirmed
+    CoreText.Key.CodexAnswerGone -> R.string.designsystem_core_codex_answer_gone
     CoreText.Key.InteractionExpired -> R.string.designsystem_core_interaction_expired
     CoreText.Key.InteractionCancelled -> R.string.designsystem_core_interaction_cancelled
     CoreText.Key.InteractionDismissed -> R.string.designsystem_core_interaction_dismissed
@@ -430,6 +450,10 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.TodoWorking -> R.string.designsystem_core_todo_working
     CoreText.Key.TodoFollowUp -> R.string.designsystem_core_todo_follow_up
     CoreText.Key.TodoNotStarted -> R.string.designsystem_core_todo_not_started
+    CoreText.Key.HubChecking -> R.string.designsystem_core_hub_checking
+    CoreText.Key.HubBuilding -> R.string.designsystem_core_hub_building
+    CoreText.Key.HubBackingUp -> R.string.designsystem_core_hub_backing_up
+    CoreText.Key.HubApplyingBackup -> R.string.designsystem_core_hub_applying_backup
     CoreText.Key.HubDownloading -> R.string.designsystem_core_hub_downloading
     CoreText.Key.HubWaitingIdle -> R.string.designsystem_core_hub_waiting_idle
     CoreText.Key.HubWaitingBusy -> -R.plurals.designsystem_core_hub_waiting_busy

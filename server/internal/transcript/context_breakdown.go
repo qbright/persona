@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -123,6 +124,124 @@ type skippedFrame struct {
 	hasData       bool
 	isToolResult  bool
 	pendingImages int64
+}
+
+// TopLevelPermissionMode extracts the top-level permissionMode and timestamp of a non-sidechain
+// Claude transcript user or permission-mode record without full JSON decoding. Nested strings
+// (such as message text or tool_result output) are skipped so payload text cannot spoof a mode.
+func TopLevelPermissionMode(line []byte) (string, time.Time, bool) {
+	if !bytes.Contains(line, []byte(`"permissionMode"`)) {
+		return "", time.Time{}, false
+	}
+	i := skipJSONSpace(line, 0)
+	if i >= len(line) || line[i] != '{' {
+		return "", time.Time{}, false
+	}
+	i++
+	var typ, mode string
+	var tsRaw []byte
+	sidechain := false
+	for {
+		i = skipJSONSpace(line, i)
+		if i >= len(line) {
+			return "", time.Time{}, false
+		}
+		if line[i] == '}' {
+			break
+		}
+		if line[i] == ',' {
+			i++
+			continue
+		}
+		if line[i] != '"' {
+			return "", time.Time{}, false
+		}
+		keyEnd := fastJSONStringEnd(line, i)
+		if keyEnd < 0 {
+			return "", time.Time{}, false
+		}
+		key := line[i+1 : keyEnd]
+		i = skipJSONSpace(line, keyEnd+1)
+		if i >= len(line) || line[i] != ':' {
+			return "", time.Time{}, false
+		}
+		i = skipJSONSpace(line, i+1)
+		if i >= len(line) {
+			return "", time.Time{}, false
+		}
+		switch line[i] {
+		case '"':
+			valEnd := fastJSONStringEnd(line, i)
+			if valEnd < 0 {
+				return "", time.Time{}, false
+			}
+			val := line[i+1 : valEnd]
+			switch {
+			case bytes.Equal(key, []byte("type")):
+				typ = decodeJSONSimpleString(line[i:valEnd+1], val)
+			case bytes.Equal(key, []byte("permissionMode")):
+				mode = decodeJSONSimpleString(line[i:valEnd+1], val)
+			case bytes.Equal(key, []byte("timestamp")):
+				tsRaw = val
+			}
+			i = valEnd + 1
+		case '{', '[':
+			next := skipJSONComposite(line, i)
+			if next < 0 {
+				return "", time.Time{}, false
+			}
+			i = next
+		default:
+			start := i
+			for i < len(line) && line[i] != ',' && line[i] != '}' && line[i] != ' ' && line[i] != '\t' && line[i] != '\n' && line[i] != '\r' {
+				i++
+			}
+			if bytes.Equal(key, []byte("isSidechain")) && bytes.Equal(line[start:i], []byte("true")) {
+				sidechain = true
+			}
+		}
+	}
+	if sidechain || mode == "" || (typ != "user" && typ != "permission-mode") {
+		return "", time.Time{}, false
+	}
+	var ts time.Time
+	if len(tsRaw) > 0 {
+		ts, _ = time.Parse(time.RFC3339Nano, string(tsRaw))
+	}
+	return mode, ts, true
+}
+
+func decodeJSONSimpleString(raw, inner []byte) string {
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return string(inner)
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	return ""
+}
+
+func skipJSONComposite(line []byte, start int) int {
+	depth := 0
+	for i := start; i < len(line); i++ {
+		switch line[i] {
+		case '"':
+			end := fastJSONStringEnd(line, i)
+			if end < 0 {
+				return -1
+			}
+			i = end
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
 }
 
 // fastJSONStringEnd finds the closing quote of the JSON string starting at line[start] == '"',
@@ -327,34 +446,63 @@ func (m *Meta) observeToolContext(name string, input json.RawMessage, output str
 	m.ContextStats.ToolOutputBytes += int64(len(name)) + estimateWeightedBytes(string(input)) + estimateWeightedBytes(output)
 }
 
+// SampleContextBytes weighs a bounded UTF-8 sample without extrapolating to the full field size.
+// Use it for exports that can contain opaque blobs or clipped previews. Long base64-like runs
+// contribute no text weight, including when embedded in otherwise useful text or JSON.
+func SampleContextBytes[T ~string | ~[]byte](text T) int64 {
+	sample := strings.TrimSpace(breakdownSample(text))
+	weight := weightContextSample(sample)
+	const minOpaqueRun = 64 // also handle wrapped base64 output
+	run := 0
+	for i := range len(sample) {
+		c := sample[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '+' || c == '/' || c == '=' || c == '-' || c == '_' {
+			run++
+			continue
+		}
+		if run >= minOpaqueRun {
+			weight -= int64(run)
+		}
+		run = 0
+	}
+	if run >= minOpaqueRun {
+		weight -= int64(run)
+	}
+	return weight
+}
+
 // estimateWeightedBytes converts text into ASCII-equivalent bytes (~4 weighted bytes per token),
 // scanning at most breakdownSampleLimit bytes so cost is strictly O(1) bounded.
 func estimateWeightedBytes(s string) int64 {
-	n := len(s)
-	if n == 0 {
-		return 0
+	sample := breakdownSample(s)
+	weight := weightContextSample(sample)
+	if len(sample) == len(s) {
+		return weight
 	}
-	sample := s
-	if n > breakdownSampleLimit {
-		sample = s[:breakdownSampleLimit]
+	if sample == "" {
+		return int64(len(s))
+	}
+	return (weight * int64(len(s))) / int64(len(sample))
+}
+
+func breakdownSample[T ~string | ~[]byte](s T) string {
+	sample := string(s[:min(len(s), breakdownSampleLimit)])
+	if len(s) > len(sample) && sample[len(sample)-1] >= utf8.RuneSelf {
 		// Trim a trailing incomplete UTF-8 rune split across the sample boundary in O(1):
-		// walk back over at most 3 continuation bytes to the candidate rune start, then
-		// check once with DecodeRuneInString.
-		if sample[len(sample)-1] >= utf8.RuneSelf {
-			start := len(sample) - 1
-			for steps := 0; start > 0 && steps < 3 && (sample[start]&0xc0) == 0x80; steps++ {
-				start--
-			}
-			if r, size := utf8.DecodeRuneInString(sample[start:]); (r == utf8.RuneError && size == 1) || start+size != len(sample) {
-				if !utf8.FullRuneInString(sample[start:]) {
-					sample = sample[:start]
-				}
-			}
+		// walk back over at most 3 continuation bytes to the candidate rune start.
+		start := len(sample) - 1
+		for steps := 0; steps < 3 && (sample[start]&0xc0) == 0x80; steps++ {
+			start--
 		}
-		if len(sample) == 0 {
-			return int64(n)
+		if !utf8.FullRuneInString(sample[start:]) {
+			sample = sample[:start]
 		}
 	}
+	return sample
+}
+
+func weightContextSample(sample string) int64 {
 	var asciiBytes, nonASCIIRunes int64
 	for i := 0; i < len(sample); {
 		if sample[i] < utf8.RuneSelf {
@@ -367,11 +515,7 @@ func estimateWeightedBytes(s string) int64 {
 		i += size
 	}
 	// ASCII averages ~4 bytes/token (weight 1/byte); non-ASCII runes average ~1 token/rune (weight 4/rune).
-	weightedSample := asciiBytes + nonASCIIRunes*4
-	if len(sample) == n {
-		return weightedSample
-	}
-	return (weightedSample * int64(n)) / int64(len(sample))
+	return asciiBytes + nonASCIIRunes*4
 }
 
 // EstimateTokens converts weighted bytes to a bounded, deterministic token count (~4 bytes/token).

@@ -11,20 +11,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/cliport"
+
 	"github.com/nwverse/persona/server/internal/connector"
-	cliconnector "github.com/nwverse/persona/server/internal/connector/larkcli"
 	"github.com/nwverse/persona/server/internal/lark"
 )
 
 // Registry.Remove/Add is an asynchronous replacement; polling may observe the gap.
-func currentRecoveryCLI(h *Manager) *cliconnector.Connector {
-	c, _ := h.connectors.Get("larkcli").(*cliconnector.Connector)
+func currentRecoveryCLI(h *Manager) cliport.Connector {
+	c, _ := h.connectors.Get("larkcli").(cliport.Connector)
 	return c
 }
 
 func recoveryCLI(t *testing.T, w *botLoadWorld) string {
 	t.Helper()
-	bin, err := filepath.Abs(filepath.Join("..", "larkcli", "testdata", "fake-lark-cli.sh"))
+	bin, err := filepath.Abs(filepath.Join("..", "modules", "lark", "larkcli", "testdata", "fake-lark-cli.sh"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,88 +37,18 @@ func recoveryCLI(t *testing.T, w *botLoadWorld) string {
 	return log
 }
 
-func TestLarkCLIManagedRecoveryRetriesTransientSyncFailure(t *testing.T) {
-	w := newBotLoadWorld(t, true, false)
-	recoveryCLI(t, w)
-	real := w.h.cfg.Lark.CLI.Bin
-	dir := t.TempDir()
-	allow := filepath.Join(dir, "allow")
-	attempts := filepath.Join(dir, "attempts")
-	release := filepath.Join(dir, "release")
-	wrapper := filepath.Join(dir, "fake-cli")
-	if err := os.WriteFile(wrapper, []byte(`#!/bin/sh
-case "$*" in
- *"config init"*)
-  printf 'attempt\n' >> "$LARKCLI_RECOVERY_ATTEMPTS"
-  if [ ! -f "$LARKCLI_RECOVERY_ALLOW" ]; then exit 17; fi
-  while [ ! -f "$LARKCLI_RECOVERY_RELEASE" ]; do sleep 0.02; done
-  ;;
-esac
-exec "$LARKCLI_RECOVERY_REAL" "$@"
-`), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("LARKCLI_RECOVERY_REAL", real)
-	t.Setenv("LARKCLI_RECOVERY_ALLOW", allow)
-	t.Setenv("LARKCLI_RECOVERY_ATTEMPTS", attempts)
-	t.Setenv("LARKCLI_RECOVERY_RELEASE", release)
-	t.Setenv("LARKCLI_FAKE_SCENARIO", "config_different")
-	w.h.cfg.Lark.CLI.Bin = wrapper
-	sealed, err := w.h.sealKey("synthetic-sync-retry-secret")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.store.botStore.PutSetting(w.ctx, botSettingsKey, FeishuBotSettings{AppID: "cli_recovered", SecretEnc: sealed}); err != nil {
-		t.Fatal(err)
-	}
+func (w *botLoadWorld) startRecoveryConnectors(t *testing.T) {
+	t.Helper()
 	w.h.startConnectors(w.ctx)
-	w.store.recover()
-	w.advance()
-	w.h.botAPI()
-	count := func() int { raw, _ := os.ReadFile(attempts); return strings.Count(string(raw), "attempt") }
-	eventually(t, 2*time.Second, "first managed profile sync failure", func() bool { return count() == 1 })
-	if err := os.WriteFile(allow, []byte("synthetic recovery"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	// Calls on the old live connector request the second attempt, even though bot settings are cached.
-	eventually(t, 8*time.Second, "ordinary CLI calls retry managed profile synchronization", func() bool {
-		c := currentRecoveryCLI(w.h)
-		if c == nil {
-			return false
-		}
-		_, _ = c.Call(w.ctx, "larkcli_chats", json.RawMessage(`{}`))
-		return count() == 2
+	t.Cleanup(func() {
+		w.cancel()
+		w.h.connectors.Stop() // the CLI audit and environment belong to this test until its last watcher exits
+		eventually(t, 2*time.Second, "CLI profile recovery to stop", func() bool { return !w.h.larkCLIRecovery.running.Load() })
 	})
-	responsive := make(chan struct{})
-	go func() {
-		for range 100 {
-			w.h.botAPI()
-		}
-		close(responsive)
-	}()
-	select {
-	case <-responsive:
-	case <-time.After(time.Second):
-		t.Fatal("CLI synchronization held the bot settings lock")
-	}
-	if count() != 2 {
-		t.Fatal("parallel reads duplicated an in-flight synchronization")
-	}
-	if err := os.WriteFile(release, []byte("synthetic release"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, 2*time.Second, "retried managed synchronization completes", func() bool {
-		c := currentRecoveryCLI(w.h)
-		return c != nil && c.Profile() == managedLarkCLIProfile
-	})
-
-	if got := count(); got != 2 {
-		t.Fatalf("sync retries were not coalesced/cooled down: %d", got)
-	}
 }
 
 type dualLarkReadStore struct {
-	Store
+	connectorSettingsStore
 	failed         atomic.Bool
 	botReads       atomic.Int32
 	connectorReads atomic.Int32
@@ -133,10 +64,11 @@ func (s *dualLarkReadStore) Setting(ctx context.Context, key string, out any) (b
 	if s.failed.Load() && (key == botSettingsKey || key == connectorSettingsKey) {
 		return false, errors.New("synthetic dual-key storage outage")
 	}
-	return s.Store.Setting(ctx, key, out)
+	return s.connectorSettingsStore.Setting(ctx, key, out)
 }
 
 func TestLarkCLIDualSettingsOutageRestoresDurableSwitches(t *testing.T) {
+	needsLarkCLI(t)
 	for _, tc := range []struct {
 		name, override, chosen               string
 		enabled, missing, missingPreferences bool
@@ -163,15 +95,15 @@ func TestLarkCLIDualSettingsOutageRestoresDurableSwitches(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			st := &dualLarkReadStore{Store: w.store}
+			st := &dualLarkReadStore{connectorSettingsStore: w.store}
 			st.failed.Store(true)
 			w.h.store = st
-			w.h.startConnectors(w.ctx)
+			w.startRecoveryConnectors(t)
 			initialReads := st.connectorReads.Load()
 			if w.h.connectors.Enabled("larkcli") || w.h.connectors.Feeds("larkcli", connector.FeedInbox) {
 				t.Error("unread connector preferences started as enabled/feed-on")
 			}
-			current := w.h.connectors.Get("larkcli").(*cliconnector.Connector)
+			current := w.h.connectors.Get("larkcli").(cliport.Connector)
 			if _, err := current.Call(w.ctx, "larkcli_chats", json.RawMessage(`{}`)); !errors.Is(err, errBotSettingsUnread) {
 				t.Fatalf("unknown preferences ran CLI: %v", err)
 			}
@@ -181,7 +113,7 @@ func TestLarkCLIDualSettingsOutageRestoresDurableSwitches(t *testing.T) {
 			if err := w.h.setConnectorFeed(w.ctx, "larkcli", connector.FeedInbox, true); !errors.Is(err, errBotSettingsUnread) {
 				t.Fatalf("unknown preferences accepted a feed write: %v", err)
 			}
-			if err := w.h.applyConnectorOptions(w.ctx, "larkcli", json.RawMessage(`{}`)); !errors.Is(err, errBotSettingsUnread) {
+			if err := w.h.setConnectorOptions(w.ctx, "larkcli", json.RawMessage(`{}`)); !errors.Is(err, errBotSettingsUnread) {
 				t.Fatalf("unknown preferences accepted an options write: %v", err)
 			}
 			if raw, _ := os.ReadFile(log); len(raw) > 0 {
@@ -218,7 +150,9 @@ func TestLarkCLIDualSettingsOutageRestoresDurableSwitches(t *testing.T) {
 					return strings.Contains(string(raw), "--profile "+want+" ")
 				})
 			}
-			if st.connectorReads.Load() != initialReads+1 {
+			// One read restores the other connectors that also started
+			// quarantined. Lark CLI's profile recovery reads the row once.
+			if st.connectorReads.Load() != initialReads+2 {
 				t.Fatalf("connector preference recovery reads: initial=%d final=%d", initialReads, st.connectorReads.Load())
 			}
 			var durable connectorSettings

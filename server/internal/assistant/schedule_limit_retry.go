@@ -2,8 +2,10 @@ package assistant
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -23,7 +25,7 @@ func (s *Service) runScheduledLimitRetry(ctx context.Context, w delayedWait, per
 	if w.Retry == nil || !waitForDelayedWait(ctx, w.At) {
 		return
 	}
-	durable := persisted || s.store != nil && s.store() != nil
+	durable := persisted || s.store() != nil
 	if durable && !persisted {
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := s.persistScheduledRetry(pctx, w)
@@ -94,15 +96,32 @@ func (s *Service) scheduledLimitRetryDue(ctx context.Context, w delayedWait) (Ta
 	}
 	// The conversation may have gone on during the long wait. Replaying the task then could repeat work it already did.
 	if res.OK && (res.Session.Status == proto.StatusWorking || !sameTurn(res.Session, retry.LimitTurn)) {
-		s.logf("task %s run %s: its conversation went on after the usage limit: not retried", failed.RefID, failed.ID)
+		s.logf("task %s run %s: its conversation went on before retry: not retried", failed.RefID, failed.ID)
+		return Task{}, false, nil
+	}
+	// An overdue wait can be restored before the first work tick has loaded the conversation's pending wake.
+	if !s.loadWork(rctx) {
+		return Task{}, false, errors.New("session work unavailable")
+	}
+	if s.hasPendingTransientWake(failed.MachineID, failed.SessionID) {
+		s.logf("task %s run %s: transient recovery is pending on its conversation: not retried", failed.RefID, failed.ID)
 		return Task{}, false, nil
 	}
 	return cur, true, nil
 }
 
 func (s *Service) dispatchScheduledLimitRetry(cur Task, w delayedWait) {
+	if s.stopping.Load() {
+		return
+	}
+	s.sched.startInflight()
+	defer s.sched.endInflight()
 	failed := w.Retry.Run
-	if _, err := s.runTask(cur, time.Now(), time.Now(), false, true); err != nil {
+	due := time.Now()
+	if (cur.Facts || cur.Report) && !failed.Due.IsZero() {
+		due = failed.Due // one scheduled occurrence keeps its identity across the automatic retry
+	}
+	if _, err := s.runTask(cur, due, time.Now(), false, true); err != nil {
 		s.logf("task %s retry: %v", failed.RefID, err)
 	}
 }
@@ -130,7 +149,7 @@ func (s *Service) rearmScheduledLimitRetry(ctx context.Context, w delayedWait, p
 	}
 	s.logf("scheduled retry %s: %v", w.ID, why)
 	nextAt := delayedWaitRetryAt()
-	if persisted || s.store != nil && s.store() != nil {
+	if persisted || s.store() != nil {
 		rescheduled, err := s.rescheduleDelayedWait(ctx, w, nextAt, !persisted)
 		if err != nil {
 			s.logf("rearm scheduled retry %s: %v", w.ID, err)
@@ -162,21 +181,44 @@ func (s *Service) recoverScheduledLimitRetry(ctx context.Context, w delayedWait)
 		return false
 	}
 	name := run.RefID
-	space := ""
+	space, text := "", "" // a task gone is named by its id, which says nothing
+	spaceKnown := false   // and is of no space we know
 	if sc, err := s.lockedSchedule(ctx); err == nil {
 		if i := sc.indexLocked(run.RefID); i >= 0 {
 			t := sc.tasks[i]
 			name = t.labelIn(s.lang(ctx))
-			space = t.Space
+			space, text, spaceKnown = t.Space, name, true
 		}
 		sc.mu.Unlock()
 	}
-	if space == SpaceHealth {
-		name, _ = healthNotice(s.lang(ctx))
-	}
 	if !streak {
-		s.push(ctx, Notification{Subtitle: retry.MachineName, DeviceID: run.MachineID, SessionID: run.SessionID,
-			Title: i18n.T(s.lang(ctx), "assistant-schedule.run_failed", i18n.Args{"name": name}), Body: body})
+		// the lock screen does not name a task whose name says something sensitive (usage.go, scene 4)
+		if s.exitPolicy(ctx, text, run.SessionID, space).Redact {
+			name, _ = s.redactedNotice(ctx, s.lang(ctx), space)
+		}
+		retryTitle := i18n.T(s.lang(ctx), "assistant-schedule.run_failed", i18n.Args{"name": name})
+		notifID := "ntf_" + randomHex(8)
+		res, err := s.pushResult(withCard(ctx, cardScheduleLimitRetry), Notification{ID: notifID, Subtitle: retry.MachineName, DeviceID: run.MachineID, SessionID: run.SessionID,
+			Title: retryTitle, Body: body})
+		if err == nil {
+			s.recordNotification(ctx, notificationEntry{
+				id:         notifID,
+				kind:       assistantwire.NotificationKindRoutinePush,
+				source:     cardScheduleLimitRetry,
+				title:      retryTitle,
+				body:       body,
+				machineID:  run.MachineID,
+				sessionID:  run.SessionID,
+				taskID:     run.RefID,
+				taskTitle:  name,
+				runID:      run.ID,
+				runStatus:  assistantwire.NotificationRunStatusFailed,
+				space:      space,
+				spaceKnown: spaceKnown,
+				held:       res.Held,
+				heldReason: res.Reason,
+			})
+		}
 	}
 	if err := s.finishUnknownScheduledRetry(context.Background(), w.ID, w.Claim); err != nil {
 		s.logf("finish recovered scheduled retry %s: %v", w.ID, err)

@@ -13,6 +13,8 @@ import { reloadSavedPrompts, resetSavedPrompts } from "../../lib/saved-prompts";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { useMentionRows, type MentionSource } from "../chat/ComposerPanel";
 import { toast } from "../../ui/atoms";
+import { changeComposerField, composerField, composerFieldText } from "../chat/composer-test-field";
+import { readInlineBody } from "../../lib/inline-message";
 
 const api = vi.hoisted(() => vi.fn());
 vi.mock("../../lib/api", async (original) => ({ ...(await original<typeof import("../../lib/api")>()), api }));
@@ -31,14 +33,8 @@ async function settle() {
   await act(async () => { await vi.advanceTimersByTimeAsync(200); });
 }
 const render = (task: Task) => act(() => root.render(<TaskPromptEditor draft={task} saved={null} disabled={false} onChange={() => {}} />));
-function type(text: string) {
-  act(() => {
-    const el = field();
-    el.focus();
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(el, text);
-    el.setSelectionRange(text.length, text.length);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-  });
+function type(text: string, append = false) {
+  act(() => changeComposerField(composerField(host), text, { append }));
 }
 
 beforeAll(async () => { await loadPages(); await loadPages(); });
@@ -248,10 +244,11 @@ it.each([undefined, ""])("offers files and skills for an authorized legacy Claud
   expect(notes).toBeDefined();
   act(() => notes?.click());
   expect(splitSkillDraft(serialized, true).skills[0]).toMatchObject({ kind: "file", attrs: { path: "docs/notes.txt", machine: "current" } });
-  type("/Index");
+  expect(composerFieldText(host)).toBe("notes.txt ");
+  type("@Index", true);
   await settle();
   expect(option("Index receipts")).toBeDefined();
-  act(() => field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+  act(() => composerField(host).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
   expect(splitSkillDraft(serialized, true).skills.map((ref) => ref.kind)).toEqual(["file", "skill"]);
 });
 
@@ -262,6 +259,43 @@ it("keeps the pickers closed for a known unsupported agent even with task input 
   expect(host.querySelector<HTMLButtonElement>("[data-composer-plus]")?.disabled).toBe(true);
   expect(option("Index receipts")).toBeUndefined();
   expect(api.mock.calls.filter(([path]) => path === contextPath)).toHaveLength(1);
+});
+
+it("offers file and skill pickers for agy only when the node acknowledges task input", async () => {
+  const agyExecution = { machine_id: "current", cwd: "/current", launcher: "agy", agent: "agy" };
+  api.mockImplementation(async (path) => {
+    if (path === contextPath) return { execution: agyExecution, task_input: true, catalog };
+    if (path.includes("/fs?")) return { path: "/current", entries: [{ name: "notes.txt", dir: false }], truncated: false };
+    throw new Error(`Unexpected request: ${path}`);
+  });
+  let serialized = "";
+  function Form() {
+    const [task, setTask] = useState(draft);
+    serialized = task.prompt;
+    return <TaskPromptEditor draft={task} saved={null} disabled={false}
+      onChange={(prompt, prompt_selections) => setTask({ ...task, prompt, prompt_selections })} />;
+  }
+  act(() => root.render(<Form />));
+  await settle();
+  const plus = host.querySelector<HTMLButtonElement>("[data-composer-plus]")!;
+  expect(plus.disabled).toBe(false);
+  act(() => plus.click());
+  await settle();
+  const notes = option("notes.txt") as HTMLElement | undefined;
+  expect(notes).toBeDefined();
+  act(() => notes?.click());
+  expect(splitSkillDraft(serialized, true).skills[0]).toMatchObject({
+    kind: "file",
+    attrs: { path: "notes.txt", machine: "current", cwd: "/current", launcher: "agy" },
+  });
+
+  // External/remote agy returns task_input: false from the node and keeps the picker closed.
+  const inputError = "This runtime does not support task file references.";
+  api.mockResolvedValue({ execution: agyExecution, task_input: false, input_error: inputError });
+  render({ ...draft, cwd: "/other" });
+  await settle();
+  expect(host.querySelector<HTMLButtonElement>("[data-composer-plus]")?.disabled).toBe(true);
+  expect(host.querySelector("[role=alert]")?.textContent).toBe(inputError);
 });
 
 it("selects a task-scoped slash skill with the keyboard and preserves prose and identity while editing", async () => {
@@ -283,11 +317,12 @@ it("selects a task-scoped slash skill with the keyboard and preserves prose and 
   await settle();
   expect(option("Index receipts")).toBeDefined();
   act(() => { field().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
-  expect(field().value).toBe("");
+  expect(composerFieldText(host)).toBe("Index receipts ");
   expect(splitSkillDraft(raw, true).skills[0].attrs?.ref).toBe("opaque");
-  type("  Review tomorrow\n");
-  expect(field().value).toBe("  Review tomorrow\n");
-  expect(splitSkillDraft(raw, true).text).toBe(field().value);
+  type("  Review tomorrow\n", true);
+  expect(composerFieldText(host)).toBe("Index receipts   Review tomorrow\n");
+  const serialized = splitSkillDraft(raw, true);
+  expect(readInlineBody(serialized.text, serialized.skills).text).toBe(composerFieldText(host));
   const preview = api.mock.calls.filter(([path]) => path === contextPath);
   expect(preview.map(([, options]) => options.json.catalog ?? false)).toEqual([false, true]);
   expect(preview[1][1].json).toMatchObject({ cwd: "/current", repeat: "daily", fresh_each_run: true });

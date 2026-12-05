@@ -42,6 +42,7 @@ var secretDirs = []string{
 var secretFiles = []string{
 	".netrc", ".git-credentials", ".npmrc", ".pypirc", ".pgpass",
 	".claude/.credentials.json", ".codex/auth.json", ".claude.json", ".claude-custom-oauth.json",
+	".gemini/antigravity-cli/antigravity-oauth-token", ".gemini/antigravity-cli/settings.json",
 }
 
 // keyNames are private keys by their usual names, wherever they are.
@@ -106,7 +107,7 @@ func (n *Node) offLimits(path string) error {
 // certs/dev.pem below it is the project's own.
 func dataSecret(rel string) bool {
 	parts := strings.Split(rel, "/")
-	if len(parts) > 0 && parts[0] == "task-workspaces" {
+	if len(parts) > 0 && (parts[0] == "task-workspaces" || parts[0] == "repos") {
 		return true
 	}
 	if len(parts) > 2 && parts[0] == "managers" {

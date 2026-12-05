@@ -25,7 +25,7 @@ const validCounts = (counts: ListCounts | undefined): counts is ListCounts => !!
 // todo: `sessions_todo` (#6662), a to-do's id or "none"; waiting, pane_source and exclude_pane_source: the sidebar's
 // quick filters (`sessions_quick_filters`, #6662); just_finished: the Just finished rows or the other seen ones
 // (`sessions_just_finished`, #9751)
-const FILTER_KEYS = ["state", "machine_id", "project", "group", "source", "provider", "q", "parent_session_id", "todo", "waiting", "pane_source", "exclude_pane_source", "just_finished"] as const;
+const FILTER_KEYS = ["state", "machine_id", "project", "group", "source", "provider", "q", "parent_session_id", "parent_machine_id", "todo", "waiting", "pane_source", "exclude_pane_source", "just_finished", "agent_introduced"] as const;
 /** The filters that take several values, each a machine and value pair spelled as a JSON array (`sessions_catalog`,
  * docs/protocol/protocol.md "Projects and spaces"): the rows at any of the places, in any of the spaces. */
 const PAIR_KEYS = ["place", "space"] as const;
@@ -64,6 +64,11 @@ export interface ListCounts {
   just_finished?: number;
   /** How many of `state.needs_you` only wait on held non-interrupting cards (P1/P2) for push grading. */
   held_needs?: number;
+  /** How many of `state.needs_you` only wait on cards a task's supervisor holds (lib/supervisor-held.ts), apart from
+   *  `held_needs`: the lists count them Working, in neither Needs you nor the badge. Absent from an older hub. */
+  supervisor_held?: number;
+  /** How many of `state.unread` were introduced by an agent (`sessions_agent_introduced`); absent when none. */
+  agent_introduced_unread?: number;
   revision: string;
 }
 export interface ListPage<T> {
@@ -112,9 +117,18 @@ export interface SessionListOptions<T> {
   /** Read the list without the child sessions folded under a listed one (`roots=1`, `sessions_hierarchy`, #5120): rows,
    * totals and counts then hold each parent once, counted by its folded state. Only for a hub that advertises it. */
   roots?: boolean;
+  /** Opt into cross-machine folding and orphan `is_subagent` filtering (`cross_machine_hierarchy=1`,
+   * `sessions_cross_machine_hierarchy`). Only for a hub that advertises it. */
+  crossMachineHierarchy?: boolean;
   /** false: the list's counts are never read (its snapshot's `counts` stays null). For a list that only shows rows,
    * as one group's section does: its group's numbers come from the read that named the groups. */
   counts?: boolean;
+  /** Optional concurrency gate for refresh reads (e.g., throttling multiple open grouped sections). */
+  schedule?: (run: () => Promise<void>, signal: AbortSignal) => Promise<void>;
+  /** Hold hint invalidations while the tab is hidden and refresh once when it becomes visible again. */
+  pauseWhenHidden?: boolean;
+  /** Coalescing window while the tab is hidden (when pauseWhenHidden is false); defaults to 15 s. */
+  hiddenWindowMs?: number;
 }
 
 /** What a `sessions_list` hint says of the change it follows (`sessions_list_changes`, #6685): the revision before it,
@@ -134,6 +148,7 @@ export class SessionList<T> {
   private listeners = new Set<() => void>();
   private filters: ListFilters = {};
   private generation = 0;
+  private abort?: AbortController;
   protected work: Work = { generation: 0, load: false, more: false, kind: null };
   // The frozen cursor never follows the delta checkpoint. Counts are not a row checkpoint either.
   protected cursor?: string;
@@ -149,12 +164,16 @@ export class SessionList<T> {
   /** When the last invalidation's read went out, then when it came back (0 when none): a hint inside the window waits
    *  for the window's end. */
   protected invalidatedAt = 0;
+  private hiddenWait: number;
+  private offVis?: () => void;
   private lastFailure: "load" | "more" = "load";
   private summary: boolean;
   private roots: boolean;
+  private crossMachineHierarchy: boolean;
   private onDelta?: (upsert: T[], remove: string[]) => void;
   private pageCounts: () => boolean;
   private counted: boolean;
+  private schedule?: SessionListOptions<T>["schedule"];
   private onRefresh?: () => void;
   private presentation?: SessionListPresentation<T>;
   private presented: readonly T[] = [];
@@ -175,21 +194,28 @@ export class SessionList<T> {
     this.presentation = options.presentation;
     this.summary = options.summary ?? true;
     this.roots = options.roots ?? false;
+    this.crossMachineHierarchy = options.crossMachineHierarchy ?? false;
     this.onDelta = options.onDelta;
     this.pageCounts = options.pageCounts ?? (() => false);
     this.counted = options.counts ?? true;
+    this.schedule = options.schedule;
+    this.hiddenWait = options.pauseWhenHidden ? Infinity : (options.hiddenWindowMs ?? 15_000);
   }
 
   isSummary(): boolean { return this.summary; }
   /** Whether every read sends `roots=1`: a list or counts read over the same collection sends it too. */
   isRoots(): boolean { return this.roots; }
+  /** Whether every read sends `cross_machine_hierarchy=1`. */
+  isCrossMachineHierarchy(): boolean { return this.crossMachineHierarchy; }
   /** For a list over the same collection, e.g. a filtered copy of this one. */
   usesPageCounts(): boolean { return this.pageCounts(); }
 
   /** Give an already shared root the same stable presentation as its filtered copies, without replacing its baseline. */
-  setPresentation(presentation: SessionListPresentation<T>): void {
+  setPresentation(presentation: SessionListPresentation<T> | undefined): void {
     if (this.presentation === presentation) return;
     this.presentation = presentation;
+    // another order starts from the transport's rows: what the last one retained says nothing of it
+    this.presented = [];
     if (!this.snapshot.loaded) return;
     const rows = this.snapshot.supported === false ? this.complete(this.snapshot.rows) : this.visible();
     this.publish({ rows });
@@ -206,6 +232,13 @@ export class SessionList<T> {
   setRoots(value: boolean): void {
     if (this.roots === value) return;
     this.roots = value;
+    this.reset();
+  }
+
+  /** Enabling or disabling cross-machine hierarchy changes bound cursors and row visibility: like setRoots. */
+  setCrossMachineHierarchy(value: boolean): void {
+    if (this.crossMachineHierarchy === value) return;
+    this.crossMachineHierarchy = value;
     this.reset();
   }
 
@@ -250,22 +283,37 @@ export class SessionList<T> {
    *  fast and local-first). A hint read at once whenever a read was out kept a busy fleet's list reading back to back:
    *  `loading` never cleared, so Load more stayed hidden and a queued page never ran. A grouped list's section also
    *  passes over hints naming none of its rows (lib/section-list.ts, #9176). */
-  invalidate(): void {
+  invalidate(hint?: ListChangeHint): void {
+    const rev = hint?.revision;
+    if (typeof rev === "string" && rev && this.checkpoint === rev && this.snapshot.loaded && !this.snapshot.error && !this.work.promise && !this.work.load) return;
     if (this.invalidationQueued) return;
     this.invalidationQueued = true;
     const generation = this.generation;
     queueMicrotask(() => {
       if (!this.current(generation) || !this.invalidationQueued) return;
-      // inside the last read's window (none yet: invalidatedAt 0 is long past)
-      const wait = this.invalidatedAt + 2_000 - Date.now();
+      const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      const wait = this.invalidatedAt + (hidden ? this.hiddenWait : 2_000) - Date.now();
       if (wait > 0) {
-        // invalidationQueued stays set: further hints of this window return at once. The window's end clears it
-        // first, or its own invalidate would return at once too and no hint would ever read again.
-        this.invalidationTimer = setTimeout(() => {
-          this.invalidationTimer = undefined;
-          this.invalidationQueued = false;
-          this.invalidate();
-        }, wait);
+        if (hidden && !this.offVis) {
+          const wake = () => {
+            if (document.visibilityState === "hidden") return;
+            this.offVis?.();
+            this.offVis = undefined;
+            clearTimeout(this.invalidationTimer);
+            this.invalidationTimer = undefined;
+            this.invalidationQueued = false;
+            this.invalidate();
+          };
+          document.addEventListener("visibilitychange", wake);
+          this.offVis = () => document.removeEventListener("visibilitychange", wake);
+        }
+        if (Number.isFinite(wait)) {
+          this.invalidationTimer = setTimeout(() => {
+            this.invalidationTimer = undefined;
+            this.invalidationQueued = false;
+            this.invalidate();
+          }, wait);
+        }
         return;
       }
       this.invalidationQueued = false;
@@ -276,14 +324,22 @@ export class SessionList<T> {
   }
 
   reset(): void {
+    this.abort?.abort();
+    this.abort = undefined;
     this.lastFailure = "load";
     this.generation++;
     this.work = { generation: this.generation, load: false, more: false, kind: null };
     this.invalidationQueued = false;
+    this.offVis?.();
+    this.offVis = undefined;
     clearTimeout(this.invalidationTimer); // undefined (none pending) is a no-op
     this.invalidationTimer = undefined;
     this.invalidatedAt = 0;
     this.clearBaseline();
+  }
+
+  private signal(): AbortSignal {
+    return (this.abort ??= new AbortController()).signal;
   }
 
   private empty(): ListSnapshot<T> {
@@ -356,10 +412,11 @@ export class SessionList<T> {
   private query(extra: Record<string, string>): string {
     const [path, existing = ""] = this.path.split("?");
     const params = new URLSearchParams(existing);
-    for (const key of [...FILTER_KEYS, ...PAIR_KEYS, "summary", "limit", "counts", "with_counts", "cursor", "since", "roots"]) params.delete(key);
+    for (const key of [...FILTER_KEYS, ...PAIR_KEYS, "summary", "limit", "counts", "with_counts", "cursor", "since", "roots", "cross_machine_hierarchy"]) params.delete(key);
     for (const key of FILTER_KEYS) if (this.filters[key]) params.set(key, this.filters[key]!);
     for (const key of PAIR_KEYS) for (const pair of this.filters[key] ?? []) params.append(key, pair);
     if (this.roots) params.set("roots", "1");
+    if (this.crossMachineHierarchy) params.set("cross_machine_hierarchy", "1");
     for (const [key, value] of Object.entries(extra)) params.set(key, value);
     return `${path}?${params}`;
   }
@@ -379,7 +436,7 @@ export class SessionList<T> {
   private async page(generation: number, extra: Record<string, string> = {}): Promise<ListPage<T> | null> {
     let response: Partial<ListPage<T>>;
     try {
-      response = await api<Partial<ListPage<T>>>(this.query({ summary: this.summary ? "1" : "0", limit: String(PAGE_SIZE), ...extra }));
+      response = await api<Partial<ListPage<T>>>(this.query({ summary: this.summary ? "1" : "0", limit: String(PAGE_SIZE), ...extra }), { signal: this.signal() });
     } catch (error) {
       if (!this.current(generation)) return null;
       if (!this.unsupported(error)) throw error;
@@ -401,7 +458,7 @@ export class SessionList<T> {
   private async readCounts(generation: number): Promise<void> {
     if (!this.counted) return;
     try {
-      const counts = await api<ListCounts>(this.query({ counts: "1" }));
+      const counts = await api<ListCounts>(this.query({ counts: "1" }), { signal: this.signal() });
       if (!this.current(generation)) return;
       // Legacy hubs may ignore counts and answer with sessions. Never use that as a row baseline.
       if (validCounts(counts)) this.publish({ counts });
@@ -421,7 +478,14 @@ export class SessionList<T> {
     return undefined;
   }
 
-  private async refresh(generation: number, retry = true): Promise<void> {
+  private refresh(generation: number, retry = true): Promise<void> {
+    return retry && this.schedule
+      ? this.schedule(() => this.runRefresh(generation, retry), this.signal())
+      : this.runRefresh(generation, retry);
+  }
+
+  private async runRefresh(generation: number, retry: boolean): Promise<void> {
+    if (!this.current(generation)) return;
     this.onRefresh?.();
     const withCounts = this.counted && this.pageCounts();
     const results = await Promise.allSettled([
@@ -437,7 +501,7 @@ export class SessionList<T> {
       this.clearBaseline();
       if (!this.current(generation)) return;
       this.publish({ loading: true });
-      await this.refresh(generation, false);
+      await this.runRefresh(generation, false);
       return;
     }
     if (errors.length) throw errors[0];

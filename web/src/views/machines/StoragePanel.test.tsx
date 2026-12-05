@@ -27,11 +27,29 @@ const flush = async () => {
   }
 };
 
+function selectComputer(mid: string) {
+  const picker = host.querySelector("select")!;
+  act(() => {
+    picker.value = mid;
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
 const click = (el: Element | null) => {
   if (!el) throw new Error("expected clickable element");
   act(() => {
     el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
   });
+};
+
+/** The hotspot review is a fold whose controls mount when it opens: this opens it, then finds its Scan button. */
+const openHotspots = () => {
+  const header = host.querySelector<HTMLButtonElement>('[data-testid="storage-hotspots-section"] > button[aria-expanded]');
+  if (header?.getAttribute("aria-expanded") === "false") click(header);
+};
+const scanButton = () => {
+  openHotspots();
+  return host.querySelector('[data-testid="storage-scan-hotspots"]');
 };
 
 const machines: Machine[] = [
@@ -109,6 +127,7 @@ describe("StoragePanel", () => {
     expect(host.querySelector('[data-mount="/"]')).not.toBeNull();
     expect(host.querySelector('[data-mount="/data00"]')).not.toBeNull();
     expect(host.querySelectorAll('[data-testid="inode-warning"]')).toHaveLength(1);
+    openHotspots();
     expect(host.querySelector('[data-testid="storage-hotspots-idle"]')).not.toBeNull();
   });
 
@@ -220,7 +239,7 @@ describe("StoragePanel", () => {
     await flush();
 
     // Explicit hotspot scan trigger
-    click(host.querySelector('[data-testid="storage-scan-hotspots"]'));
+    click(scanButton());
     await flush();
 
     expect(host.querySelector('[data-testid="storage-hotspots-list"]')).not.toBeNull();
@@ -295,13 +314,13 @@ describe("StoragePanel", () => {
     await flush();
 
     // Start scan on alpha (in-flight)
-    click(host.querySelector('[data-testid="storage-scan-hotspots"]'));
+    click(scanButton());
     await flush();
     expect(hotspotsSignal).toBeDefined();
     expect(hotspotsSignal?.aborted).toBe(false);
 
     // Switch to beta while alpha scan is still pending
-    click(host.querySelector('[data-storage-machine="beta"]'));
+    selectComputer("beta");
     await flush();
     expect(hotspotsSignal?.aborted).toBe(true);
 
@@ -328,6 +347,7 @@ describe("StoragePanel", () => {
     );
     await flush();
 
+    openHotspots();
     expect(host.querySelector('[data-testid="storage-hotspots-idle"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="storage-hotspots-list"]')).toBeNull();
     expect(host.querySelector('[data-target-checkbox="pip-cache"]')).toBeNull();
@@ -387,7 +407,7 @@ describe("StoragePanel", () => {
     await flush();
 
     // Scan hotspots on alpha first
-    click(host.querySelector('[data-testid="storage-scan-hotspots"]'));
+    click(scanButton());
     await flush();
 
     // Start preview on alpha (in-flight)
@@ -397,7 +417,7 @@ describe("StoragePanel", () => {
     expect(previewSignal?.aborted).toBe(false);
 
     // Switch to beta while preview is still pending
-    click(host.querySelector('[data-storage-machine="beta"]'));
+    selectComputer("beta");
     await flush();
     expect(previewSignal?.aborted).toBe(true);
 
@@ -414,6 +434,7 @@ describe("StoragePanel", () => {
     await flush();
 
     expect(document.body.querySelector('[data-testid="storage-preview-list"]')).toBeNull();
+    openHotspots();
     expect(host.querySelector('[data-testid="storage-hotspots-idle"]')).not.toBeNull();
   });
 
@@ -466,7 +487,7 @@ describe("StoragePanel", () => {
     expect(host.querySelector('[data-mount="/alpha-disk"]')).not.toBeNull();
 
     // Switch to online beta while beta's fetch is still pending: alpha's mount must vanish immediately
-    click(host.querySelector('[data-storage-machine="beta"]'));
+    selectComputer("beta");
     await flush();
     expect(host.querySelector('[data-mount="/alpha-disk"]')).toBeNull();
 
@@ -477,17 +498,7 @@ describe("StoragePanel", () => {
     expect(host.querySelector('[data-testid="storage-mounts-error"]')).not.toBeNull();
 
     // Switch back to alpha, verify mount returns, then switch to offline machine
-    click(host.querySelector('[data-storage-machine="alpha"]'));
-    await flush();
-    expect(host.querySelector('[data-mount="/alpha-disk"]')).not.toBeNull();
-
-    click(host.querySelector('[data-storage-machine="offbox"]'));
-    await flush();
-    expect(host.querySelector('[data-mount="/alpha-disk"]')).toBeNull();
-    expect(host.querySelector('[data-testid="storage-mounts-error"]')).not.toBeNull();
-
-    // Re-select alpha and transition alpha itself to offline: mounts must clear immediately
-    click(host.querySelector('[data-storage-machine="alpha"]'));
+    selectComputer("alpha");
     await flush();
     expect(host.querySelector('[data-mount="/alpha-disk"]')).not.toBeNull();
 
@@ -499,6 +510,10 @@ describe("StoragePanel", () => {
     act(() => root.render(<StoragePanel machines={alphaOffline} />));
     await flush();
     expect(host.querySelector('[data-mount="/alpha-disk"]')).toBeNull();
+    expect(host.textContent).toContain("BetaBox");
+    expect(host.querySelector("select")).toBeNull();
+    act(() => root.render(<StoragePanel machines={mixed.filter((m) => !m.online)} />));
+    await flush();
     expect(host.querySelector('[data-testid="storage-mounts-error"]')).not.toBeNull();
   });
 
@@ -586,7 +601,7 @@ describe("StoragePanel", () => {
     await flush();
 
     // Scan 1 -> only pip-cache selected -> open dry-run preview dialog
-    click(host.querySelector('[data-testid="storage-scan-hotspots"]'));
+    click(scanButton());
     await flush();
     click(host.querySelector('[data-testid="storage-preview-cleanup"]'));
     await flush();
@@ -594,7 +609,7 @@ describe("StoragePanel", () => {
     expect(cleanupCalls).toEqual([{ targets: ["pip-cache"], dry_run: true }]);
 
     // Triggering "Scan again" while the confirm dialog is open must close/invalidate it
-    click(host.querySelector('[data-testid="storage-scan-hotspots"]'));
+    click(scanButton());
     await flush();
     expect(document.body.querySelector('[data-testid="storage-preview-list"]')).toBeNull();
     expect(host.querySelector('[data-target-checkbox="persona-backups"]')).not.toBeNull();

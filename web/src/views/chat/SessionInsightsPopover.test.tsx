@@ -2,9 +2,11 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
 import { COMPACT_FEATURE } from "../../lib/compaction";
 import { setRoute } from "../../lib/feed";
 import { clearRateHistories, emptyRateHistory, recordTokens, saveRateHistory } from "../../lib/token-rate";
+import { formatTokens } from "../../lib/tokens";
 import type { Item, Session } from "../../lib/types";
 import { ContextMeter } from "./ContextMeter";
 import { SessionInsightsPopover } from "./SessionInsightsPopover";
@@ -100,6 +102,21 @@ async function waitForPopover(): Promise<HTMLElement> {
 }
 
 describe("ContextMeter + lazy SessionInsightsPopover", () => {
+  it("shows the agy window in the dialog, then just current context when the capacity disappears", async () => {
+    const agy = { ...baseSession, agent: "agy", model: "gemini-4-neon-high", context_tokens: 262_144, context_window: 1_048_576 };
+    await mount(<ContextMeter session={agy} items={sampleItems} />);
+    await act(async () => host.querySelector("button")!.click());
+    const dialog = await waitForPopover();
+    const section = () => dialog.querySelector("[data-insights-context]");
+    expect(section()?.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("25");
+    expect(section()?.textContent).toContain(t("context.summary", { used: 25, left: 75 }));
+
+    await mount(<ContextMeter session={{ ...agy, model: "custom", context_window: 0 }} items={sampleItems} />);
+    expect(section()?.textContent).toContain(t("context.current_tokens", { tokens: formatTokens(agy.context_tokens) }));
+    expect(section()?.textContent).not.toMatch(/%|\//);
+    expect(section()?.querySelector('[role="progressbar"]')).toBeNull();
+    expect(dialog.querySelector("[data-insights-tokens]")?.textContent).toContain("13.5K");
+  });
   it("opens the lazy popover on click and displays context, tokens, cache hit rate, multi-model, and speed", async () => {
     let h = emptyRateHistory();
     h = recordTokens(h, { turn: "t1", tokens: 40, at: 1000, now: 1000 });
@@ -120,10 +137,10 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
     });
     const dialog = await waitForPopover();
     expect(dialog.querySelector("[data-insights-context]")?.textContent).toContain("39%");
-    expect(dialog!.querySelector("[data-insights-input]")?.textContent).toBe("1.5k");
+    expect(dialog!.querySelector("[data-insights-input]")?.textContent).toBe("1.5K");
     expect(dialog!.querySelector("[data-insights-output]")?.textContent).toBe("800");
-    expect(dialog!.querySelector("[data-insights-cache-read]")?.textContent).toBe("10.0k");
-    expect(dialog!.querySelector("[data-insights-cache-write]")?.textContent).toBe("1.2k");
+    expect(dialog!.querySelector("[data-insights-cache-read]")?.textContent).toBe("10K");
+    expect(dialog!.querySelector("[data-insights-cache-write]")?.textContent).toBe("1.2K");
     expect(dialog!.querySelector("[data-insights-cache-hit]")?.textContent).toContain("78.7%");
     expect(dialog!.querySelector("[data-insights-models]")?.textContent).toContain("Opus 4.5");
     expect(dialog!.querySelector("[data-insights-models]")?.textContent).toContain("Sonnet 4.5");
@@ -156,7 +173,7 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
 
     await mount(<ContextMeter session={noWindow} items={noCacheItems} />);
     const trigger = host.querySelector("button")!;
-    expect(trigger.textContent).toContain("4.2k tok");
+    expect(trigger.textContent).toContain("4.2K tok");
     expect(host.querySelector('[role="progressbar"]')).toBeNull();
 
     await act(async () => {
@@ -188,14 +205,31 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
           items={sampleItems}
           assistant
           onClose={onClose}
-          breakdown={{ segments: [{ key: "system", label: "System prompt", tokens: 8000 }] }}
+          breakdown={{
+            source: "exact",
+            system_and_rules: 8000,
+            tools_and_mcp: 12000,
+            conversation: 28000,
+            tool_outputs: 30000,
+            free: 122000,
+            auto_compact_threshold: 160000,
+          }}
           ttftMs={350}
         />,
       );
 
       const dialog = document.querySelector("[data-session-insights]")!;
-      expect(dialog.querySelector("[data-insights-breakdown]")?.textContent).toContain("System prompt");
+      expect(dialog.querySelector("[data-insights-stacked-bar]")).not.toBeNull();
+      expect(dialog.querySelector('[data-breakdown-segment="system_and_rules"]')).not.toBeNull();
+      expect(dialog.querySelector('[data-breakdown-segment="tools_and_mcp"]')).not.toBeNull();
+      expect(dialog.querySelector('[data-breakdown-segment="conversation"]')).not.toBeNull();
+      expect(dialog.querySelector('[data-breakdown-segment="tool_outputs"]')).not.toBeNull();
+      expect(dialog.querySelector("[data-breakdown-compact-marker]")).not.toBeNull();
+      expect(dialog.querySelector('[data-breakdown-source="exact"]')).not.toBeNull();
+      expect(dialog.querySelector('[data-breakdown-top-consumer="tool_outputs"]')).not.toBeNull();
       expect(dialog.querySelector("[data-insights-ttft]")?.textContent).toContain("350 ms");
+      expect(dialog.querySelector("[data-insights-speed-latest]")?.textContent).toBe("57.1 tok/s");
+      expect(dialog.querySelector("[data-insights-speed-peak]")).toBeNull();
 
       const compactBtn = dialog.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
       expect(compactBtn).not.toBeNull();
@@ -275,7 +309,7 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
     );
     expect(document.querySelector("[data-insights-compact]")).toBeNull();
 
-    setRoute("s1", null);
+    await act(async () => setRoute("s1", null));
     await mount(
       <SessionInsightsPopover anchor={anchor} session={baseSession} items={sampleItems} onCompact={onCompact} compactBlocked onClose={() => {}} />,
     );
@@ -358,14 +392,65 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
     ];
     await mount(<ContextMeter session={noWindow} items={reportItems} />);
     const trigger = host.querySelector("button")!;
-    expect(trigger.textContent).toContain("1.9k tok");
+    expect(trigger.textContent).toContain("1.9K tok");
 
     await act(async () => {
       trigger.click();
     });
     const dialog = await waitForPopover();
-    expect(dialog.querySelector("[data-insights-tokens]")?.textContent).toContain("1.9k");
-    expect(dialog.querySelector("[data-insights-input]")?.textContent).toBe("1.2k");
+    expect(dialog.querySelector("[data-insights-tokens]")?.textContent).toContain("1.9K");
+    expect(dialog.querySelector("[data-insights-input]")?.textContent).toBe("1.2K");
     expect(dialog.querySelector("[data-insights-output]")?.textContent).toBe("700");
+  });
+
+  it("renders an estimated agy breakdown with labeled turn rates and observed TTFT", async () => {
+    const anchor = { current: host };
+    const sessionWithBreakdown: Session = {
+      ...baseSession,
+      agent: "agy",
+      context_tokens: 100_000,
+      context_window: 200_000,
+      context_breakdown: {
+        source: "estimated",
+        system_and_rules: 15_000,
+        tools_and_mcp: 10_000,
+        conversation: 25_000,
+        tool_outputs: 50_000,
+        free: 100_000,
+        auto_compact_threshold: 160_000,
+      },
+    };
+    const itemsWithTtft: Item[] = [
+      { id: "u1", seq: 1, role: "user", kind: "text", ts: "2026-11-20T10:00:00Z", text: "go" },
+      { id: "a1", seq: 2, role: "assistant", kind: "text", ts: "2026-11-20T10:00:08Z", ttft_ms: 1450, usage: [{ out: 320 }] },
+    ];
+    await mount(
+      <SessionInsightsPopover anchor={anchor} session={sessionWithBreakdown} items={itemsWithTtft} onClose={() => {}} />,
+    );
+    const dialog = document.querySelector("[data-session-insights]")!;
+    expect(dialog.querySelector('[data-insights-stacked-bar] [data-breakdown-segment="tools_and_mcp"]')).not.toBeNull();
+    expect(dialog.querySelector('[data-breakdown-source="estimated"]')?.textContent).toContain("~");
+    expect(dialog.querySelector('[data-breakdown-row="tool_outputs"]')?.textContent).toContain("~50K");
+    expect(dialog.querySelector('[data-breakdown-row="free"]')?.textContent).toContain("100K");
+    expect(dialog.querySelector("[data-breakdown-auto-compact]")?.textContent).toContain("160K");
+    expect(dialog.querySelector('[data-breakdown-top-consumer="tool_outputs"]')?.textContent).toContain("50%");
+    expect(dialog.querySelector("[data-insights-ttft]")?.textContent).toBe("1.45 s");
+    expect(dialog.querySelector("[data-insights-speed-latest]")?.textContent).toBe("40 tok/s");
+    expect(dialog.querySelector("[data-insights-speed-avg]")?.textContent).toBe("40 tok/s");
+    expect(dialog.querySelector("[data-insights-speed-latest]")?.previousElementSibling?.textContent).toBe("最近实测轮次速率");
+    expect(dialog.querySelector("[data-insights-speed-peak]")).toBeNull();
+  });
+
+  it("preserves observed 0 ms TTFT in the performance section", async () => {
+    const anchor = { current: host };
+    await mount(
+      <SessionInsightsPopover
+        anchor={anchor}
+        session={baseSession}
+        items={[{ id: "a1", seq: 1, role: "assistant", kind: "text", ttft_ms: 0 }]}
+        onClose={() => {}}
+      />,
+    );
+    expect(document.querySelector("[data-insights-ttft]")?.textContent).toBe("0 ms");
   });
 });

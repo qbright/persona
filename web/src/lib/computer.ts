@@ -1,6 +1,5 @@
 // "Computer control" on a Mac's page (docs/extensions/computer-use.md, iOS ComputerSection): what the hub says the Mac has of Cua Driver
 // (GET/PUT /api/v1/machines/{mid}/computer, POST …/computer/{install|grant|cancel}), and what the section shows for it.
-import { BASE } from "./base";
 import { formatList, t } from "../i18n";
 
 export interface ComputerJob {
@@ -90,25 +89,6 @@ export function computerWatching(c: MachineComputer, online: boolean): boolean {
   return c.job.state === "running" || (c.job.kind === "grant" && c.job.state === "done" && missingPermissions(c).length > 0);
 }
 
-/** What a machine says about its live screen: the extension cua (computer) and ego (browser) each carry it. */
-interface ScreenStatus {
-  enabled: boolean;
-  screen_sharing?: boolean;
-}
-
-/**
- * Whether the machine page offers the live screen (screenPath; docs/extensions/computer-use.md "Live view"). The screen is
- * macOS's Screen Sharing on port 5900 through the hub's relay, which the hub opens while cua or ego is on for the Mac
- * (extmgr portAllowed); Cua Driver plays no part, so its install, permissions and daemon do not matter. The same checks,
- * in the same order, as the screen page makes before it connects (ScreenView), plus online.
- */
-export function showsScreen(m: { online: boolean; computer?: ScreenStatus; browser?: ScreenStatus }): boolean {
-  if (!m.online) return false;
-  const on = m.computer?.enabled ? m.computer : m.browser?.enabled ? m.browser : undefined;
-  return !!on?.screen_sharing;
-}
-
-/** The web's live screen of the machine (web/src/screen): a signed-in browser opens it with its own token. */
-export function screenPath(mid: string): string {
-  return `${BASE}/screen/${encodeURIComponent(mid)}`;
-}
+// Whether a machine offers its live screen, and where that is: in lib/screen-offer.ts, which reads no strings, so a chat's
+// header can ask it without this file's words on the first screen.
+export { SCREEN_PAGE, screenPath, showsScreen } from "./screen-offer";

@@ -50,17 +50,23 @@ data class ModelProfileTier(
     @SerialName("launcher") val launcher: String = "",
     @SerialName("model") val model: String? = null,
     @SerialName("effort") val effort: String? = null,
+    @SerialName("runtime") val runtime: String? = null,
+    @SerialName("channel") val channel: String? = null,
     @SerialName("speed") val speed: String? = null,
     @SerialName("permission_mode") val permissionMode: String? = null,
     @SerialName("description") val description: String? = null,
+    @SerialName("orchestrator") val orchestrator: OrchestratorConfig? = null,
 ) {
     fun toJson(): JsonObject = buildJsonObject {
         put("launcher", launcher)
         model?.takeIf(String::isNotBlank)?.let { put("model", it) }
         effort?.takeIf(String::isNotBlank)?.let { put("effort", it) }
-        speed?.takeIf(String::isNotBlank)?.let { put("speed", it) }
+        runtime?.takeIf(String::isNotBlank)?.let { put("runtime", it) }
+        channel?.takeIf(String::isNotBlank)?.let { put("channel", it) }
+        speed?.trim()?.takeIf { it.isNotEmpty() && it != "standard" }?.let { put("speed", it) }
         permissionMode?.takeIf(String::isNotBlank)?.let { put("permission_mode", it) }
         description?.takeIf(String::isNotBlank)?.let { put("description", it) }
+        orchestrator?.normalized()?.let { put("orchestrator", it.toJson()) }
     }
 }
 
@@ -94,6 +100,8 @@ data class ModelProfile(
     @SerialName("updated_at") val updatedAt: String? = null,
     @SerialName("active") val active: Boolean = false,
     @SerialName("changes") val changes: List<String> = emptyList(),
+    @SerialName("purposes_resolved") val purposesResolved: Map<String, ResolvedBinding> = emptyMap(),
+    @SerialName("tiers_resolved") val tiersResolved: Map<String, ResolvedBinding> = emptyMap(),
 ) {
     val displayName: String get() = name.ifBlank { id }
 }
@@ -130,11 +138,12 @@ data class ModelProfileSaveInput(
     val launchers: Map<String, ModelProfileLauncherModels>? = null,
     val tiers: Map<String, ModelProfileTier>? = null,
     val capture: Boolean = false,
+    val pinResolved: Boolean = false,
 ) {
     fun toJson(): JsonObject = buildJsonObject {
         put("revision", revision)
         put("name", name)
-        put("description", description)
+        description.takeIf(String::isNotEmpty)?.let { put("description", it) }
         purposes?.takeIf { it.isNotEmpty() }?.let { map ->
             put("purposes", buildJsonObject {
                 map.forEach { (id, binding) ->
@@ -143,6 +152,7 @@ data class ModelProfileSaveInput(
                         binding.model?.takeIf(String::isNotBlank)?.let { put("model", it) }
                         binding.effort?.takeIf(String::isNotBlank)?.let { put("effort", it) }
                         binding.permissionMode?.takeIf(String::isNotBlank)?.let { put("permission_mode", it) }
+                        binding.orchestrator?.normalized()?.let { put("orchestrator", it.toJson()) }
                     })
                 }
             })
@@ -158,6 +168,23 @@ data class ModelProfileSaveInput(
             })
         }
         if (capture) put("capture", true)
+        if (pinResolved) put("pin_resolved", true)
+    }
+
+    companion object {
+        /**
+         * Minimal `PUT /api/v1/model-profiles/{id}` body with `capture: true`: replaces purpose bindings and
+         * managed launcher overrides with the hub's live configuration while preserving [name], optional
+         * [description], and existing Agent presets.
+         */
+        fun capture(revision: Long, name: String, description: String? = null): ModelProfileSaveInput =
+            ModelProfileSaveInput(
+                revision = revision,
+                name = name.trim(),
+                description = description?.trim().orEmpty(),
+                capture = true,
+                pinResolved = true,
+            )
     }
 }
 

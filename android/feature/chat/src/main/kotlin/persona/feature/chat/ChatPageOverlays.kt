@@ -10,6 +10,9 @@ import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.SessionFiles
 import persona.core.designsystem.LocalHubFeatures
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
+import persona.core.contracts.ImageLimits
 import persona.core.contracts.Item
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -72,6 +75,11 @@ internal fun ChatPageOverlays(
     backgroundActions: ChatActions?,
     backgroundConnection: HubConnection?,
     backgroundFiles: SessionFiles?,
+    imageLimits: ImageLimits = persona.core.designsystem.LocalHubImageLimits.current.forAgent(session?.agent),
+    canUploadPhotos: Boolean = true,
+    eligibilityOf: ((MessageTarget) -> persona.core.domain.rewind.RewindEligibility?)? = null,
+    onEditTarget: ((MessageTarget) -> Unit)? = null,
+    viewingHistory: Boolean = false,
 ) {
     pushedDetail?.let { open ->
         val host = taskHost ?: return@let
@@ -104,10 +112,37 @@ internal fun ChatPageOverlays(
     sheetPlan.value?.takeIf { planSheet.value }?.let { PlanSheet(it, onDismiss = { planSheet.value = false }) }
     ChatMessageActions(key, session, machine, renderStyle, repository, readOnly, composer, messageMenu,
         quoteTarget = quoteTarget, onContext = onContext, onNotice = onNotice, onFork = onFork, rewindMenu = rewindMenu,
-        onDelete = onDelete)
+        onDelete = onDelete, imageLimits = imageLimits, eligibilityOf = eligibilityOf, onEditTarget = onEditTarget,
+        viewingHistory = viewingHistory)
+    val context = LocalContext.current
+    val resources = LocalResources.current
     viewer.value?.let { request ->
+        val canSpill = canSend && canUploadPhotos
         ChatImageViewer(request.images, request.index, onDismiss = { viewer.value = null },
-            onEdited = if (readOnly) null else ({ attachment -> composer.beginEdit(); composer.attachments += attachment }),
-            photoLimitReached = composer.attachments.count { it.media } >= MAX_COMPOSER_MEDIA)
+            onAdmitEdited = if (readOnly) null else ({ attachment ->
+                admitViewerEditedPhoto(context, composer, attachment, imageLimits, canSpill = canSpill,
+                    resources = resources, onNotice = onNotice)
+            }),
+            photoLimitReached = !composerCanAddPhoto(composer.attachments, imageLimits, canSpill = canSpill),
+            imageLimits = imageLimits)
     }
+}
+
+@Composable
+internal fun ChatRouteAttachmentDialog(
+    promptState: MutableState<TaskRouteAttachmentPrompt?>,
+    taskHost: AssistantTaskHost?,
+    res: android.content.res.Resources,
+) {
+    val prompt = promptState.value ?: return
+    persona.core.designsystem.JDialog(
+        onDismiss = { promptState.value = null },
+        title = res.getString(R.string.chat_tasks_route_attachment_title, prompt.title),
+        text = res.getString(R.string.chat_tasks_route_attachment_body),
+        confirm = res.getString(R.string.chat_tasks_route_attachment_persona) to prompt.sendToPersona,
+        dismiss = res.getString(R.string.chat_tasks_route_attachment_task) to {
+            promptState.value = null
+            openTaskChatOrDetail(taskHost, prompt.todoId)
+        },
+    )
 }

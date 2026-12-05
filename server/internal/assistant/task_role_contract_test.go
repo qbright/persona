@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -43,13 +45,6 @@ func roleContractGeneralCall(t *testing.T, s *Service, self string, task map[str
 		t.Fatal(err)
 	}
 	return s.mcpCall(context.Background(), "server", self, "task_plan", raw, true)
-}
-
-func roleContractStoredService(t *testing.T) (*Service, *fakeHub, *profileTaskStore) {
-	t.Helper()
-	st := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}
-	s, f := newQuietServiceOn(t, st)
-	return s, f, st
 }
 
 func roleContractStoredPlanCount(st *profileTaskStore) int {
@@ -115,8 +110,8 @@ func TestTaskPlanRoleContractRejectsNewGeneralTasksWithoutDurableEffects(t *test
 }
 
 // Explicit worker keeps ordinary dispatch; an ordinary eligible conversation may still dispatch an explicit leader.
-// Both stay at their dispatch origin while main supervises every new assistant-dispatched task (#5732). Deliberately
-// misleading synthetic model ids cannot participate in either role decision.
+// A live side conversation owns and supervises what it dispatches (#13657). Deliberately misleading synthetic model ids
+// cannot participate in either role decision.
 func TestTaskPlanRoleContractExplicitDispatch(t *testing.T) {
 	for _, tt := range []struct {
 		role, model, source string
@@ -134,8 +129,8 @@ func TestTaskPlanRoleContractExplicitDispatch(t *testing.T) {
 			if got := plan.Tasks[0].Role; got != tt.role {
 				t.Fatalf("stored role = %q, want %q", got, tt.role)
 			}
-			if todo.Origin != "conv2" || todo.Supervision == nil || todo.Supervision.Supervisor != "conv1" {
-				t.Fatalf("main does not supervise the %s dispatched by conv2: origin %q, supervision %+v", tt.role, todo.Origin, todo.Supervision)
+			if todo.Origin != "conv2" || todo.Supervision == nil || todo.Supervision.Supervisor != "conv2" {
+				t.Fatalf("live side conversation does not supervise the %s it dispatched: origin %q, supervision %+v", tt.role, todo.Origin, todo.Supervision)
 			}
 			if len(todo.Agents) != 1 || todo.Agents[0].Source != tt.source || todo.Agents[0].Via != "" {
 				t.Fatalf("explicit %s changed the existing agent link: %+v", tt.role, todo.Agents)

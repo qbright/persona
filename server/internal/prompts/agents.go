@@ -1,6 +1,9 @@
 package prompts
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 func RenderAgentSessionName() string { return render("agents/session_name", nil) }
 
@@ -121,6 +124,28 @@ func RenderAgentLimitContinue(language string) string {
 	return render("agents/limit_continue", struct{ Language string }{language})
 }
 
+// RenderRuntimeStepDesyncContinue is what the manager sends a conversation whose runtime cancelled the turn's own queued
+// tool steps (proto.TurnErrorRuntimeStepDesync, docs/assistant/agent-work.md "Runtime step desync"), once per input:
+// tools are the names of the steps that did not run, never their arguments. collision is a desync where a step may
+// have run twice or out of order (two runtime processes on one conversation): no tools are named, and the model checks
+// what already happened before repeating anything.
+func RenderRuntimeStepDesyncContinue(language string, tools []string, collision bool) string {
+	return render("agents/runtime_step_desync_continue", struct {
+		Language, Tools string
+		Collision       bool
+	}{language, strings.Join(tools, ", "), collision})
+}
+
+// LimitFallbackMarker starts agents/limit_fallback_continue in every language: ParseInjected knows it by this line.
+const LimitFallbackMarker = "<persona-limit-fallback />"
+
+// RenderLimitFallbackContinue is what the manager sends a conversation a usage limit stopped, once it moved the
+// conversation to a backup launcher (agents/limit_fallback_continue, docs/assistant/agent-work.md "Usage limits: a
+// backup launcher"). It goes in as the backup's first turn, after the switch's summary of what went before.
+func RenderLimitFallbackContinue(language string) string {
+	return render("agents/limit_fallback_continue", struct{ Language string }{language})
+}
+
 // AgentAnswer is the user's answers to the hub's decision card, sent on to the agent (agents/answer).
 type AgentAnswer struct {
 	Language string // Owner language; empty preserves legacy Chinese bytes.
@@ -234,6 +259,7 @@ type AgentReview struct {
 	Scope    string   // what the diff is compared with, one line
 	Diff     string   // the capped diff text
 	Omitted  int      // files left out of the diff once the budget ran out
+	Focus    string   // owner-approved focus for automatic review
 }
 
 func RenderAgentReview(r AgentReview) string { return render("agents/review", r) }
@@ -251,6 +277,7 @@ func RenderDispatchTask(t DispatchTask) string { return render("agents/dispatch_
 type A2AMessage struct {
 	ID, Sender, State, Text string
 	Language                string
+	Executable              string // a verified node executable, encoded as a JSON string, never shell code
 	Request                 bool
 }
 
@@ -347,4 +374,24 @@ type AgentCloseoutBrief struct {
 
 func RenderAgentCloseoutBrief(c AgentCloseoutBrief) string {
 	return render("agents/closeout_brief", c)
+}
+
+// AgentWaitUnscheduled retains the Agent's report and asks its supervisor to own an unbound wait.
+type AgentWaitUnscheduled struct {
+	Lang string
+	Text string
+}
+
+func RenderAgentWaitUnscheduled(w AgentWaitUnscheduled) string {
+	return render("agents/wait_unscheduled", w)
+}
+
+// RenderPlaceholderReplyResume is what the manager sends a supervised task's agent whose turn ended with only a
+// runtime's whole-reply placeholder ("No response requested.") while its task is still open
+// (agents/placeholder_reply_resume, #18675): attempt of most bounded resumes before its supervisor is told.
+func RenderPlaceholderReplyResume(language string, attempt, most int) string {
+	return render("agents/placeholder_reply_resume", struct {
+		Language      string
+		Attempt, Most int
+	}{language, attempt, most})
 }

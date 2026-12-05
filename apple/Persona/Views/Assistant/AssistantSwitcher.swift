@@ -1,16 +1,15 @@
 import SwiftUI
 
-// The assistant switcher (docs/assistant/managers.md "Clients"): whenever the hub supplies a roster with an installed
-// current assistant, including a single assistant, the sidebar's header names it (the interface's word for a manager)
-// with whether it is online and where it runs, and opens the hub's assistants as a list: one row each with its state, the
-// current one checked, the default marked only when there are several installed assistants, one still installing with its
-// code's time left, and beside every other one than the current how much waits for the user there (`AssistantBadges`: its
-// agents waiting and its inbox's Needs You), then New Assistant and Manage Assistants… (Settings › Assistants). A
-// single-assistant roster therefore has one row without Default, followed by those two actions. The built-in assistant
-// has no row while the hub marks it `hidden` (#9055). The header's face carries a mark while another assistant has
-// something waiting. Picking one makes it the current assistant on this device (`AppModel.selectAssistantManager`, kept
-// for each hub across launches); picking one still installing shows how to install it. Without a roster, or without an
-// installed current assistant, the sidebar keeps the old Persona header.
+// The assistant header (docs/assistant/managers.md "Clients"): whenever the hub supplies a roster with an installed
+// current assistant, the sidebar names it (the interface's word for a manager) with whether it is online and where it
+// runs. One installed assistant is a static title; with several, the title opens the hub's assistants as a list: one row
+// each with its state, the current one checked, the default marked, one still installing with its code's time left, and
+// beside every other one than the current how much waits for the user there (`AssistantBadges`: its agents waiting and
+// its inbox's Needs You), then New Assistant and Manage Assistants… (Settings › Assistants). The built-in assistant has
+// no row while the hub marks it `hidden` (#9055). The header's face carries a mark while another assistant has something
+// waiting. Picking one makes it the current assistant on this device (`AppModel.selectAssistantManager`, kept for each hub
+// across launches); picking one still installing shows how to install it. Without a roster, or without an installed
+// current assistant, the sidebar keeps the old Persona header.
 //
 // With several hubs (docs/protocol/multi-hub.md, #12594) the list starts with them: one row per group, the current hub
 // checked, then the current hub's assistants under its name, so the switcher picks "hub › its assistants" in one place.
@@ -153,9 +152,59 @@ struct AssistantWaitingDot: View {
     }
 }
 
+/// The sidebar's header with exactly one installed assistant: the same face, name and state as the switcher, without a
+/// control that has nothing to switch to. A second installed assistant replaces it with `AssistantSwitcherHeader`; adding
+/// one stays reachable in Settings › Assistants.
+struct AssistantStaticHeader: View {
+    var manager: HubManager
+    var nameFont: Font
+    var faceGap = Theme.Space.m
+
+    var body: some View {
+        HStack(spacing: faceGap) {
+            PersonaAvatar(size: Theme.Size.avatar)
+                .overlay(alignment: .bottomTrailing) {
+                    AssistantStateDot(tone: ManagersText.status(manager, now: .now).tone)
+                }
+            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                Text(manager.name)
+                    .font(nameFont)
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.7)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Theme.Space.s) {
+                        Text(AssistantSwitcherText.line(manager, now: .now))
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        HubSwitcher(compact: true)
+                    }
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(AssistantSwitcherText.line(manager, now: .now))
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.8)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HubSwitcher(compact: true, fitsWidth: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scaledFrame(minHeight: Theme.Size.tapTarget)
+        .accessibilityIdentifier("assistant-title")
+    }
+}
+
 /// The sidebar's header by default: the Persona face (the one picked in Appearance), the current assistant's name with
 /// an arrow, and its state. Settings uses `identityStyle` for its named scope heading with the same popover. A tap
-/// opens the list. `compact`: one line without the face, for a title bar's row (the Mac).
+/// opens the list.
 struct AssistantSwitcherHeader: View {
     enum IdentityStyle {
         case sidebar
@@ -165,7 +214,6 @@ struct AssistantSwitcherHeader: View {
     @Environment(AppModel.self) private var model
     var manager: HubManager
     var nameFont: Font
-    var compact = false
     var showsSwitchLabel = false
     var identityStyle: IdentityStyle = .sidebar
     /// Between the face and the name (the Sidebar layout's head brings the name onto its rows' titles line, #4206).
@@ -189,38 +237,32 @@ struct AssistantSwitcherHeader: View {
     var body: some View {
         // Read here, not in the label alone: the spoken name says it too.
         let othersWaiting = model.othersWaiting
-        let showsFace = !compact
         Button { listShown.toggle() } label: {
             HStack(spacing: faceGap) {
                 switch identityStyle {
                 case .sidebar:
-                    if showsFace {
-                        PersonaAvatar(size: Theme.Size.avatar)
-                            .overlay(alignment: .bottomTrailing) { AssistantStateDot(tone: ManagersText.status(manager, now: .now).tone) }
-                            .overlay(alignment: .topTrailing) { if othersWaiting { AssistantWaitingDot() } }
-                    }
+                    PersonaAvatar(size: Theme.Size.avatar)
+                        .overlay(alignment: .bottomTrailing) { AssistantStateDot(tone: ManagersText.status(manager, now: .now).tone) }
+                        .overlay(alignment: .topTrailing) { if othersWaiting { AssistantWaitingDot() } }
                     VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                         HStack(spacing: Theme.Space.xs) {
-                            Text(manager.name).font(nameFont).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.7)
+                            Text(manager.name).font(nameFont).foregroundStyle(Color.primary).lineLimit(1).minimumScaleFactor(0.7)
                             ThemedIcon(Theme.Icon.expand).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
-                            if othersWaiting && !showsFace { AssistantWaitingDot() }
                         }
-                        if !compact {
-                            Text(AssistantSwitcherText.line(manager, now: .now)).font(Theme.Font.label).foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
+                        Text(AssistantSwitcherText.line(manager, now: .now)).font(Theme.Font.label).foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 case let .settings(title, defaultID):
                     AssistantMonogram(manager: manager, defaultID: defaultID, now: .now, surface: Theme.pageBackground)
-                    Text(title).font(nameFont).foregroundStyle(ink).lineLimit(1).minimumScaleFactor(0.7)
+                    Text(title).font(nameFont).foregroundStyle(Color.primary).lineLimit(1).minimumScaleFactor(0.7)
                 }
                 if showsSwitchLabel {
                     Spacer(minLength: Theme.Space.s)
                     Text("Switch").font(Theme.Font.labelStrong).lineLimit(1)
                 }
             }
-            // A finger's target at least (the Mac's one line keeps its title row's height).
-            .scaledFrame(minHeight: compact ? nil : Theme.Size.tapTarget)
+            // A finger's target at least.
+            .scaledFrame(minHeight: Theme.Size.tapTarget)
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -269,15 +311,6 @@ struct AssistantSwitcherHeader: View {
         case .sidebar: return "assistant-switcher"
         case .settings: return "settings-assistant-switch"
         }
-    }
-
-    /// The name's color: the Mac's title rows have their own label color.
-    private var ink: Color {
-        #if os(macOS)
-        Theme.macLabel
-        #else
-        Color.primary
-        #endif
     }
 
     /// Closes the list and keeps what presents something else (an alert, a sheet, Settings) for when it is gone.

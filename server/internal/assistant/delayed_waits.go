@@ -16,18 +16,22 @@ const delayedWaitRecoveryDelay = time.Second
 type delayedWaitKind string
 
 const (
-	delayedScheduledRetry delayedWaitKind = "scheduled_usage_limit_retry"
-	delayedReceiptRecheck delayedWaitKind = "task_receipt_recheck"
+	delayedScheduledRetry    delayedWaitKind = "scheduled_usage_limit_retry"
+	delayedScheduledDispatch delayedWaitKind = "scheduled_run_dispatch"
+	delayedReceiptRecheck    delayedWaitKind = "task_receipt_recheck"
+	delayedFanoutWake        delayedWaitKind = "conversation_fanout_wake"
 )
 
 type delayedWait struct {
-	ID      string               `json:"id"`
-	Kind    delayedWaitKind      `json:"kind"`
-	At      time.Time            `json:"at"`
-	Claim   string               `json:"claim,omitempty"`
-	Unknown bool                 `json:"unknown,omitempty"`
-	Retry   *scheduledLimitRetry `json:"retry,omitempty"`
-	Receipt *receiptRecheck      `json:"receipt,omitempty"`
+	ID       string                `json:"id"`
+	Kind     delayedWaitKind       `json:"kind"`
+	At       time.Time             `json:"at"`
+	Claim    string                `json:"claim,omitempty"`
+	Unknown  bool                  `json:"unknown,omitempty"`
+	Retry    *scheduledLimitRetry  `json:"retry,omitempty"`
+	Dispatch *scheduledRunDispatch `json:"dispatch,omitempty"`
+	Receipt  *receiptRecheck       `json:"receipt,omitempty"`
+	Fanout   *fanoutWake           `json:"fanout,omitempty"`
 	// replace is local-only: persistence superseded an older binding, so its earlier map entry must not block this timer.
 	replace bool
 }
@@ -49,9 +53,6 @@ type delayedWaitCAS interface {
 // updateDelayedWaits serializes local writers and uses the setting revision to fence other managers. repositorystore
 // exposes the database's CompareSetting; the PutSetting fallback keeps small test stores compatible.
 func (s *Service) updateDelayedWaits(ctx context.Context, change func(*delayedWaitDoc) (bool, error)) error {
-	if s.store == nil {
-		return errDelayedWaitStore
-	}
 	st := s.store()
 	if st == nil {
 		return errDelayedWaitStore
@@ -86,9 +87,6 @@ func (s *Service) updateDelayedWaits(ctx context.Context, change func(*delayedWa
 
 func (s *Service) readDelayedWaits(ctx context.Context) (delayedWaitDoc, error) {
 	var doc delayedWaitDoc
-	if s.store == nil {
-		return doc, errDelayedWaitStore
-	}
 	st := s.store()
 	if st == nil {
 		return doc, errDelayedWaitStore
@@ -270,17 +268,247 @@ func (s *Service) finishUnknownScheduledRetry(ctx context.Context, id, token str
 	})
 }
 
+func (s *Service) persistScheduledDispatches(ctx context.Context, waits []delayedWait) error {
+	if len(waits) == 0 {
+		return nil
+	}
+	return s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
+		changed := false
+		for _, w := range waits {
+			exists := false
+			for _, existing := range doc.Waits {
+				if existing.ID == w.ID {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				doc.Waits = append(doc.Waits, w)
+				changed = true
+			}
+		}
+		return changed, nil
+	})
+}
+
+// cancelUnclaimedScheduledDispatches removes only freshly inserted, unclaimed pending dispatches when saving
+// assistant.tasks fails before the runDue admission commits.
+func (s *Service) cancelUnclaimedScheduledDispatches(ctx context.Context, waits []delayedWait) error {
+	if len(waits) == 0 {
+		return nil
+	}
+	ids := make(map[string]bool, len(waits))
+	for _, w := range waits {
+		ids[w.ID] = true
+	}
+	return s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
+		kept := doc.Waits[:0]
+		changed := false
+		for _, w := range doc.Waits {
+			if w.Kind == delayedScheduledDispatch && ids[w.ID] && w.Claim == "" && !w.Unknown {
+				changed = true
+				continue
+			}
+			kept = append(kept, w)
+		}
+		if !changed {
+			return false, nil
+		}
+		doc.Waits = kept
+		return true, nil
+	})
+}
+
+// markScheduledDispatchUnknown fences an old worker before recovery records and reports an uncertain dispatch.
+func (s *Service) markScheduledDispatchUnknown(ctx context.Context, id, token string) (found bool, err error) {
+	err = s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
+		found = false
+		for i := range doc.Waits {
+			w := &doc.Waits[i]
+			if w.Kind == delayedScheduledDispatch && w.ID == id && w.Claim == token && (w.Dispatch == nil || w.Dispatch.RunID == "") {
+				found = true
+				if !w.Unknown {
+					w.Unknown = true
+					return true, nil
+				}
+				return false, nil
+			}
+		}
+		return false, nil
+	})
+	return found, err
+}
+
+func (s *Service) finishUnknownScheduledDispatch(ctx context.Context, id, token string) error {
+	return s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
+		for i, w := range doc.Waits {
+			if w.Kind == delayedScheduledDispatch && w.ID == id && w.Claim == token && w.Unknown {
+				doc.Waits = append(doc.Waits[:i], doc.Waits[i+1:]...)
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+}
+
+// markScheduledDispatchWatching records the delivered run identity on the claimed dispatch wait so a restart
+// rebuilds its watcher instead of treating the claim as delivery_unknown or sending again.
+func (s *Service) markScheduledDispatchWatching(ctx context.Context, id, token string, run ScheduleRun, machineName, promptRunID string, quietOK bool, stateRunKey string, stateRevision uint64) error {
+	return s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
+		for i := range doc.Waits {
+			w := &doc.Waits[i]
+			if w.Kind == delayedScheduledDispatch && w.ID == id && w.Claim == token && !w.Unknown && w.Dispatch != nil {
+				w.Dispatch.setWatching(run, machineName, promptRunID, quietOK, stateRunKey, stateRevision)
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+}
+
+// upgradeClaimedScheduledDispatchToWatching transitions a claimed dispatch whose run was already recorded as active
+// before a crash into watching state so recovery rebuilds its watcher.
+func (s *Service) upgradeClaimedScheduledDispatchToWatching(ctx context.Context, id, token string, run ScheduleRun, machineName string) (updated delayedWait, ok bool, err error) {
+	err = s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
+		updated, ok = delayedWait{}, false
+		for i := range doc.Waits {
+			w := &doc.Waits[i]
+			if w.Kind == delayedScheduledDispatch && w.ID == id && w.Claim == token && !w.Unknown && w.Dispatch != nil {
+				w.Dispatch.setWatching(run, machineName, w.Dispatch.PromptRunID, w.Dispatch.QuietOK, w.Dispatch.StateRunKey, w.Dispatch.StateRevision)
+				updated, ok = *w, true
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	return updated, ok, err
+}
+
+func (s *Service) completeScheduledDispatchWatch(ctx context.Context, id, token, runID string) error {
+	return s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
+		for i, w := range doc.Waits {
+			if w.Kind != delayedScheduledDispatch || w.ID != id || w.Unknown {
+				continue
+			}
+			matched := (w.Dispatch != nil && runID != "" && w.Dispatch.RunID == runID) || (token != "" && w.Claim == token)
+			if matched {
+				doc.Waits = append(doc.Waits[:i], doc.Waits[i+1:]...)
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+}
+
 func (s *Service) requeueClaimedReceiptRechecks(ctx context.Context) error {
 	return s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
 		changed := false
 		for i := range doc.Waits {
-			if doc.Waits[i].Kind == delayedReceiptRecheck && doc.Waits[i].Claim != "" {
+			if (doc.Waits[i].Kind == delayedReceiptRecheck || doc.Waits[i].Kind == delayedFanoutWake) && doc.Waits[i].Claim != "" {
 				doc.Waits[i].Claim = ""
 				changed = true
 			}
 		}
 		return changed, nil
 	})
+}
+
+// persistFanoutWake keeps one unclaimed deferred wake per (sender, target), scheduling a new one at the back of
+// sender's wake queue so broadcasts stay spread out over time (#14352).
+func (s *Service) persistFanoutWake(ctx context.Context, sender, target, machine string, now time.Time) (selected delayedWait, err error) {
+	err = s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
+		selected = delayedWait{}
+		for _, existing := range doc.Waits {
+			if existing.Kind == delayedFanoutWake && existing.Claim == "" && !existing.Unknown &&
+				existing.Fanout != nil && existing.Fanout.Sender == sender && existing.Fanout.Target == target {
+				selected = existing
+				return false, nil
+			}
+		}
+		at := nextFanoutSlot(s.sendFanout.SenderWindow(sender, now), doc.Waits, sender, "", time.Time{}, now)
+		selected = delayedWait{
+			ID:     "fanout_" + randomHex(12),
+			Kind:   delayedFanoutWake,
+			At:     at.UTC(),
+			Fanout: &fanoutWake{Sender: sender, Target: target, MachineID: machine},
+		}
+		doc.Waits = append(doc.Waits, selected)
+		return true, nil
+	})
+	return selected, err
+}
+
+// persistFanoutWakeExisting persists a fallback deferred wake whose initial save failed transiently, deduplicating
+// against any unclaimed wait already persisted for the same (sender, target).
+func (s *Service) persistFanoutWakeExisting(ctx context.Context, w delayedWait) (selected delayedWait, err error) {
+	if w.Fanout == nil {
+		return w, nil
+	}
+	err = s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
+		selected = delayedWait{}
+		for _, existing := range doc.Waits {
+			if existing.ID == w.ID || (existing.Kind == delayedFanoutWake && existing.Claim == "" && !existing.Unknown &&
+				existing.Fanout != nil && existing.Fanout.Sender == w.Fanout.Sender && existing.Fanout.Target == w.Fanout.Target) {
+				selected = existing
+				return false, nil
+			}
+		}
+		doc.Waits = append(doc.Waits, w)
+		selected = w
+		return true, nil
+	})
+	return selected, err
+}
+
+// releaseFanoutWakeWait returns a claimed deferred wake to pending at minAt or the next back-of-queue slot for sender.
+func (s *Service) releaseFanoutWakeWait(ctx context.Context, w delayedWait, token string, minAt time.Time, useQueue bool) (nextAt time.Time, released bool, err error) {
+	err = s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
+		nextAt, released = time.Time{}, false
+		for i := range doc.Waits {
+			cur := &doc.Waits[i]
+			if cur.ID == w.ID && cur.Claim == token && !cur.Unknown {
+				targetAt := minAt.UTC()
+				if useQueue && cur.Fanout != nil {
+					now := time.Now().UTC()
+					slot := nextFanoutSlot(s.sendFanout.SenderWindow(cur.Fanout.Sender, now), doc.Waits, cur.Fanout.Sender, cur.ID, cur.At, now)
+					if slot.After(targetAt) {
+						targetAt = slot
+					}
+				}
+				cur.Claim, cur.At = "", targetAt
+				nextAt, released = targetAt, true
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	return nextAt, released, err
+}
+
+// cancelFanoutWakeWait removes unclaimed deferred wakes for (sender, target) once stillNeeded reports that no unread
+// DeferredWake message from sender remains for target. Evaluated under delayedMu so a concurrent new send is never lost.
+func (s *Service) cancelFanoutWakeWait(ctx context.Context, sender, target string, stillNeeded func() bool) (removed []string, err error) {
+	err = s.updateDelayedWaits(ctx, func(doc *delayedWaitDoc) (bool, error) {
+		removed = nil
+		if stillNeeded != nil && stillNeeded() {
+			return false, nil
+		}
+		kept := doc.Waits[:0]
+		for _, w := range doc.Waits {
+			if w.Kind == delayedFanoutWake && w.Claim == "" && !w.Unknown &&
+				w.Fanout != nil && w.Fanout.Sender == sender && w.Fanout.Target == target {
+				removed = append(removed, w.ID)
+				continue
+			}
+			kept = append(kept, w)
+		}
+		if len(removed) == 0 {
+			return false, nil
+		}
+		doc.Waits = kept
+		return true, nil
+	})
+	return removed, err
 }
 
 // releaseReceiptRecheck retains uncertainty, but drops the old look when its handler already scheduled a successor.
@@ -313,7 +541,8 @@ func (s *Service) releaseReceiptRecheck(ctx context.Context, w delayedWait, toke
 func (s *Service) restoreDelayedWaits(ctx context.Context) bool {
 	s.delayedRecoveryMu.Lock()
 	defer s.delayedRecoveryMu.Unlock()
-	if s.store == nil {
+	if s.storeFn.Load() == nil {
+		s.delayedRestoredDone.Store(true)
 		return true
 	}
 	if s.store() == nil {
@@ -361,15 +590,47 @@ func (s *Service) restoreDelayedWaits(ctx context.Context) bool {
 			}
 			s.delayedRestored[w.ID] = true
 			go s.runScheduledLimitRetry(ctx, w, true)
+		case delayedScheduledDispatch:
+			if w.Dispatch == nil {
+				continue
+			}
+			if w.Dispatch.RunID != "" {
+				if !s.recoverScheduledDispatchWatch(ctx, w) {
+					restored = false
+					continue
+				}
+				s.delayedRestored[w.ID] = true
+				continue
+			}
+			if w.Claim != "" {
+				if !s.recoverClaimedScheduledDispatch(ctx, w) {
+					restored = false
+					continue
+				}
+				s.delayedRestored[w.ID] = true
+				continue
+			}
+			if !s.restoreUnclaimedScheduledDispatch(ctx, w) {
+				restored = false
+				continue
+			}
+			s.delayedRestored[w.ID] = true
 		case delayedReceiptRecheck:
 			if w.Receipt != nil && w.Claim == "" {
 				s.delayedRestored[w.ID] = true
 				s.armReceiptRecheck(w, true)
 			}
+		case delayedFanoutWake:
+			if w.Fanout != nil && w.Claim == "" {
+				s.ensureFanoutLoaded(ctx)
+				s.delayedRestored[w.ID] = true
+				s.armFanoutWake(w, true)
+			}
 		}
 	}
 	if restored {
 		s.delayedRestored = nil
+		s.delayedRestoredDone.Store(true)
 	}
 	return restored
 }
@@ -378,6 +639,10 @@ func (s *Service) restoreDelayedWaits(ctx context.Context) bool {
 func (s *Service) delayedWaitsRecoveryLoop(ctx context.Context) {
 	for {
 		if s.restoreDelayedWaits(ctx) {
+			select {
+			case s.sched.wakeup() <- struct{}{}:
+			default:
+			}
 			return
 		}
 		timer := time.NewTimer(delayedWaitRecoveryDelay)

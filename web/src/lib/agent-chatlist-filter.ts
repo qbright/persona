@@ -1,11 +1,12 @@
 import { t } from "../i18n";
 import { agentId, agentName, isTraeCli, sessionAgent } from "./agent-kind";
 import { modelShort } from "./context-usage";
-import { baseName, failureReason, sessionPreview, sessionTitle, stateOf } from "./format";
+import { baseName, activityOf, failureReason, sessionPreview, sessionTitle, stateOf } from "./format";
 import { machineWithHub } from "./mesh";
 import { isPinned, type AgentPins } from "./pins";
 import { plainMarkdown } from "./plain-markdown";
-import { requestHome } from "./child-sessions";
+import { requestHome, requestHomeMachine } from "./child-sessions";
+import { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters } from "./agent-list-filters";
 import type { AgentState, Interaction, Machine, Session } from "./types";
 
 export type SearchScope = "all" | "title" | "conversation" | "user" | "assistant" | "errors";
@@ -34,16 +35,8 @@ export interface AgentDimensionFilters {
   customPlanCode?: string;
 }
 
-export const DEFAULT_DIMENSION_FILTERS: AgentDimensionFilters = {
-  query: "",
-  scope: "all",
-  harnesses: [],
-  projects: [],
-  models: [],
-  machines: [],
-  pinnedOnly: false,
-  searchAsCode: false,
-};
+// Where the first screen reads them (lib/agent-list-filters.ts), so it does not load these rules.
+export { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters };
 
 export interface FacetOption {
   id: string;
@@ -72,6 +65,7 @@ export interface ParsedSearchQuery {
   states: AgentState[];
   pinned?: boolean;
   hasErrors?: boolean;
+  archived?: boolean;
   since?: SinceWindow;
 }
 
@@ -168,12 +162,13 @@ export function sessionModelId(s: Session): string {
 
 /** Whether a session has an active error, turn error, start refusal, or blocked state. */
 export function sessionHasError(s: Session, interactions: readonly Interaction[] = []): boolean {
+  if (s.view) return s.view.phase === "error" || s.view.phase === "needs_you";
   if (s.start_error || s.turn_error || failureReason(s) || s.attention_reason) return true;
   if (s.work?.phase === "blocked") return true;
   const st = stateOf(s);
   if (st === "needs_you") return true;
   // a child session's card is its parent's (#5120)
-  return interactions.some((ix) => ix.machine_id === s.machine_id && requestHome(ix) === s.session_id);
+  return interactions.some((ix) => requestHomeMachine(ix) === s.machine_id && requestHome(ix) === s.session_id);
 }
 
 /** Toggle an item in a multi-select facet array (Orca All/multi-select semantics: empty array means All). */
@@ -301,6 +296,10 @@ export function parseSearchQuery(raw: string): ParsedSearchQuery {
         }
         if (low === "error" || low === "errors" || low === "failed" || low === "blocked") {
           out.hasErrors = true;
+          continue;
+        }
+        if (low === "archived") {
+          out.archived = true;
           continue;
         }
         if (["needs_you", "working", "unread", "idle", "offline"].includes(low)) {
@@ -544,6 +543,12 @@ export function compileSearchAsCode(
     predicates.push((s, ctx) => sessionHasError(s, ctx.interactions));
   }
 
+  // 6b. Archived intent (`is:archived`)
+  if (parsed.archived) {
+    clauses.push("s.archived");
+    predicates.push((s) => Boolean(s.archived));
+  }
+
   // 7. State intent
   const stateTargets = new Set<AgentState>(parsed.states);
   if (nl && /(?:工作中|正在跑|运行中|running|working)/i.test(lowQ)) stateTargets.add("working");
@@ -552,7 +557,7 @@ export function compileSearchAsCode(
   if (stateTargets.size > 0) {
     const list = [...stateTargets];
     clauses.push(list.length === 1 ? `s.state === ${JSON.stringify(list[0])}` : `${JSON.stringify(list)}.includes(s.state)`);
-    predicates.push((s) => list.includes(stateOf(s)));
+    predicates.push((s) => list.includes(activityOf(s)));
   }
 
   // 8. Time window intent (`since:24h` or natural language "最近两天" / "今天" / "本周")
@@ -626,7 +631,7 @@ function evaluateCustomPlanCode(code: string, s: Session, ctx: EvalContext): boo
     project: sessionProjectName(s).toLowerCase(),
     harness: sessionHarnessId(s).toLowerCase(),
     model: sessionModelId(s).toLowerCase(),
-    state: stateOf(s),
+    state: activityOf(s),
     title: sessionTitle(s).toLowerCase(),
     isPinned: isPinned(s, ctx.pins),
     hasErrors: sessionHasError(s, ctx.interactions),
@@ -647,22 +652,6 @@ function evaluateCustomPlanCode(code: string, s: Session, ctx: EvalContext): boo
   if (/\bs\.isPinned\b/.test(code) && !record.isPinned) return false;
   if (/\bs\.hasErrors\b/.test(code) && !record.hasErrors) return false;
   return true;
-}
-
-/** Whether any dimension filter, search query, scope, or Search-as-Code mode is currently active. */
-export function hasActiveDimensionFilters(f: AgentDimensionFilters): boolean {
-  return Boolean(
-    f.query.trim() ||
-      f.scope !== "all" ||
-      f.harnesses.length > 0 ||
-      f.projects.length > 0 ||
-      f.models.length > 0 ||
-      f.machines.length > 0 ||
-      f.pinnedOnly ||
-      f.since ||
-      f.searchAsCode ||
-      f.customPlanCode?.trim(),
-  );
 }
 
 /** Apply all orthogonal dimension filters, search scope, inline operators, and Search-as-Code predicates to `sessions`. */

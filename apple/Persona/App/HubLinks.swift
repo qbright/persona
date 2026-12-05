@@ -23,22 +23,43 @@ final class HubLink: Identifiable {
     var desktops: [DesktopDevice] = []
     /// Pinned and muted spaces / agents: each hub keeps its own.
     @ObservationIgnored let pins: PinsStore
+    /// Hub-wide Agents display settings (`use_herdr_tab_name`, #13899): each hub keeps its own.
+    @ObservationIgnored let agentsDisplay: AgentsDisplayStore
     /// The last good workspace snapshot for this group's @ menus; replaced, never accumulated, and dropped with the link.
     @ObservationIgnored let workspaceMentions = MentionWorkspaceCache()
+    #if os(iOS)
+    private(set) var questionReads: ChatQuestionReads?
+    @ObservationIgnored private var questionReadPairings: [QuestionReadPairing] = []
+
+    private struct QuestionReadPairing: Equatable {
+        let id: String
+        let config: ServerConfig
+    }
+
+    func updateQuestionReadPairings(_ members: [PairedHub]) {
+        let pairings = members.map { QuestionReadPairing(id: $0.id, config: $0.config) }
+        guard pairings != questionReadPairings else { return }
+        questionReadPairings = pairings
+        questionReads?.retire()
+        questionReads = pairings.isEmpty ? nil : ChatQuestionReads { [weak self] in self?.api }
+    }
+    #endif
     /// Where requests go when the socket has not picked a hub yet: the group's first hub.
     @ObservationIgnored var fallback: ServerConfig
+    @ObservationIgnored var countsHello: (generation: Int, key: String)?
     #if DEBUG
     /// Unit tests: what answers this link's requests instead of the network or `APIClient.local`
     /// (`AppModel.linkHooksForTests`).
     @ObservationIgnored var transportForTests: APIClient.Transport?
     #endif
 
-    init(group: String, config: ServerConfig, pins: PinsStore) {
+    init(group: String, config: ServerConfig, pins: PinsStore, agentsDisplay: AgentsDisplayStore? = nil) {
         self.group = group
         self.fallback = config
         self.pins = pins
+        self.agentsDisplay = agentsDisplay ?? AgentsDisplayStore(deps: .init(api: { nil }))
         live.usesSessionList = true
-        #if os(iOS) || os(macOS)
+        #if os(iOS)
         live.usesExtensionUIStream = true
         #endif
     }
@@ -52,7 +73,9 @@ final class HubLink: Identifiable {
         c.personaNaming = live.personaContracts
         c.sessionLookup = features.contains("sessions_lookup")
         c.sessionList = features.contains("sessions_list")
+        c.sessionsPageCounts = features.contains("sessions_page_counts")
         c.sessionsHierarchy = features.contains(ChildSessions.feature)
+        c.sessionsCrossMachineHierarchy = features.contains(ChildSessions.crossMachineFeature)
         #if DEBUG
         c.transport = transportForTests
         #endif
@@ -79,7 +102,7 @@ final class HubLink: Identifiable {
         let hub = config.url
         guard features.contains("messaging") else {
             messagingSources = []
-            if MessagingSources.set(nil, for: hub) { await sourceChanged() }
+            if MessagingSources.setSources([], for: hub) { await sourceChanged() }
             live.followsMessaging = false
             return
         }
@@ -93,7 +116,7 @@ final class HubLink: Identifiable {
             return
         }
         messagingSources = list.sources
-        if MessagingSources.set(list.sources.first?.id, for: hub) { await sourceChanged() }
+        if MessagingSources.setSources(list.sources, for: hub) { await sourceChanged() }
         // The legacy `lark` event is dropped while a source is used (`AppModel.handle`): the hub need not send it (#9591).
         live.followsMessaging = api.messagingSource != nil
     }
@@ -125,7 +148,7 @@ extension AppModel {
     /// Sends the error reports kept on disk to `group`'s hub (the caller passes the hub-level one), or deletes them when its last hello has no
     /// `error_reports` (#5621, docs/protocol/protocol.md "Error reports"). The watch and visionOS do not report yet.
     func flushErrorReports(_ group: String) {
-        #if os(iOS) || os(macOS)
+        #if os(iOS)
         guard let link = link(group), !link.isDemo else { return }
         let features = link.features, api = link.api
         Task.detached(priority: .utility) { _ = await ErrorReportSender.shared.flush(features: features, api: api) }
@@ -192,8 +215,7 @@ extension AppModel {
     /// Picks the group hub-level pages show.
     func selectHub(_ group: String) {
         guard group != hub?.group, link(group) != nil else { return }
-        hubGroup = group
-        UserDefaults.standard.set(group, forKey: Self.hubGroupKey)
+        rememberHubGroup(group)
         hubChanged()
     }
 
@@ -280,9 +302,34 @@ extension AppModel {
             // No mesh in its hello (a hub before the mesh, or one that left it): it lists nobody now. A mesh kept from
             // an earlier hello would show its old peers (and itself, under an old hub_id) as hubs of the group.
             if hello.mesh == nil { r.hubs[i].mesh = nil }
+        } else if let id = hello.hubID, !id.isEmpty, r.hubs[i].hubID == id, let name = hello.hubName, !name.isEmpty {
+            // Reached the paired hub through a member: keep its own name in sync too (#19592).
+            r.hubs[i].hubName = name
         }
         if let mesh = hello.mesh {
-            r.hubs[i].mesh = mesh
+            if !paired, let on, let centerID = r.hubs[i].hubID, !centerID.isEmpty {
+                let onKey = HubRoute.key(on.url)
+                let listed = mesh.contains { m in
+                    m.endpoints?.contains { URL(string: $0).map(HubRoute.key) == onKey } == true
+                }
+                if listed {
+                    r.hubs[i].mesh = mesh
+                } else {
+                    let prior = r.hubs[i].mesh?.first { m in
+                        m.endpoints?.contains { URL(string: $0).map(HubRoute.key) == onKey } == true
+                    }
+                    r.hubs[i].mesh = HubRoute.meshWithMember(
+                        mesh,
+                        centerID: centerID,
+                        centerName: r.hubs[i].hubName,
+                        memberID: prior?.hubID,
+                        memberName: prior?.name,
+                        memberURL: on.url
+                    )
+                }
+            } else {
+                r.hubs[i].mesh = mesh
+            }
             // Paired hubs the socket was never on: who they are, from the address the mesh lists for them.
             for j in r.hubs.indices where r.hubs[j].hubID == nil || r.hubs[j].hubName == nil {
                 let url = r.hubs[j].config.url.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -366,7 +413,7 @@ extension AppModel {
     private func preferred(_ group: String) -> [HubRoute.Candidate] {
         guard let link = link(group), !link.isDemo, let on = link.live.currentConfig else { return [] }
         let candidates = HubRoute.candidates(registry, group: group)
-        guard let current = candidates.first(where: { $0.url == on.url }) else {
+        guard let current = candidates.first(where: { HubRoute.key($0.url) == HubRoute.key(on.url) }) else {
             return candidates.filter(\.center) // on an address no candidate has (the center known only now)
         }
         return candidates.filter { $0.rank < current.rank }
@@ -503,9 +550,12 @@ extension AppModel {
         r.groupNames[group] = nil
         registry = r
         saveRegistry(r)
+        // buildLinks retargets a removed current group to the first remaining one; remember this before it does, or the
+        // old group's assistant and direction metadata survives on the newly selected group's page (#8236).
+        let removedCurrent = hubGroup == group
         buildLinks()
         forgetGroups([group])
-        if hubGroup == group { hubChanged() }
+        if removedCurrent { hubChanged() }
         pushWatchConfigs()
     }
 

@@ -30,7 +30,7 @@ const defaultReply = (path: string) => {
   const repositoryRead = path.match(/^\/todos\/([^/]+)\/repositories(?:\?|$)/);
   return repositoryRead
     ? { schema_version: 1, manager: "assistant", todo_id: repositoryRead[1], revision: 0, repositories: [] }
-    : {};
+    : { todo: getState().todos.find((row) => path === `/todos/${row.id}`) };
 };
 vi.mock("../lib/api", async (orig) => ({
   ...(await orig<typeof import("../lib/api")>()),
@@ -47,6 +47,8 @@ vi.mock("../lib/new-agent", async (orig) => ({
 
 const { getState } = await import("../lib/store");
 const { TodosView } = await import("./Todos");
+const { HandoverDialog } = await import("../features/todos/dialogs/lazy-dialogs");
+await HandoverDialog.preload();
 const { t } = await import("../i18n");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -159,7 +161,7 @@ describe("the page of a to-do whose agent never started (audit item 13)", () => 
     await show("again");
     await act(async () => button(t("todos.retry"))!.click());
     // the chat's card asks too while the page's is on its way: nothing more is sent
-    const { retryTask } = await import("../lib/feed");
+    const { retryTask } = await import("../lib/feed-actions");
     await act(async () => void retryTask(getState().todos.find((x) => x.id === "again")!));
     expect(api.mock.calls.filter(([p]) => p === "/todos/again/retry")).toHaveLength(1);
     await act(async () => answer());

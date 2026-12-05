@@ -137,6 +137,7 @@ struct InboxEventBlocks: View {
         } else if let s = item.summary, !s.isEmpty {
             (Text(Image(systemName: Theme.Icon.ai)).foregroundStyle(Theme.ai) + Text(" " + s))
                 .font(Theme.Font.secondary)
+                .lookUpWords(plain: "\u{FFFC} " + s) // the mark is one attachment character
                 .lineHeight(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -196,8 +197,9 @@ struct InboxEventBlocks: View {
 
     @ViewBuilder private var instructionButton: some View {
         if failed {
+            // The hub retries the handling itself (`InboxSuggestionModel.retry`), as on the web (#19152).
             InboxSuggestionButton(title: InboxEventText.tryAgain, symbol: Theme.Icon.retry, prominent: false,
-                                  spinning: model.busy == "instruct") { instruct(InboxEventText.retryInstruction) }
+                                  spinning: model.busy == "retry" || model.busy == "instruct") { Task { await model.retry() } }
                 .accessibilityIdentifier("inbox.instruction.retry")
         } else if !saying {
             InboxSuggestionButton(title: InboxEventText.saySomething, symbol: Theme.Icon.instructed, prominent: false, spinning: false) {
@@ -402,6 +404,16 @@ struct InboxSuggestionCard: View {
     @State private var todoDay: Date?
     @State private var todoAllDay: Bool
     @State private var todoTime: Date
+    @State private var senderState = OutboundSenderSelectionState()
+
+    private var eligibleSenders: Bool {
+        suggestion.kind == "reply" && !suggestion.isHandback && (suggestion.changes ?? []).isEmpty
+            && OutboundSenderRules.isEligibleInboxItem(item)
+    }
+
+    private var senderTaskKey: String {
+        "\(item.key)|\(suggestion.version)|\(eligibleSenders)|\(OutboundSendersCache.shared.revision)"
+    }
 
     init(item: InboxItem, suggestion: InboxItem.Suggestion, model: InboxSuggestionModel, edit: @escaping () -> Void) {
         self.item = item
@@ -447,6 +459,11 @@ struct InboxSuggestionCard: View {
                 Label(DocChangeText.line(c, in: item.doc), systemImage: Theme.Icon.inProgress)
                     .font(Theme.Font.captionMedium).foregroundStyle(.secondary).lineLimit(1)
             }
+            if eligibleSenders {
+                OutboundSenderPickerView(selection: senderState, style: .card, forApproval: false, busy: model.busy != nil) {
+                    senderState.select($0)
+                }
+            }
             if let error = model.error {
                 Label(error, systemImage: Theme.Icon.error).font(Theme.Font.caption).foregroundStyle(Theme.danger)
             }
@@ -455,12 +472,33 @@ struct InboxSuggestionCard: View {
         .padding(Theme.Space.m)
         .modifier(DraftSurface())
         .accessibilityIdentifier("inbox.suggestion")
+        .task(id: senderTaskKey) {
+            await loadSenders()
+        }
+    }
+
+    private func loadSenders() async {
+        let scope = "\(item.key)#\(suggestion.version)"
+        guard eligibleSenders else {
+            senderState.update(scopeKey: scope, options: [], defaultSender: nil, loading: false)
+            return
+        }
+        let api = AppModel.shared.api?.manager(AppModel.shared.itemManager(item.manager))
+        if let hit = OutboundSenderLoader.cachedInbox(api: api, itemID: item.id, version: suggestion.version) {
+            senderState.update(scopeKey: scope, options: hit.options, defaultSender: hit.defaultSender, loading: false)
+            return
+        }
+        let keep = senderState.scopeKey == scope
+        senderState.update(scopeKey: scope, options: keep ? senderState.options : [], defaultSender: keep ? senderState.defaultSender : nil, loading: true)
+        let response = await OutboundSenderLoader.fetchInbox(api: api, itemID: item.id, version: suggestion.version)
+        guard !Task.isCancelled else { return }
+        senderState.update(scopeKey: scope, options: response.options, defaultSender: response.defaultSender, loading: false)
     }
 
     /// Side by side, the main one last at the trailing edge (as the draft card had them); where that does not fit (the
     /// Mac's narrow action column) one under another, full width, the main one first.
     private func buttons(_ s: InboxItem.Suggestion) -> some View {
-        let actions = InboxEventText.actions(s)
+        let actions = MailModule.access.suggestionActions(s, for: item)
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: Theme.Space.s) {
                 Spacer(minLength: 0)
@@ -489,9 +527,11 @@ struct InboxSuggestionCard: View {
                     let due = InboxDue.string(day: todoDay, allDay: todoAllDay, time: todoTime)
                     Task { await model.confirm(s, text: todoTitle, due: due) }
                 } else {
-                    Task { await model.confirm(s) }
+                    let selected = eligibleSenders ? senderState.effectiveSelected : nil
+                    Task { await model.confirm(s, selectedSender: selected) }
                 }
             }
+            .disabled(eligibleSenders && !senderState.canSend)
             .accessibilityIdentifier("inbox.suggestion.confirm")
         }
     }
@@ -533,7 +573,17 @@ struct InboxSuggestionEditor: View {
     var model: InboxSuggestionModel
     @State private var text: String
     @State private var words = ""
+    @State private var senderState = OutboundSenderSelectionState()
     @FocusState private var editing: Bool
+
+    private var eligibleSenders: Bool {
+        suggestion.kind == "reply" && !suggestion.isHandback && (suggestion.changes ?? []).isEmpty
+            && OutboundSenderRules.isEligibleInboxItem(item)
+    }
+
+    private var senderTaskKey: String {
+        "\(item.key)|\(suggestion.version)|\(eligibleSenders)|\(OutboundSendersCache.shared.revision)"
+    }
 
     init(item: InboxItem, suggestion: InboxItem.Suggestion, model: InboxSuggestionModel) {
         self.item = item
@@ -557,6 +607,13 @@ struct InboxSuggestionEditor: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, Theme.Space.l)
                         .padding(.vertical, Theme.Space.m)
+                }
+                if eligibleSenders {
+                    OutboundSenderPickerView(selection: senderState, style: .card, forApproval: false, busy: model.busy != nil) {
+                        senderState.select($0)
+                    }
+                    .padding(.horizontal, Theme.Space.l)
+                    .padding(.top, Theme.Space.s)
                 }
                 TextEditor(text: $text)
                     .focused($editing)
@@ -598,14 +655,36 @@ struct InboxSuggestionEditor: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
                         let changed = text
-                        Task { if await model.confirm(suggestion, text: changed).map(Self.closes) == true { dismiss() } }
+                        let selected = eligibleSenders ? senderState.effectiveSelected : nil
+                        Task { if await model.confirm(suggestion, text: changed, selectedSender: selected).map(Self.closes) == true { dismiss() } }
                     } label: { Text(confirmTitle).lineLimit(1) }
-                    .disabled(model.busy != nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(model.busy != nil || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (eligibleSenders && !senderState.canSend))
                     .accessibilityIdentifier("inbox.suggestion.editConfirm")
                 }
             }
+            .task(id: senderTaskKey) {
+                await loadSenders()
+            }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private func loadSenders() async {
+        let scope = "\(item.key)#\(suggestion.version)"
+        guard eligibleSenders else {
+            senderState.update(scopeKey: scope, options: [], defaultSender: nil, loading: false)
+            return
+        }
+        let api = AppModel.shared.api?.manager(AppModel.shared.itemManager(item.manager))
+        if let hit = OutboundSenderLoader.cachedInbox(api: api, itemID: item.id, version: suggestion.version) {
+            senderState.update(scopeKey: scope, options: hit.options, defaultSender: hit.defaultSender, loading: false)
+            return
+        }
+        let keep = senderState.scopeKey == scope
+        senderState.update(scopeKey: scope, options: keep ? senderState.options : [], defaultSender: keep ? senderState.defaultSender : nil, loading: true)
+        let response = await OutboundSenderLoader.fetchInbox(api: api, itemID: item.id, version: suggestion.version)
+        guard !Task.isCancelled else { return }
+        senderState.update(scopeKey: scope, options: response.options, defaultSender: response.defaultSender, loading: false)
     }
 
     private func instruct() {
@@ -711,9 +790,6 @@ struct InboxChainSection: View {
             .task(id: CutChain(key: item.key, count: item.chainCount)) { await readWhole() }
             .sheet(item: $todo) { r in
                 NavigationStack { TodoDetailView(todoID: r.id).sheetDone { todo = nil } }
-                #if os(macOS)
-                .macSheet()
-                #endif
             }
         }
     }
@@ -1034,7 +1110,7 @@ struct InboxSourcePage: View {
             }
         case .mail:
             if let mail {
-                MailDetailView(summary: mail, accounts: accounts)
+                MailReaderView(item: item, summary: mail, accounts: accounts)
             } else {
                 EmptyStateView(symbol: Theme.Icon.info, title: item.title, message: item.preview)
             }
@@ -1085,6 +1161,7 @@ struct InboxEventPage: View {
             .frame(maxWidth: .infinity)
         }
         .scrollDismissesKeyboard(.interactively)
+        .textLookupSurface("inbox") // its words look up on a tap (#10977)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             InboxHandOffBar(item: item, draft: canDraft ? draft : nil,
                             draftTitle: item.agentDraft == nil ? nil : String(localized: "View Draft"))
@@ -1128,7 +1205,8 @@ struct InboxEventPage: View {
 
     /// Draft Reply is offered when the item can be answered from here and no suggested reply is there already.
     private var canDraft: Bool {
-        let canReply = item.connector.map { $0.canReply == true } ?? true
+        // A mail's reply goes out through the hub's mail module: not offered while it is off (#15995).
+        let canReply = (item.connector.map { $0.canReply == true } ?? true) && MailModule.access.offersReply(to: item)
         return canReply && item.currentSuggestion?.kind != "reply" && !item.isDone
     }
 }
