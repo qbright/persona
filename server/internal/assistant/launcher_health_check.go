@@ -746,7 +746,16 @@ func (s *Service) withHealth(ctx context.Context, machine string, list []Configu
 	out = make([]launcherWithHealth, 0, len(list))
 	for _, l := range list {
 		v := launcherWithHealth{ConfiguredLauncher: l}
-		if r, ok := s.launcherHealth(ctx, machine, l.Name); ok {
+		r, ok := s.launcherHealth(ctx, machine, l.Name)
+		if ok {
+			// A native sign-in record belongs to the machine's Codex/Claude installation, not to a
+			// same-named provider supplied by a runtime. The runtime's presence is its own availability
+			// signal; applying the shell record here hid Paseo's usable native Codex provider.
+			if proto.RuntimeEngine(compat.Source(l.Source)) && r.ChannelKind == proto.ChannelNative && strings.EqualFold(strings.TrimSpace(r.Launcher), strings.TrimSpace(l.Name)) {
+				ok = false
+			}
+		}
+		if ok {
 			if r.unusable() && !r.agyQuota() && r.Kind != errKindNotInTerminal && l.Name != keep {
 				left = append(left, unhealthyLauncher{ConfiguredLauncher: l, record: r})
 				continue

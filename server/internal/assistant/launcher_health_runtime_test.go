@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -131,6 +132,25 @@ func TestLauncherHealthRoundRechecksAgentsDefaultRuntime(t *testing.T) {
 	}
 	if r := healthState(s, "box", "dsh"); r.State != healthOK {
 		t.Fatalf("a passing recheck should clear Agents' default: %+v", r)
+	}
+}
+
+// A runtime can expose a provider named like the machine's native CLI. Native sign-in health belongs to that CLI;
+// it must not hide a same-named provider the runtime itself says is available (Paseo's native Codex).
+func TestHealthKeepsRuntimeProviderAlongsideNativeAlias(t *testing.T) {
+	s, _ := launcherHealthHub(t)
+	ctx := context.Background()
+	s.recordHealth(ctx, "l4", "codex", healthResult{agent: "codex", notLoggedIn: true, err: "not logged in", source: healthSourceCheck})
+
+	shown, left := s.withHealth(ctx, "l4", []ConfiguredLauncher{
+		{Launcher: proto.Launcher{Name: "codex", Source: proto.EnginePaseo, Agent: "codex"}},
+		{Launcher: proto.Launcher{Name: "codex", Source: "zshrc", Agent: "codex"}},
+	}, "")
+	if len(shown) != 1 || compat.Source(shown[0].Source) != proto.EnginePaseo {
+		t.Fatalf("shown = %+v, want only Paseo's native Codex provider", shown)
+	}
+	if len(left) != 1 || compat.Source(left[0].Source) != "zshrc" {
+		t.Fatalf("left = %+v, want the unauthenticated shell Codex alias", left)
 	}
 }
 
