@@ -17,9 +17,12 @@ import org.junit.Test
 class HttpTasksApiTest {
     private fun api(server: MockWebServer, lookup: Boolean = false): HttpTasksApi {
         val http = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
-        return HttpTasksApi({ path, method, body ->
+        return HttpTasksApi({ path, method, body, options ->
             val rb = body?.toString()?.toRequestBody("application/json".toMediaType())
-            http.newCall(Request.Builder().url(server.url(path)).method(method, rb).build()).execute()
+            val request = Request.Builder().url(server.url(path)).method(method, rb).apply {
+                options.headers.forEach { (name, value) -> header(name, value) }
+            }.build()
+            http.newCall(request).execute()
         }, kotlinx.coroutines.flow.MutableStateFlow(if (lookup) setOf("sessions_lookup") else emptySet()))
     }
 

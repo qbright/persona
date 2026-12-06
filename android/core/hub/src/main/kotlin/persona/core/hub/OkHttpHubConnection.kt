@@ -1000,6 +1000,148 @@ class OkHttpHubConnection(
                 publishState(ConnectionState.Online)
             }
         }
+        suspend fun handleText(signal: Signal.Text) {
+            val previousSeq = lastEventSeq.get()
+            suspend fun deliver(event: ServerEvent) {
+                val budget = if (deliveryBudget.reserve(signal.cost)) deliveryBudget else {
+                    if (!draining.get() && canReplayOverflow.get() && event !is Hello && signal.cost <= MAX_BACKLOG_COST / 2) {
+                        lastOverloadedSocket.accumulateAndGet(socketNumber, ::maxOf)
+                        lastEventSeq.set(previousSeq)
+                        throw HubFailure(HubError.Transport)
+                    }
+                    if (!draining.get() && deliveryBudget.reserveWithinDeadline(signal.cost)) deliveryBudget
+                    else {
+                        retire(ws)
+                        signal.transferBudget() ?: boundaryBudget.also { it.awaitReserve(signal.cost) }
+                    }
+                }
+                enqueue(event, signal.cost, budget)
+                if (replayThrough?.let { lastEventSeq.get() >= it } == true) {
+                    replayThrough = null
+                    canReplayOverflow.set(notifyReplay)
+                }
+            }
+            val raw = runCatching { JsonCodec.parseToJsonElement(signal.value) as? JsonObject }.getOrNull()
+            val type = (raw?.get("type") as? JsonPrimitive)?.contentOrNull
+            // Every broadcast carries its number (the hello's is where the stream stood, handled with it).
+            if (type != "hello") (raw?.get("event_seq") as? JsonPrimitive)?.longOrNull?.let { seq ->
+                lastEventSeq.accumulateAndGet(seq, ::maxOf)
+            }
+            if (type == "hub_restarting") {
+                markRestart()
+                return
+            }
+            if (raw != null && phoneMessageHandler?.invoke(raw) == true) return
+            // Decoded from the tree parsed above: frames (a backlog of items is large) are read from text once.
+            val event = raw?.let(ServerEvent::decode) ?: return
+            when (event) {
+                is Hello -> {
+                    if (owner.hubId != null && event.hubId != owner.hubId) {
+                        throw HubFailure(HubError.HubMismatch, retryable = false)
+                    }
+                    lastHello = event
+                    event.mesh?.hubs?.firstOrNull { it.center == true }?.hubId?.let { learnedCenter ->
+                        centerHubId = learnedCenter
+                    }
+                    features = event.features.toSet()
+                    _serverFeatures.value = features
+                    if (CountsViewFeature !in features) synchronized(countsViewsLock) { latestCountsByManager.clear() }
+                    _imageLimits.value = event.imageLimits ?: ImageLimitsTable.Standard
+                    if (!features.containsAll(config.requiredFeatures)) {
+                        throw HubFailure(HubError.Incompatible, retryable = false)
+                    }
+                    receivedHello = true
+                    synchronized(lock) { if (socket === ws && !ended) _currentHello.value = SocketHello(socketNumber, event) }
+                    helloDeadline.cancel()
+                    resumed = event.resumed == true && resumeFrom != null && event.eventStream == resumeFrom.first
+                    val waitToStartOver = !resumed && previousDrain?.isCompleted == false
+                    replayThrough = event.eventSeq?.takeIf { resumed && it > lastEventSeq.get() }
+                    if (!resumed) {
+                        // Starting over: what the gap missed is refetched, so the stream counts from here. It is
+                        // not resumable until that is done; a drop before then starts over again.
+                        if (!waitToStartOver) startedOver.set(socketNumber)
+                        eventStream = null
+                        lastEventSeq.set(event.eventSeq ?: 0)
+                        freshStream = event.eventStream
+                        surfaceHeldDrop()
+                    }
+                    // Resumed: the missed broadcasts follow and raise lastEventSeq themselves; jumping to
+                    // hello.event_seq now would skip them if this socket dropped during the replay.
+                    if (event.endpoints.isNotEmpty()) {
+                        if (owner.home) {
+                            _endpoints.value = event.endpoints
+                            _advertised.value = event.endpoints.mapTo(HashSet()) { endpointKey(it.url) }
+                        } else _memberEndpoints.update { it + (owner.hubId!! to event.endpoints) }
+                    }
+                    if ("client_hello" in features) {
+                        notifyReplay = ws.send(clientHello(features).toString()) &&
+                            "ws_notify_replay_v1" in features && (raw["notify_replay"] as? JsonPrimitive)?.booleanOrNull == true
+                        canReplayOverflow.set(notifyReplay && replayThrough == null)
+                    }
+                    if (foreground) probe()
+                    else probe(immediate = false)
+                    if (syncing == null && !draining.get()) syncing = launch {
+                        try {
+                            previousDrain?.await()
+                            if (waitToStartOver) startedOver.accumulateAndGet(socketNumber, ::maxOf)
+                            withTimeoutOrNull(8000) { onReady(this@OkHttpHubConnection) }
+                            messages.send(Signal.Synced)
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (error: Exception) { messages.send(Signal.Failed(HubFailure.from(error))) }
+                    }
+                }
+                is ClientHelloAck -> if ("client_hello" in features && "heartbeat" in features &&
+                    event.heartbeat.interval > 0 && event.heartbeat.pongTimeout > 0) {
+                    _heartbeat.value = event.heartbeat
+                    activity.trySend(Unit)
+                    updateDiagnostics { it.copy(
+                        heartbeatSeconds = event.heartbeat.interval, pongTimeoutSeconds = event.heartbeat.pongTimeout,
+                        foregroundHeartbeatSeconds = if (foreground) event.heartbeat.interval else it.foregroundHeartbeatSeconds,
+                        backgroundHeartbeatSeconds = if (!foreground) event.heartbeat.interval else it.backgroundHeartbeatSeconds,
+                    ) }
+                    pingJob?.cancelAndJoin()
+                    pingJob = null
+                    pendingPing.set(null)
+                    probe(immediate = foreground)
+                }
+                is EndpointsEvent -> {
+                    if (!owner.home) {
+                        // Another hub's list: it never replaces this hub's own candidates or settings.
+                        val hubId = owner.hubId!!
+                        if (_memberEndpoints.value[hubId] != event.endpoints) {
+                            _memberEndpoints.update { it + (hubId to event.endpoints) }
+                            throw HubFailure(HubError.Transport)
+                        }
+                        return
+                    }
+                    deliver(event)
+                    _advertised.value = event.endpoints.mapTo(HashSet()) { endpointKey(it.url) }
+                    if (_endpoints.value != event.endpoints) {
+                        _endpoints.value = event.endpoints
+                        throw HubFailure(HubError.Transport)
+                    }
+                    return
+                }
+                is MessageSendStateEvent -> if (!receivedHello ||
+                    _currentHello.value?.takeIf { it.generation == socketNumber }?.hello?.messageSendState != 1) return
+                is CountsEvent -> if (event.view != null && event.manager.isNotBlank()) {
+                    val incoming = event.view!!
+                    synchronized(countsViewsLock) {
+                        val previous = latestCountsByManager[event.manager]
+                        if (previous == null || previous.epoch != incoming.epoch || incoming.rev > previous.rev) {
+                            latestCountsByManager[event.manager] = incoming
+                        }
+                    }
+                }
+                is Pong -> pendingPing.get()?.takeIf { it.first == event.id }?.second?.complete(Unit)
+                is ErrorEvent -> when (event.code) {
+                    SocketSnapshot.HelloTooLarge -> throw HubFailure(HubError.Protocol, code = event.code, retryable = false)
+                    SocketSnapshot.FrameUnavailable -> recoverUnavailableFrame()
+                }
+                else -> Unit
+            }
+            deliver(if (event is MessageSendStateEvent) event.copy(socketGeneration = socketNumber) else event)
+        }
         try {
             for (signal in messages) when (signal) {
                 Signal.Open -> {
@@ -1055,148 +1197,7 @@ class OkHttpHubConnection(
                     recoverUnavailableFrame()
                     oversizedQueued.set(false)
                 }
-                is Signal.Text -> try {
-                    val previousSeq = lastEventSeq.get()
-                    suspend fun deliver(event: ServerEvent) {
-                        val budget = if (deliveryBudget.reserve(signal.cost)) deliveryBudget else {
-                            if (!draining.get() && canReplayOverflow.get() && event !is Hello && signal.cost <= MAX_BACKLOG_COST / 2) {
-                                lastOverloadedSocket.accumulateAndGet(socketNumber, ::maxOf)
-                                lastEventSeq.set(previousSeq)
-                                throw HubFailure(HubError.Transport)
-                            }
-                            if (!draining.get() && deliveryBudget.reserveWithinDeadline(signal.cost)) deliveryBudget
-                            else {
-                                retire(ws)
-                                signal.transferBudget() ?: boundaryBudget.also { it.awaitReserve(signal.cost) }
-                            }
-                        }
-                        enqueue(event, signal.cost, budget)
-                        if (replayThrough?.let { lastEventSeq.get() >= it } == true) {
-                            replayThrough = null
-                            canReplayOverflow.set(notifyReplay)
-                        }
-                    }
-                    val raw = runCatching { JsonCodec.parseToJsonElement(signal.value) as? JsonObject }.getOrNull()
-                    val type = (raw?.get("type") as? JsonPrimitive)?.contentOrNull
-                    // Every broadcast carries its number (the hello's is where the stream stood, handled with it).
-                    if (type != "hello") (raw?.get("event_seq") as? JsonPrimitive)?.longOrNull?.let { seq ->
-                        lastEventSeq.accumulateAndGet(seq, ::maxOf)
-                    }
-                    if (type == "hub_restarting") {
-                        markRestart()
-                        continue
-                    }
-                    if (raw != null && phoneMessageHandler?.invoke(raw) == true) continue
-                    // Decoded from the tree parsed above: frames (a backlog of items is large) are read from text once.
-                    val event = raw?.let(ServerEvent::decode) ?: continue
-                    when (event) {
-                        is Hello -> {
-                            if (owner.hubId != null && event.hubId != owner.hubId) {
-                                throw HubFailure(HubError.HubMismatch, retryable = false)
-                            }
-                            lastHello = event
-                            event.mesh?.hubs?.firstOrNull { it.center == true }?.hubId?.let { learnedCenter ->
-                                centerHubId = learnedCenter
-                            }
-                            features = event.features.toSet()
-                            _serverFeatures.value = features
-                            if (CountsViewFeature !in features) synchronized(countsViewsLock) { latestCountsByManager.clear() }
-                            _imageLimits.value = event.imageLimits ?: ImageLimitsTable.Standard
-                            if (!features.containsAll(config.requiredFeatures)) {
-                                throw HubFailure(HubError.Incompatible, retryable = false)
-                            }
-                            receivedHello = true
-                            synchronized(lock) { if (socket === ws && !ended) _currentHello.value = SocketHello(socketNumber, event) }
-                            helloDeadline.cancel()
-                            resumed = event.resumed == true && resumeFrom != null && event.eventStream == resumeFrom.first
-                            val waitToStartOver = !resumed && previousDrain?.isCompleted == false
-                            replayThrough = event.eventSeq?.takeIf { resumed && it > lastEventSeq.get() }
-                            if (!resumed) {
-                                // Starting over: what the gap missed is refetched, so the stream counts from here. It is
-                                // not resumable until that is done; a drop before then starts over again.
-                                if (!waitToStartOver) startedOver.set(socketNumber)
-                                eventStream = null
-                                lastEventSeq.set(event.eventSeq ?: 0)
-                                freshStream = event.eventStream
-                                surfaceHeldDrop()
-                            }
-                            // Resumed: the missed broadcasts follow and raise lastEventSeq themselves; jumping to
-                            // hello.event_seq now would skip them if this socket dropped during the replay.
-                            if (event.endpoints.isNotEmpty()) {
-                                if (owner.home) {
-                                    _endpoints.value = event.endpoints
-                                    _advertised.value = event.endpoints.mapTo(HashSet()) { endpointKey(it.url) }
-                                } else _memberEndpoints.update { it + (owner.hubId!! to event.endpoints) }
-                            }
-                            if ("client_hello" in features) {
-                                notifyReplay = ws.send(clientHello(features).toString()) &&
-                                    "ws_notify_replay_v1" in features && (raw["notify_replay"] as? JsonPrimitive)?.booleanOrNull == true
-                                canReplayOverflow.set(notifyReplay && replayThrough == null)
-                            }
-                            if (foreground) probe()
-                            else probe(immediate = false)
-                            if (syncing == null && !draining.get()) syncing = launch {
-                                try {
-                                    previousDrain?.await()
-                                    if (waitToStartOver) startedOver.accumulateAndGet(socketNumber, ::maxOf)
-                                    withTimeoutOrNull(8000) { onReady(this@OkHttpHubConnection) }
-                                    messages.send(Signal.Synced)
-                                } catch (cancelled: CancellationException) { throw cancelled }
-                                catch (error: Exception) { messages.send(Signal.Failed(HubFailure.from(error))) }
-                            }
-                        }
-                        is ClientHelloAck -> if ("client_hello" in features && "heartbeat" in features &&
-                            event.heartbeat.interval > 0 && event.heartbeat.pongTimeout > 0) {
-                            _heartbeat.value = event.heartbeat
-                            activity.trySend(Unit)
-                            updateDiagnostics { it.copy(
-                                heartbeatSeconds = event.heartbeat.interval, pongTimeoutSeconds = event.heartbeat.pongTimeout,
-                                foregroundHeartbeatSeconds = if (foreground) event.heartbeat.interval else it.foregroundHeartbeatSeconds,
-                                backgroundHeartbeatSeconds = if (!foreground) event.heartbeat.interval else it.backgroundHeartbeatSeconds,
-                            ) }
-                            pingJob?.cancelAndJoin()
-                            pingJob = null
-                            pendingPing.set(null)
-                            probe(immediate = foreground)
-                        }
-                        is EndpointsEvent -> {
-                            if (!owner.home) {
-                                // Another hub's list: it never replaces this hub's own candidates or settings.
-                                val hubId = owner.hubId!!
-                                if (_memberEndpoints.value[hubId] != event.endpoints) {
-                                    _memberEndpoints.update { it + (hubId to event.endpoints) }
-                                    throw HubFailure(HubError.Transport)
-                                }
-                                continue
-                            }
-                            deliver(event)
-                            _advertised.value = event.endpoints.mapTo(HashSet()) { endpointKey(it.url) }
-                            if (_endpoints.value != event.endpoints) {
-                                _endpoints.value = event.endpoints
-                                throw HubFailure(HubError.Transport)
-                            }
-                            continue
-                        }
-                        is MessageSendStateEvent -> if (!receivedHello ||
-                            _currentHello.value?.takeIf { it.generation == socketNumber }?.hello?.messageSendState != 1) continue
-                        is CountsEvent -> if (event.view != null && event.manager.isNotBlank()) {
-                            val incoming = event.view!!
-                            synchronized(countsViewsLock) {
-                                val previous = latestCountsByManager[event.manager]
-                                if (previous == null || previous.epoch != incoming.epoch || incoming.rev > previous.rev) {
-                                    latestCountsByManager[event.manager] = incoming
-                                }
-                            }
-                        }
-                        is Pong -> pendingPing.get()?.takeIf { it.first == event.id }?.second?.complete(Unit)
-                        is ErrorEvent -> when (event.code) {
-                            SocketSnapshot.HelloTooLarge -> throw HubFailure(HubError.Protocol, code = event.code, retryable = false)
-                            SocketSnapshot.FrameUnavailable -> recoverUnavailableFrame()
-                        }
-                        else -> Unit
-                    }
-                    deliver(if (event is MessageSendStateEvent) event.copy(socketGeneration = socketNumber) else event)
-                } finally { signal.finish() }
+                is Signal.Text -> try { handleText(signal) } finally { signal.finish() }
             }
         } finally {
             languageWatch.cancel()
