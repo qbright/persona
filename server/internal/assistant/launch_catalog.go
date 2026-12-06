@@ -306,6 +306,9 @@ func (s *Service) hydrateExecDeclTarget(
 				items = append(items, assistantwire.LiveLauncherInput{Name: l.Name, Runtime: rt, Channel: ch, Kind: kind, Model: l.Model})
 			}
 			applyDeclPatch(d, &mr, launchadapt.ProjectLivePatch(items), true)
+			if hostRuntime {
+				clearHostRuntimeNativeSignInHealth(d, machine, effHost, list)
+			}
 		} else if !liveKnown {
 			mr.Known = false
 		}
@@ -345,6 +348,31 @@ func (s *Service) hydrateExecDeclTarget(
 	}
 	d.channels = runnableRuntimes(d.channels, d.runtimes)
 	return list, effHost, hostRuntime, liveKnown
+}
+
+// A runtime host advertises its own providers. An exact-name provider such as Paseo's native Codex
+// projects onto the same native channel as that computer's shell Codex, but the shell's sign-in
+// record does not describe the runtime's provider. The filtered live host list is the authoritative
+// availability signal here: keep the native record for terminal starts, where the shell CLI is what
+// runs, and remove only this blocked pair from the runtime-host resolution.
+func clearHostRuntimeNativeSignInHealth(d *execDecl, machine, host string, list []proto.Launcher) {
+	if d == nil || machine == "" || host == "" || d.channelNotLoggedIn[machine] == nil {
+		return
+	}
+	for _, l := range list {
+		if compat.Source(l.Source) != host || strings.TrimSpace(l.BaseURL) != "" {
+			continue
+		}
+		runtime := snapshotRuntime(l)
+		if l.Name != runtime || l.Agent != runtime {
+			continue
+		}
+		delete(d.channelNotLoggedIn[machine], proto.NativeChannel(runtime))
+		if len(d.channelNotLoggedIn[machine]) == 0 {
+			delete(d.channelNotLoggedIn, machine)
+		}
+		return
+	}
 }
 
 func hasCompanionInList(list []proto.Launcher) bool {

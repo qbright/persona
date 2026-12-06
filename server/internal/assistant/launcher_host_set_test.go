@@ -146,3 +146,42 @@ func TestNewAgentStartFitsTheStartsHost(t *testing.T) {
 		}
 	})
 }
+
+// Paseo names its native Codex provider "codex", just like the shell CLI. A shell sign-in failure
+// must still hide the shell provider in a terminal, but it must not hide Paseo's ready provider or
+// block either New Agent's start-parameter path or the agent_start/task-plan path.
+func TestPaseoNativeCodexIgnoresShellSignInHealth(t *testing.T) {
+	ctx := context.Background()
+	s, f := hostSetHub(t, proto.EngineOrca)
+	f.hostLaunchers["sbox"] = []proto.Launcher{{
+		Name: "codex", Agent: "codex", Source: proto.EnginePaseo, PromptOptional: true,
+	}}
+	s.recordHealth(ctx, "sbox", "codex", healthResult{
+		agent: "codex", notLoggedIn: true, err: "not logged in", source: healthSourceCheck,
+	})
+
+	params, err := s.AgentStartParams(ctx, AgentStartParams{MachineID: "sbox", Lang: "en", Params: map[string]any{
+		"cwd": "/home/me/code", "launcher": "codex", "host": proto.EnginePaseo,
+	}})
+	if err != nil || params["launcher"] != "codex" || params["host"] != proto.EnginePaseo {
+		t.Fatalf("Paseo Codex start params = %+v, %v", params, err)
+	}
+
+	var machine Device
+	for _, d := range f.devices {
+		if d.ID == "sbox" {
+			machine = d
+			break
+		}
+	}
+	taskParams := map[string]any{"cwd": "/home/me/code"}
+	if _, err := s.fitTaskLauncher(ctx, &PlanTask{Host: proto.EnginePaseo}, machine, startPick{launcher: "codex"}, taskParams); err != nil || taskParams["launcher"] != "codex" {
+		t.Fatalf("Paseo Codex task start = %+v, %v", taskParams, err)
+	}
+
+	if _, err := s.AgentStartParams(ctx, AgentStartParams{MachineID: "sbox", Lang: "en", Params: map[string]any{
+		"cwd": "/home/me/code", "launcher": "codex", "host": proto.EngineOrca,
+	}}); err == nil {
+		t.Fatal("the unauthenticated shell Codex was allowed in a terminal")
+	}
+}
