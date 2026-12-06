@@ -13,7 +13,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { createRuntime, interactionId, light, page, RpcError, snippet } from '../../runtime-sdk/index.js'
 import {
-  AUTO_ACCEPT, AUTO_ACCEPT_ROOTS, CHECK_LABEL, EFFORTS, KEPT, KEPT_LABEL, RUNTIME, SESSION_ID, SESSION_LABEL, WORKSPACE_ID, agentRoot, agentRow,
+  AUTO_ACCEPT, AUTO_ACCEPT_ROOTS, CHECK_LABEL, EFFORTS, KEPT, KEPT_LABEL, READONLY_LABEL, RUNTIME, SESSION_ID, SESSION_LABEL, WORKSPACE_ID, agentRoot, agentRow,
   appAgent, archivedUnderOwnId, asksForTool, autoAcceptOf, claudeId, codexThreadOf, defaultProvider, effortFor, formModel, interactionOf,
   launchersOf, linkedWorktree, parentAgentId, paseoCheckouts, paseoMode, projectSpaces, promptKey, providerRoots, responseOf, rewindOf,
   sameKindProvider, sessionIdOf, slotNameOf, spaceIdOf, strayRecord, timelineItems, transcriptOf, workspacePinTime, workspaceRow,
@@ -209,7 +209,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
     version: '',
     launchers: [],
     resume: true,
-    // start() runs permission_mode plan in Paseo's plan mode or refuses it (holdsPlan).
+    // start() runs permission_mode plan in a verifiably read-only provider or refuses it (holdsReadonly).
     readonly: true,
     backend_workspace_root: true,
     // start() runs only Paseo's own providers: a launcher it lacks gets one of the same kind, said on the answer, or a
@@ -306,7 +306,8 @@ export function createPaseoBridge(deps = {}, options = {}) {
     const prev = agents.get(agent.id)
     if (prev && (Date.parse(prev.agent.updatedAt) || 0) > (Date.parse(agent.updatedAt) || 0) && prev.agent.status === agent.status) return
     if (agent.archivedAt) return remove(agent.id, agent, project)
-    if ((pendingReadonly.size > 0 || pendingReadonlyAgents.size > 0) && agent.currentModeId !== 'plan') {
+    let readonlyPending = false
+    if (pendingReadonly.size > 0 || pendingReadonlyAgents.size > 0) {
       const rawLabel = agent.labels?.[SESSION_LABEL]
       const explicitLabel = typeof rawLabel === 'string' && SESSION_ID.test(rawLabel) ? rawLabel : undefined
       const baseSid = sessionIdOf(agent, roots)
@@ -318,10 +319,13 @@ export function createPaseoBridge(deps = {}, options = {}) {
       const lineageSid = !explicitLabel && cid && !sharedSid && !keptSid && !loading
         ? lineage.rootOf(cid, { cwd: agent.cwd, createdAt: agent.createdAt, taken: (s) => takenBy(s, agent.id, true) })
         : undefined
-      const readonlyPending = pendingReadonlyAgents.has(agent.id)
+      readonlyPending = pendingReadonlyAgents.has(agent.id)
         || [explicitLabel, baseSid, sharedSid, prevSid, keptSid, lineageSid, cid].some((s) => s && pendingReadonly.has(s))
-      if (readonlyPending) {
-        void archiveReadonlyViolation(agent.id, `non-plan update (${agent.currentModeId || 'unknown'}) while readonly pending`)
+    }
+    if (readonlyPending || readonlyIntended(agent)) {
+      const mismatch = readonlyMismatch(agent)
+      if (mismatch) {
+        void archiveReadonlyViolation(agent.id, `${mismatch} while read-only policy was required`)
         remove(agent.id)
         return
       }
@@ -1710,13 +1714,32 @@ export function createPaseoBridge(deps = {}, options = {}) {
    * loads a closed agent first; a refusal it sends after the wait nobody waits for any more, so the log says it.
    */
   async function deliverMessage(params, wait) {
-    const agent = agentFor(params.session_id)
+    let agent = agentFor(params.session_id)
     if (params.a2a_wake_on_send && agent.archivedAt) {
       throw new RpcError('The receiving agent was archived', 'a2a_session_busy', { delivered: 'none' })
     }
     const text = typeof params.text === 'string' ? params.text : ''
     const images = (params.images ?? []).filter((i) => i?.data).map((i) => ({ data: i.data, mimeType: i.mime || 'image/jpeg' }))
     if (!text.trim() && images.length === 0) throw new RpcError('消息是空的', 'bad_request')
+    if (readonlyIntended(agent)) {
+      let live
+      try {
+        const p = await paseo.request('fetch_agent_request', { agentId: agent.id })
+        live = p?.agent
+        if (p?.error) throw new Error(p.error)
+      } catch (err) {
+        throw new RpcError(`Paseo 无法确认只读策略，消息没有发送：${err.message}`, 'readonly_unsupported')
+      }
+      const mismatch = live ? readonlyMismatch(live) : 'the agent is no longer available'
+      if (mismatch) {
+        await archiveReadonlyViolation(agent.id, `send blocked: ${mismatch}`)
+        remove(agent.id)
+        throw new RpcError(`Paseo 的只读策略已失效（${mismatch}），消息没有发送，agent 已归档。`, 'readonly_unsupported')
+      }
+      upsert(live)
+      agent = agents.get(live.id)?.agent
+      if (!agent) throw new RpcError('Paseo 的只读策略无法保持，消息没有发送。', 'readonly_unsupported')
+    }
     // The same id for a retry of one message: Paseo delivers a message id once.
     const messageId = params.client_msg_id ? uuidOf(`persona:${agent.id}:${params.client_msg_id}`) : randomUUID()
     if (params.client_msg_id) {
@@ -1970,7 +1993,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
       workspace = ws.workspace
       agentId = randomUUID()
       const config = { provider, cwd }
-      if (holdsPlan(provider)) config.modeId = 'plan'
+      if (holdsClaudePlan(provider)) config.modeId = 'plan'
       const created = await paseo.request('agent.create.request', {
         agentId, config, workspaceId: workspace.id, initialPrompt: params.prompt, labels: { [CHECK_LABEL]: '1' },
       }, { timeoutMs: 30_000 })
@@ -2351,29 +2374,29 @@ export function createPaseoBridge(deps = {}, options = {}) {
     if (!paseo.connected) throw new RpcError('Paseo 现在没有连上（没在运行，或正在重启），这次没有新建。', 'unavailable')
     const cwd = expandHome(typeof params.cwd === 'string' ? params.cwd : '')
     if (!cwd || !isDir(cwd)) throw new RpcError(`没有这个目录：${cwd || '（空）'}`, 'bad_request')
-    // Read-only (plan): only a provider holding plan mode starts it, and nothing falls back to a writable one (#3238).
+    // Read-only (plan): only a provider with a verifiable read-only policy starts it, and nothing falls back to a writable one (#3238).
     const readonly = params.permission_mode === 'plan'
     const asked = typeof params.launcher === 'string' ? params.launcher : ''
     // What the start asked for that it does not run with, for the node to say (the row says what it runs with).
     const instead = {}
     let provider = launchers.some((l) => l.name === asked) ? asked : undefined
-    if (readonly && provider && !holdsPlan(provider)) {
-      throw new RpcError(`Paseo 的 ${provider} 没有只读（plan）模式，这次没有新建。选一个 Claude Code 的启动器再试。`, 'readonly_unsupported')
+    if (readonly && provider && !holdsReadonly(provider)) {
+      throw new RpcError(`Paseo 的 ${provider} 没有可核验的只读（plan）策略，这次没有新建。`, 'readonly_unsupported')
     }
     if (!provider && asked) {
       const kind = kindOf(asked, params.agent_type)
-      provider = sameKindProvider(launchers, roots, kind, (p) => !readonly || holdsPlan(p))
+      provider = sameKindProvider(launchers, roots, kind, (p) => !readonly || holdsReadonly(p))
       if (!provider && readonly && sameKindProvider(launchers, roots, kind)) {
-        throw new RpcError(`Paseo has no provider for ${asked} that starts read-only (plan): nothing was started. Pick a Claude Code launcher.`, 'readonly_unsupported')
+        throw new RpcError(`Paseo has no provider for ${asked} with a verifiable read-only (plan) policy: nothing was started.`, 'readonly_unsupported')
       }
       if (!provider) throw new RpcError(noKindMessage(asked, kind), 'launcher_kind_missing')
       instead.launcher = asked
       log(`paseo: Paseo has no usable provider ${asked}; starting on ${provider}, of the same kind (${kind})`)
     }
     if (!provider) {
-      provider = defaultProvider(readonly ? entries.filter((e) => holdsPlan(e?.provider)) : entries, roots)
+      provider = defaultProvider(readonly ? entries.filter((e) => holdsReadonly(e?.provider)) : entries, roots)
       if (!provider && readonly) {
-        throw new RpcError('Paseo 里没有能以只读（plan）模式启动的 provider（要 Claude Code 的），这次没有新建。', 'readonly_unsupported')
+        throw new RpcError('Paseo 里没有能核验只读（plan）策略的 provider，这次没有新建。', 'readonly_unsupported')
       }
       if (!provider) throw new RpcError('Paseo 里没有能用的 provider：在 Paseo 的设置里打开一个再试', 'unavailable')
     }
@@ -2384,6 +2407,8 @@ export function createPaseoBridge(deps = {}, options = {}) {
     const model = typeof params.model === 'string' ? params.model : ''
     if (model && (!instead.launcher || offersModel(provider, model))) config.model = model
     else if (model) instead.model = model
+    const readonlyOptions = readonly ? readonlyProviderOptions(root) : undefined
+    if (readonly && root === 'codex') config.providerOptions = readonlyOptions
     const modeId = paseoMode(root, params.permission_mode)
     if (modeId) config.modeId = modeId
     // Allow all where approval is Paseo's Auto Accept (Grok and its other ACP providers, OpenCode): started with it on.
@@ -2433,7 +2458,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
       const a2aToken = withTools ? await rt.a2aMcpToken(sessionId).catch(() => undefined) : undefined
       const mcpServers = withTools ? personaMcpServers(options.mcpConfig, sessionId, log, a2aToken) : undefined
       const req = { agentId, idempotencyKey: `persona:${sessionId}:${++tries}`, config: mcpServers ? { ...config, mcpServers } : config,
-        labels: { [SESSION_LABEL]: sessionId } }
+        labels: { [SESSION_LABEL]: sessionId, ...(readonly ? { [READONLY_LABEL]: '1' } : {}) } }
       const policy = mcpServers && withPolicy && root === 'claude' ? preapproved(mcpServers) : undefined
       if (policy) req.config.toolPolicy = policy
       // Never send initialPrompt before read-only (plan) mode is verified (caps.readonly contract).
@@ -2527,17 +2552,19 @@ export function createPaseoBridge(deps = {}, options = {}) {
       created.then((res) => !readonly && res?.agent && upsert(res.agent), () => {})
       // Paseo started a read-only start in another or unknown mode after all: archive it so it never runs writable.
       const notReadonly = async (agent) => {
-        if (!readonly || (modeId && agent.currentModeId === modeId)) return false
-        await archiveReadonlyViolation(agent.id, `started in ${agent.currentModeId || 'unknown'} mode`)
+        const mismatch = readonly ? readonlyMismatch(agent) : undefined
+        if (!mismatch) return false
+        await archiveReadonlyViolation(agent.id, mismatch)
         remove(agent.id)
         return true
       }
       const deliverReadonlyPrompt = async (agent, waitMs) => {
         const live = agents.get(agent.id)?.agent
-        if (!live || live.currentModeId !== modeId) {
-          await archiveReadonlyViolation(agent.id, `mode changed before initial prompt (${live?.currentModeId || 'evicted'})`)
+        const mismatch = live ? readonlyMismatch(live) : 'the agent was evicted before its initial prompt'
+        if (mismatch) {
+          await archiveReadonlyViolation(agent.id, mismatch)
           remove(agent.id)
-          throw new RpcError(`Paseo 没有保持只读（plan）模式（实际：${live?.currentModeId || 'unknown'}），已经归档。`, 'readonly_unsupported')
+          throw new RpcError(`Paseo 没有保持只读（plan）策略（${mismatch}），已经归档。`, 'readonly_unsupported')
         }
         const liveRow = rowOf(live)
         if (!liveRow) throw new RpcError('Paseo started the read-only agent without a session id', 'start_failed')
@@ -2562,7 +2589,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
         opEntry.row = row
         const tracked = created.then(async (late) => {
           if (!late?.agent) throw new Error(late?.error || 'no reason given')
-          if (await notReadonly(late.agent)) throw new Error(`it came up in ${late.agent.currentModeId || 'unknown'} mode, not read-only (plan), and was archived`)
+          if (await notReadonly(late.agent)) throw new Error('it came up without the required read-only (plan) policy and was archived')
           upsert(late.agent)
           if (readonly && prompt.trim()) {
             await deliverReadonlyPrompt(late.agent, startGiveUp)
@@ -2580,7 +2607,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
       }
       if (!res?.agent) throw new RpcError(`Paseo 没能新建：${res?.error ?? '原因不明'}`, 'start_failed')
       if (await notReadonly(res.agent)) {
-        throw new RpcError(`Paseo 没有以只读（plan）模式启动（实际：${res.agent.currentModeId || 'unknown'}），已经归档。`, 'readonly_unsupported')
+        throw new RpcError(`Paseo 没有以可核验的只读（plan）策略启动（${readonlyMismatch(res.agent)}），已经归档。`, 'readonly_unsupported')
       }
       upsert(res.agent)
       const row = rowOf(res.agent)
@@ -2626,11 +2653,52 @@ export function createPaseoBridge(deps = {}, options = {}) {
     return agent ? { agent } : undefined
   }
 
-  /** Whether provider starts in plan mode: one running Claude Code whose Paseo modes (when listed) include plan. */
-  function holdsPlan(provider) {
+  /** Whether this bridge knows how to start provider with a provider-specific, verifiable read-only policy. */
+  function holdsReadonly(provider) {
+    if (!provider) return false
+    const root = roots[provider] ?? provider
+    if (root === 'codex') return paseo.serverInfo?.features?.codexPlanReadonly === true
+    if (root !== 'claude') return false
+    return holdsClaudePlan(provider)
+  }
+
+  function holdsClaudePlan(provider) {
     if (!provider || (roots[provider] ?? provider) !== 'claude') return false
     const e = entries.find((x) => x?.provider === provider)
     return !Array.isArray(e?.modes) || !e.modes.length || e.modes.some((m) => m?.id === 'plan')
+  }
+
+  /** Whether the provider has a policy Persona can prove from a Paseo snapshot. */
+  function readonlyMismatch(agent) {
+    const root = agentRoot(agent, roots)
+    if (root === 'claude') {
+      return agent?.currentModeId === 'plan' ? undefined : `Claude is in ${agent?.currentModeId || 'an unknown mode'} instead of plan`
+    }
+    if (root !== 'codex') return `unsupported provider kind ${root || 'unknown'}`
+    if (paseo.serverInfo?.features?.codexPlanReadonly !== true) return 'Paseo does not advertise verifiable Codex Plan/read-only support'
+    // These values come from the app-server's thread/start or thread/resume response, through
+    // CodexAppServerAgentSession.getRuntimeInfo(). The requested options alone prove nothing.
+    const runtime = agent?.runtimeInfo?.extra ?? {}
+    if (runtime.sandboxMode !== 'read-only') return `Codex runtime sandbox is ${runtime.sandboxMode || 'unknown'} instead of read-only`
+    if (runtime.approvalPolicy !== 'never') return `Codex runtime approval policy is ${runtime.approvalPolicy || 'unknown'} instead of never`
+    const collaboration = runtime.collaborationMode
+    const name = typeof collaboration === 'string' ? collaboration
+      : collaboration && typeof collaboration === 'object'
+        ? collaboration.name ?? collaboration.mode
+        : undefined
+    return typeof name === 'string' && name.trim().toLowerCase() === 'plan'
+      ? undefined
+      : `Codex runtime collaboration mode is ${name || 'unknown'} instead of Plan`
+  }
+
+  /** A task Persona started or resumed with read-only intent; the label survives bridge restarts. */
+  function readonlyIntended(agent) {
+    return agent?.labels?.[READONLY_LABEL] === '1' || (agentRoot(agent, roots) === 'claude' && agent?.currentModeId === 'plan')
+  }
+
+  /** The provider options needed to make Codex Plan and its read-only permission policy independent and explicit. */
+  function readonlyProviderOptions(root) {
+    return root === 'codex' ? { plan_mode: true, sandbox_mode: 'read-only', approval_policy: 'never' } : undefined
   }
 
   /**
@@ -2686,11 +2754,20 @@ export function createPaseoBridge(deps = {}, options = {}) {
     }
     const kept = mine ? undefined : archivedOf(id)
     const was = mine || kept ? undefined : archivedWith(id)
-    if (readonly && (mine ?? kept ?? was)?.currentModeId !== 'plan') {
-      // A takeover keeps the session's own mode (an import sets none): it cannot promise read-only (caps.readonly).
-      throw new RpcError('Paseo 接着已有的会话时不能保证只读（plan）模式，这次没有发送。', 'readonly_unsupported')
-    }
     if (mine) {
+      if (readonly) {
+        const mismatch = readonlyMismatch(mine)
+        if (mismatch) throw new RpcError(`Paseo 接着已有的会话时不能保证只读（${mismatch}），这次没有发送。`, 'readonly_unsupported')
+        if (mine.labels?.[READONLY_LABEL] !== '1') {
+          const labels = { [READONLY_LABEL]: '1' }
+          const marked = await paseo.request('update_agent_request', { agentId: mine.id, labels })
+          if (marked?.accepted === false) {
+            throw new RpcError(`Paseo 没有保存只读意图：${marked.error ?? 'no reason given'}`, 'readonly_unsupported')
+          }
+          mine = { ...mine, labels: { ...(mine.labels ?? {}), ...labels } }
+          upsert(mine)
+        }
+      }
       const row = rowOf(mine)
       if (row) return { session: row }
     }
@@ -2736,26 +2813,44 @@ export function createPaseoBridge(deps = {}, options = {}) {
       throw new RpcError('这个会话正在别处的 Claude Code 里开着（Paseo 之外），Paseo 再接着它就会有两个进程写同一个会话。先在那边关掉它。这次没有发送。', 'open_elsewhere')
     }
     const from = kept ?? was
+    const desiredRoot = from
+      ? agentRoot(from, roots)
+      : kindOf(params.launcher, params.agent_type)
+    if (readonly && desiredRoot === 'claude') {
+      const mismatch = from
+        ? readonlyMismatch(from)
+        : 'an unseen Claude session has no verified mode to import'
+      if (mismatch) {
+        throw new RpcError(`Paseo 接着已有的会话时不能保证只读（${mismatch}），这次没有发送。`, 'readonly_unsupported')
+      }
+    }
     const cwd = expandHome(from?.cwd || (typeof params.cwd === 'string' ? params.cwd : ''))
     if (!cwd || !isDir(cwd)) throw new RpcError(`接不上这个会话：它的目录不在了（${cwd || '未知'}）`, 'bad_request')
     // The provider: the archived agent's own (Paseo finds its record by provider and session), else the launcher's
-    // when it runs Claude Code, else the one this machine's Claude agents use most lately.
+    // when it runs the same kind of agent, else the one this machine's agents of that kind use most lately.
     const own = from?.persistence?.provider ?? from?.provider
-    let provider = own && entries.some((e) => e.provider === own && e.enabled) ? own : undefined
-    if (kept && agentRoot(kept, roots) === 'codex' && !provider) throw new RpcError('Provider unavailable', 'unavailable')
-    provider ??= launchers.some((l) => l.name === params.launcher && roots[l.name] === 'claude') ? params.launcher : undefined
+    let provider = own && (roots[own] ?? own) === desiredRoot && entries.some((e) => e.provider === own && e.enabled) ? own : undefined
+    provider ??= launchers.some((l) => l.name === params.launcher && (roots[l.name] ?? l.name) === desiredRoot) ? params.launcher : undefined
     if (!provider) {
       let latest
       for (const { agent } of agents.values()) {
-        if (agentRoot(agent, roots) === 'claude' && entries.some((e) => e.provider === agent.provider && e.enabled) &&
+        if (agentRoot(agent, roots) === desiredRoot && entries.some((e) => e.provider === agent.provider && e.enabled) &&
           (!latest || (Date.parse(agent.updatedAt) || 0) > (Date.parse(latest.updatedAt) || 0))) latest = agent
       }
-      provider = latest?.provider ?? defaultProvider(entries.filter((e) => roots[e.provider] === 'claude'), roots)
+      provider = latest?.provider ?? defaultProvider(entries.filter((e) => (roots[e.provider] ?? e.provider) === desiredRoot), roots)
     }
-    if (!provider) throw new RpcError('Paseo 里没有跑 Claude Code 的 provider，接不了这个会话', 'unavailable')
-    const transcript = kept ? transcriptOf(kept, roots) : id
-    const thread = kept ? codexThreadOf(kept, roots) : undefined
+    if (!provider) throw new RpcError(`Paseo 里没有跑 ${desiredRoot || '同类 Agent'} 的可用 provider，接不了这个会话`, 'unavailable')
+    if (readonly && !holdsReadonly(provider)) {
+      throw new RpcError(`Paseo 的 ${provider} 没有可核验的只读（plan）策略，这次没有接管。`, 'readonly_unsupported')
+    }
+    const transcript = desiredRoot === 'claude' ? (kept ? transcriptOf(kept, roots) : id) : undefined
+    const thread = desiredRoot === 'codex' ? (kept ? codexThreadOf(kept, roots) : id) : undefined
     const imp = { provider, sessionId: transcript ?? thread, cwd, labels: { [SESSION_LABEL]: id } }
+    if (readonly) {
+      imp.labels[READONLY_LABEL] = '1'
+      const providerOptions = readonlyProviderOptions(desiredRoot)
+      if (providerOptions) imp.providerOptions = providerOptions
+    }
     const workspaceId = workspaceFor(from?.workspaceId, cwd)
     if (workspaceId) imp.workspaceId = workspaceId
     // The import has no limit of the node's call (a long conversation, a provider slow to start, #8130): past the
@@ -2789,15 +2884,16 @@ export function createPaseoBridge(deps = {}, options = {}) {
       if (fromAgentId) beginReadonlyAgent(fromAgentId)
     }
     const imported = repeat(`continuing session ${id}`, ask, until, () => agents.get(bySession.get(id))?.agent).then(async (agent) => {
-      if (readonly && agent.currentModeId !== 'plan') {
-        await archiveReadonlyViolation(agent.id, `resumed in ${agent.currentModeId || 'unknown'} mode`)
+      const mismatch = readonly ? readonlyMismatch(agent) : undefined
+      if (mismatch) {
+        await archiveReadonlyViolation(agent.id, mismatch)
         remove(agent.id)
         for (const [aid, u] of archived) {
           if (aid === from?.id || aid === agent.id) {
             archived.set(aid, { ...u, agent: { ...u.agent, currentModeId: agent.currentModeId ?? null } })
           }
         }
-        throw new RpcError(`Paseo 没有以只读（plan）模式恢复该会话（实际：${agent.currentModeId || 'unknown'}），已经归档。`, 'readonly_unsupported')
+        throw new RpcError(`Paseo 没有以可核验的只读（plan）策略恢复该会话（${mismatch}），已经归档。`, 'readonly_unsupported')
       }
       upsert(agent)
       return agent

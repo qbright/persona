@@ -792,6 +792,30 @@ func TestReadonlyTaskPlanOnEngineRuntimeGoesToEngine(t *testing.T) {
 	})
 }
 
+// The Mac task_plan path must not reject a read-only Codex task before its Paseo
+// bridge can apply and verify the provider's Plan/read-only policy. The engine
+// receives the start with permission_mode=plan; the bridge remains the last
+// guard because only it can prove the app-server's effective policy.
+func TestReadonlyTaskPlanOnPaseoCodexGoesToEngine(t *testing.T) {
+	s, f := paseoFitHub(t)
+	task := readonlyTestTask("")
+	task.Machine, task.Cwd, task.Launcher = "pbox", "~/code/app", "codex-cpa"
+	if _, err := s.toolTaskPlan(context.Background(), "readonly-chat", readonlyTaskArgs(t, task)); err != nil {
+		t.Fatalf("a read-only Codex task on Paseo was refused before the engine: %v", err)
+	}
+	waitFor(t, "read-only Codex start on Paseo", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.starts) == 1
+	})
+	f.mu.Lock()
+	starts := append([]map[string]any(nil), f.starts...)
+	f.mu.Unlock()
+	if len(starts) != 1 || starts[0]["launcher"] != "codex-cpa" || starts[0]["permission_mode"] != "plan" {
+		t.Fatalf("read-only Codex start = %v, want Paseo launcher codex-cpa with permission_mode=plan", starts)
+	}
+}
+
 // readonlyCompanionService is readonlyTaskService with settings kept, so a tier can resolve to agy.
 func readonlyCompanionService(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()

@@ -1025,6 +1025,98 @@ test('a read-only (plan) start: Paseo\'s plan mode on a Claude provider, never a
   assert.equal(fake.requestsOf('import_agent_request').length, 0)
 })
 
+test('Codex Plan and read-only permission are explicit, persisted, and verified before every send', async (t) => {
+  const { fake, node } = await setup(t, { features: { codexPlanReadonly: true } })
+  const plan = (params = {}) => call(node, 'session.start', {
+    cwd: '/tmp', prompt: 'inspect only', launcher: 'my-codex', permission_mode: 'plan', ...params,
+  })
+
+  const started = await plan()
+  const create = fake.requestsOf('agent.create.request').at(-1)
+  assert.deepEqual(create.config, {
+    provider: 'my-codex',
+    cwd: TMP,
+    providerOptions: { plan_mode: true, sandbox_mode: 'read-only', approval_policy: 'never' },
+  })
+  assert.deepEqual(create.labels, { 'persona.session': started.session.session_id, 'persona.readonly': '1' })
+  assert.equal(create.initialPrompt, undefined)
+  const initialSend = fake.requestsOf('send_agent_message_request').at(-1)
+  assert.equal(initialSend.text, 'inspect only')
+
+  const agent = [...fake.agents.values()].find((x) => x.agent.labels?.['persona.session'] === started.session.session_id).agent
+  const sends = fake.requestsOf('send_agent_message_request').length
+  fake.update(agent.id, {
+    runtimeInfo: { ...agent.runtimeInfo, extra: { ...agent.runtimeInfo.extra, sandboxMode: 'workspace-write' } },
+  })
+  const err = await call(node, 'session.send', { session_id: started.session.session_id, text: 'try a write' }).catch((e) => e)
+  assert.equal(err.code, 'readonly_unsupported')
+  assert.match(err.message, /sandbox/)
+  assert.equal(fake.requestsOf('send_agent_message_request').length, sends, 'a lost read-only sandbox must block the message')
+  assert.equal(fake.requestsOf('archive_agent_request').at(-1).agentId, agent.id)
+})
+
+test('a Codex read-only takeover imports effective Plan sandbox options and rejects an unverified result', async (t) => {
+  const { fake, node } = await setup(t, { features: { codexPlanReadonly: true } })
+  const thread = 'dddddddd-0000-4000-8000-000000000010'
+  const archived = agentSnapshot({
+    id: 'archived-codex-plan', provider: 'my-codex', cwd: '/tmp', status: 'closed', archivedAt: '2026-12-01T00:00:00Z',
+    labels: { 'persona.session': thread }, persistence: { provider: 'my-codex', sessionId: thread, metadata: { provider: 'codex' } },
+  })
+  fake.upsert(archived, PROJECT)
+  fake.archive(archived.id)
+
+  const started = await call(node, 'session.start', {
+    cwd: '/tmp', resume: thread, launcher: 'my-codex', agent_type: 'codex', permission_mode: 'plan', prompt: undefined,
+  })
+  const imported = fake.requestsOf('import_agent_request').at(-1)
+  assert.equal(imported.provider, 'my-codex')
+  assert.equal(imported.sessionId, thread)
+  assert.deepEqual(imported.providerOptions, { plan_mode: true, sandbox_mode: 'read-only', approval_policy: 'never' })
+  assert.equal(imported.labels['persona.readonly'], '1')
+  assert.equal(started.session.permission_mode, undefined, 'Codex Plan is not a pinned permission mode')
+
+  fake.handlers.import_agent_request = (msg) => ({
+    type: 'status', payload: { status: 'agent_resumed', agentId: msg.agentId, agent: agentSnapshot({
+      id: 'bad-codex-plan-result', provider: msg.provider, cwd: msg.cwd, labels: msg.labels,
+      options: { plan_mode: true, sandbox_mode: 'read-only', approval_policy: 'never' },
+      runtimeInfo: { provider: 'codex', sessionId: msg.sessionId, extra: {
+        collaborationMode: 'Plan', sandboxMode: 'workspace-write', approvalPolicy: 'never',
+      } },
+    }) },
+  })
+  const err = await call(node, 'session.start', {
+    cwd: '/tmp', resume: 'eeeeeeee-0000-4000-8000-000000000011', launcher: 'my-codex', agent_type: 'codex', permission_mode: 'plan',
+  }).catch((e) => e)
+  assert.equal(err.code, 'readonly_unsupported')
+  assert.equal(fake.requestsOf('archive_agent_request').at(-1).agentId, 'bad-codex-plan-result')
+})
+
+test('a Codex read-only start trusts the app-server policy snapshot, not the requested options', async (t) => {
+  for (const { name, extra, detail } of [
+    { name: 'workspace-write', extra: { collaborationMode: 'Plan', sandboxMode: 'workspace-write', approvalPolicy: 'never' }, detail: /runtime sandbox/ },
+    { name: 'on-request approval', extra: { collaborationMode: 'Plan', sandboxMode: 'read-only', approvalPolicy: 'on-request' }, detail: /runtime approval policy/ },
+    { name: 'missing policy', extra: { collaborationMode: 'Plan' }, detail: /runtime sandbox/ },
+  ]) {
+    await t.test(name, async (t) => {
+      const { fake, node } = await setup(t, { features: { codexPlanReadonly: true } })
+      fake.handlers['agent.create.request'] = (msg) => ({
+        payload: { agent: agentSnapshot({
+          id: msg.agentId, provider: 'my-codex', cwd: '/tmp', labels: msg.labels,
+          options: { plan_mode: true, sandbox_mode: 'read-only', approval_policy: 'never' },
+          runtimeInfo: { provider: 'codex', sessionId: null, extra },
+        }) },
+      })
+      const sends = fake.requestsOf('send_agent_message_request').length
+      const err = await call(node, 'session.start', {
+        cwd: '/tmp', prompt: 'inspect only', launcher: 'my-codex', permission_mode: 'plan',
+      }).catch((e) => e)
+      assert.equal(err.code, 'readonly_unsupported')
+      assert.match(err.message, detail)
+      assert.equal(fake.requestsOf('send_agent_message_request').length, sends, 'the first prompt must not be sent')
+    })
+  }
+})
+
 test("完成未看 follows Paseo: seen there, seen here; a new turn to look at, unread again", async (t) => {
   const { fake, a, rows } = await setup(t)
   const status = () => rows().find((r) => r.session_id === SID)?.status
@@ -3011,9 +3103,11 @@ test('read-only (plan) start and takeover fail closed on missing mode, initialPr
 
   // 1b. Verified plan start withholds initialPrompt in create and delivers it only after plan mode is confirmed.
   const sendsBeforeOk = fake.requestsOf('send_agent_message_request').length
-  fake.handlers['agent.create.request'] = (msg) => ({
-    payload: { agent: agentSnapshot({ id: msg.agentId, provider: 'my-claude', cwd: '/tmp', currentModeId: 'plan', labels: msg.labels }) },
-  })
+  fake.handlers['agent.create.request'] = (msg) => {
+    const verified = agentSnapshot({ id: msg.agentId, provider: 'my-claude', cwd: '/tmp', currentModeId: 'plan', labels: msg.labels })
+    fake.upsert(verified, PROJECT)
+    return { payload: { agent: verified } }
+  }
   const okPlan = await plan({ launcher: 'my-claude', prompt: 'verified readonly prompt' })
   assert.equal(fake.requestsOf('agent.create.request').at(-1).initialPrompt, undefined)
   assert.equal(fake.requestsOf('send_agent_message_request').length, sendsBeforeOk + 1)
@@ -3237,9 +3331,11 @@ test('read-only (plan) start and takeover fail closed on missing mode, initialPr
   //    AND [CRITICAL-2A] concurrent session.send during readonly start delivers strictly AFTER initialPrompt.
   let finishPrompt8
   const sentTexts8 = []
-  fake.handlers['agent.create.request'] = (msg) => ({
-    payload: { agent: agentSnapshot({ id: msg.agentId, provider: 'my-claude', cwd: '/tmp', currentModeId: 'plan', labels: msg.labels }) },
-  })
+  fake.handlers['agent.create.request'] = (msg) => {
+    const verified = agentSnapshot({ id: msg.agentId, provider: 'my-claude', cwd: '/tmp', currentModeId: 'plan', labels: msg.labels })
+    fake.upsert(verified, PROJECT)
+    return { payload: { agent: verified } }
+  }
   fake.handlers.send_agent_message_request = (msg, c) => {
     sentTexts8.push(msg.text)
     if (msg.text === 'initial readonly prompt 8') {

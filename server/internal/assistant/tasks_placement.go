@@ -196,7 +196,7 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 // the node refuses their plan-mode start too (node/control.go). No other launcher is put in its place: the plan named
 // that agent. Anything else goes on as before: a launcher whose agent the computer's list does not say goes to the node
 // with plan, which refuses what it cannot hold read-only (nothing is refused here on a guess), and a start an engine
-// runtime runs is the runtime's to refuse (Paseo holds only its Claude Code providers read-only, caps.readonly). An
+// runtime runs is the runtime's to prepare and verify (Paseo's Codex bridge checks the app-server's effective policy). An
 // agy start on the Antigravity companion (host agy, fitTaskLauncher) is allowed and runs with bypassPermissions and the
 // first-message read-only constraint like Claude Code (#13464).
 func (s *Service) readonlyLauncherRefusal(ctx context.Context, m Device, params map[string]any, agent startAgent) error {

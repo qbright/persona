@@ -18,6 +18,16 @@ export function agentSnapshot(fields = {}) {
   }
 }
 
+function appServerRuntimeExtra(root, providerOptions) {
+  if (root !== 'codex' || !providerOptions) return undefined
+  const extra = {
+    ...(providerOptions.plan_mode === true ? { collaborationMode: 'Plan' } : {}),
+    ...(providerOptions.sandbox_mode ? { sandboxMode: providerOptions.sandbox_mode } : {}),
+    ...(providerOptions.approval_policy ? { approvalPolicy: providerOptions.approval_policy } : {}),
+  }
+  return Object.keys(extra).length ? extra : undefined
+}
+
 /** Paseo's Auto Accept switch as an ACP agent lists it (acp-agent.ts buildACPAutoAcceptFeature). */
 export function autoAcceptFeature(value = false) {
   return { type: 'toggle', id: 'auto_accept', label: 'Auto Accept', description: 'Automatically approves ACP permission prompts.',
@@ -363,12 +373,19 @@ export async function startFakePaseo(t, o = {}) {
           return send(c, { type: 'status', payload: { status: 'agent_create_failed', requestId: id, error: `Provider session is already imported: ${msg.sessionId}` } })
         }
         const old = records.find((e) => e.agent.archivedAt)
+        const root = f.providers[msg.provider]?.extends ?? msg.provider
+        const providerOptions = msg.providerOptions
+        const runtimeExtra = appServerRuntimeExtra(root, providerOptions)
         const agent = old
           ? { ...old.agent, archivedAt: null, status: 'idle', updatedAt: new Date().toISOString(), labels: { ...old.agent.labels, ...msg.labels },
-            workspaceId: msg.workspaceId ?? old.agent.workspaceId }
+            workspaceId: msg.workspaceId ?? old.agent.workspaceId, ...(providerOptions ? { options: providerOptions } : {}),
+            runtimeInfo: { ...(old.agent.runtimeInfo ?? {}), provider: root, sessionId: msg.sessionId,
+              ...(runtimeExtra ? { extra: runtimeExtra } : {}) } }
           : agentSnapshot({ provider: msg.provider, cwd: msg.cwd, labels: msg.labels ?? {},
-            persistence: { provider: msg.provider, sessionId: msg.sessionId, metadata: { provider: 'claude' } },
-            runtimeInfo: { provider: msg.provider, sessionId: msg.sessionId } })
+            persistence: { provider: msg.provider, sessionId: msg.sessionId, metadata: { provider: root } },
+            ...(providerOptions ? { options: providerOptions } : {}),
+            runtimeInfo: { provider: root, sessionId: msg.sessionId,
+              ...(runtimeExtra ? { extra: runtimeExtra } : {}) } })
         f.upsert(agent)
         return send(c, { type: 'status', payload: { status: 'agent_resumed', requestId: id, agentId: agent.id, agent } })
       }
@@ -405,9 +422,15 @@ export async function startFakePaseo(t, o = {}) {
     }
     // A provider Paseo runs over ACP has the Auto Accept switch, off unless the request turned it on (acp-agent.ts).
     const acp = f.providers[msg.config.provider]?.extends === 'acp'
+    const root = f.providers[msg.config.provider]?.extends ?? msg.config.provider
+    const providerOptions = msg.config.providerOptions
+    const runtimeExtra = appServerRuntimeExtra(root, providerOptions)
     const agent = agentSnapshot({ id: msg.agentId ?? randomUUID(), provider: msg.config.provider, cwd: msg.config.cwd, labels: msg.labels ?? {},
       model: msg.config.model ?? null, currentModeId: msg.config.modeId ?? null, thinkingOptionId: msg.config.thinkingOptionId ?? null,
       status: msg.initialPrompt ? 'running' : 'idle', workspaceId: msg.workspaceId ?? 'wks_new',
+      ...(providerOptions ? { options: providerOptions } : {}),
+      runtimeInfo: { provider: root, sessionId: null,
+        ...(runtimeExtra ? { extra: runtimeExtra } : {}) },
       ...(acp ? { features: [autoAcceptFeature(msg.config.featureValues?.auto_accept === true)] } : {}) })
     f.upsert(agent, { projectKey: 'prj_1', projectName: 'proj', workspaceName: 'ws', checkout: { cwd: agent.cwd, isGit: false } })
     if (key) f.creations.set(key, { fingerprint, agentId: agent.id })

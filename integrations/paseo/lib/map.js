@@ -20,6 +20,8 @@ export const CHECK_LABEL = 'persona.check'
  * (Paseo moved it to another Claude session: a fork, a rewind): the id is the session's, the agent is not Persona's own.
  */
 export const KEPT_LABEL = 'persona.kept'
+/** The label keeping Persona's read-only intent when Plan is not the provider's whole permission mode (Codex). */
+export const READONLY_LABEL = 'persona.readonly'
 /** Where the bridge's copy of an agent holds the id it keeps for it before Paseo's record has the label (bridge.js keptIdOf). */
 export const KEPT = Symbol('persona.kept')
 /** Persona's effort levels, weakest first (proto.EffortLevels). */
@@ -65,7 +67,9 @@ export function autoAcceptOf(agent) {
  * The permission modes of a provider that is not Claude Code's, in Persona's words (a launcher's and a row's
  * permission_modes, #8261): its own approval (default, which a start sends as no mode), and Allow all
  * (bypassPermissions) where Paseo has one for it: Auto Accept (autoAccept: the agent lists that switch) or Codex's
- * full-access. Undefined for Claude Code's, whose five modes the apps know.
+ * full-access. Codex's task-level Plan/read-only capability is not one of these persistent row modes: a read-only task
+ * reaches the bridge as permission_mode plan and is verified from its app-server policy. Undefined for Claude Code's,
+ * whose five modes the apps know.
  */
 export function permissionModesOf(root, autoAccept) {
   if (root === 'claude') return undefined
