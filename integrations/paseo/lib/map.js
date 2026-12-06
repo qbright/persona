@@ -1062,6 +1062,9 @@ export function interactionOf(sessionId, request) {
   }
   const always = alwaysLabel(r.suggestions)
   if (always) ix.always_label = always
+  // Paseo's Codex command approvals do not carry addRules suggestions. Keep the grant at the tool
+  // boundary Persona can enforce for this runtime: one session's Bash tool, never another tool.
+  if (!always && r.provider === 'codex' && call.name === 'Bash') ix.always_label = '本会话不再问 Bash'
   return ix
 }
 

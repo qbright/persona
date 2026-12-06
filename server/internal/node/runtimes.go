@@ -127,8 +127,9 @@ type runtimeHello struct {
 		// engine continuing a session not running anywhere, runtimecontrol.go).
 		Resume bool `json:"resume"`
 		// KeepAlways: the runtime keeps no session rule of its own and asks the hub to remember "Always allow for this session" for it
-		// (#3974): its permission cards that offer always get the node's key for the tool. A runtime that keeps its own
-		// rule (opencode's save rule, Paseo's suggestions) does not say it, so its grant is never widened to the tool.
+		// (#3974): its permission cards that offer always get the node's key for the tool. A runtime with a narrower
+		// native rule does not expose this capability for that rule. Paseo uses it only for Codex Bash, whose command
+		// approvals have no native session rule; Claude's Paseo suggestions remain in Paseo.
 		KeepAlways bool `json:"keep_always"`
 		// Seen: session.seen goes to it when the user saw one of its sessions in Persona (#6299), for a runtime that
 		// keeps an unread mark of its own (Paseo's requiresAttention) to clear it there too.

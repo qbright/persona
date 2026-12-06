@@ -30,6 +30,7 @@ func TestClassifyDiscoveredEntry(t *testing.T) {
 		{"zshrc plain claude", proto.Launcher{Name: "claude", Source: "zshrc"}, entryClassCore},
 		{"path plain codex", proto.Launcher{Name: "codex", Agent: "codex", Source: "path"}, entryClassCore},
 		{"zshrc plain codex", proto.Launcher{Name: "codex", Agent: "codex", Source: "zshrc"}, entryClassCore},
+		{"Paseo native codex", proto.Launcher{Name: "codex", Agent: "codex", Source: proto.EnginePaseo}, entryClassCore},
 		{"builtin companion agy", proto.Launcher{Name: "agy", Agent: "agy", Source: "agy", BuiltinCompanion: true}, entryClassCore},
 		{"legacy antigravity agy", proto.Launcher{Name: "agy", Agent: "agy", Source: "antigravity"}, entryClassCore},
 		{"cli fallback agy", proto.Launcher{Name: "agy", Agent: "agy", Source: "zshrc"}, entryClassCore},
@@ -39,7 +40,9 @@ func TestClassifyDiscoveredEntry(t *testing.T) {
 		{"embedded runtime", proto.Launcher{Name: "embedded-rt", Agent: "dsh", Source: "embedded-rt"}, entryClassDiscoveredExternal},
 		{"dsh sub-provider", proto.Launcher{Name: "provider-a", Agent: "dsh", Source: "dsh"}, entryClassDiscoveredExternal},
 		{"pi-web runtime", proto.Launcher{Name: "pi-web", Agent: "pi", Source: "pi-files"}, entryClassDiscoveredExternal},
-		{"paseo runtime", proto.Launcher{Name: "grok", Agent: "grok", Source: "paseo"}, entryClassDiscoveredExternal},
+		{"Paseo grok", proto.Launcher{Name: "grok", Agent: "grok", Source: proto.EnginePaseo}, entryClassDiscoveredExternal},
+		{"Paseo codex name with another agent", proto.Launcher{Name: "codex", Agent: "grok", Source: proto.EnginePaseo}, entryClassDiscoveredExternal},
+		{"Paseo codex with custom base URL", proto.Launcher{Name: "codex", Agent: "codex", Source: proto.EnginePaseo, BaseURL: "https://gw.example.com"}, entryClassDiscoveredExternal},
 		{"opencode runtime", proto.Launcher{Name: "opencode", Agent: "opencode", Source: "opencode"}, entryClassDiscoveredExternal},
 		// Discovered External: non-core CLI probes
 		{"pi cli", proto.Launcher{Name: "pi", Agent: "pi", Source: "zshrc"}, entryClassDiscoveredExternal},
@@ -135,10 +138,13 @@ func TestDiscoveredDefaultShieldingAcrossAllFourHooks(t *testing.T) {
 
 	// 4. healthLaunchersOf
 	hNames, _, hRuntimes := s.healthLaunchersOf(ctx, "box-a", f.zshrc["box-a"], true)
-	for _, core := range []string{"claude", "codex", "agy"} {
+	for _, core := range []string{"claude", "agy"} {
 		if !slices.Contains(hNames, core) {
 			t.Errorf("healthLaunchersOf missing Core %q: names=%v runtimes=%v", core, hNames, hRuntimes)
 		}
+	}
+	if !slices.Contains(hRuntimes, "codex") {
+		t.Errorf("healthLaunchersOf missing Core runtime %q: names=%v runtimes=%v", "codex", hNames, hRuntimes)
 	}
 	for _, ext := range []string{"pi", "work-shell", "dsh", "provider-a", "embedded-rt", "pi-web", "claude-desktop", "codex-app"} {
 		if slices.Contains(hNames, ext) || slices.Contains(hRuntimes, ext) {

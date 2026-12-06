@@ -209,6 +209,9 @@ export function createPaseoBridge(deps = {}, options = {}) {
     version: '',
     launchers: [],
     resume: true,
+    // Codex command approvals have no native session rule in Paseo. The map gives only Codex Bash
+    // an always label, and the node keeps that label as a runtime/session-scoped grant in Persona.
+    keepAlways: true,
     // start() runs permission_mode plan in a verifiably read-only provider or refuses it (holdsReadonly).
     readonly: true,
     backend_workspace_root: true,

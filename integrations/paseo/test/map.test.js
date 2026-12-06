@@ -570,8 +570,10 @@ test('requests as cards: a question, a plan, a permission with what "always" add
     suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'npm test' }], behavior: 'allow', destination: 'localSettings' }] })
   assert.deepEqual([perm.kind, perm.tool_name, perm.tool_input.command, perm.summary, perm.always_label], ['permission', 'Bash', 'npm test', 'npm test', '这个项目不再问：Bash(npm test)'])
   const codex = interactionOf('s2', { id: 'p4', provider: 'codex', name: 'exec', kind: 'tool', title: 'Run a command', detail: { type: 'shell', command: 'make' } })
-  assert.deepEqual([codex.tool_name, codex.tool_input.command, codex.summary, codex.reason, codex.always_label], ['Bash', 'make', 'make', 'Run a command', undefined],
-    'the card says what will run; the generic title is the reason')
+  assert.deepEqual([codex.tool_name, codex.tool_input.command, codex.summary, codex.reason, codex.always_label], ['Bash', 'make', 'make', 'Run a command', '本会话不再问 Bash'],
+    'the card says what will run; Codex Bash can be granted for the session')
+  assert.deepEqual(responseOf(codex, { allow: true, always: true }), { response: { behavior: 'allow' } },
+    'the always choice does not pretend Paseo accepted a native command rule')
   const why = interactionOf('s2', { id: 'p5', provider: 'codex', name: 'exec', kind: 'tool', title: 'Run a command', description: 'build the app', detail: { type: 'shell', command: 'make' } })
   assert.deepEqual([why.summary, why.reason], ['make', 'build the app'])
   const bare = interactionOf('s2', { id: 'p6', provider: 'codex', name: 'mcp_thing', kind: 'tool', title: 'Use the thing', description: 'needs network' })

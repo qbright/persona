@@ -115,6 +115,12 @@ func classifyDiscoveredEntry(l proto.Launcher) entryClass {
 			if (agent == "" || agent == "codex") && (src == "" || src == "builtin" || src == "zshrc" || src == "path") {
 				return entryClassCore
 			}
+			// A runtime engine's native Codex is an official Agent entry too. Keep this narrow: the
+			// runtime cannot redirect it through a custom endpoint, and an alias or another actor
+			// advertised under the name "codex" remains opt-in.
+			if agent == "codex" && proto.RuntimeEngine(src) {
+				return entryClassCore
+			}
 		case "agy":
 			if (agent == "" || agent == "agy") && (src == "" || src == "builtin" || src == "zshrc" || src == "path" || src == proto.HostAgy || src == "antigravity") {
 				return entryClassCore

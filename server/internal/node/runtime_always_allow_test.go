@@ -227,6 +227,73 @@ func TestRuntimeAssistantAlwaysKeysScoping(t *testing.T) {
 	}
 }
 
+func TestPaseoCodexBashUsesSessionAlwaysGrant(t *testing.T) {
+	n, hub := runtimeNode(t)
+	host := dialRuntime(t, n, map[string]any{
+		"runtime": "paseo", "name": "Paseo", "version": "test",
+		"caps": map[string]any{"send": true, "keep_always": true},
+	})
+	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
+		{"session_id": "paseo-codex", "title": "Codex", "agent": "codex", "agent_label": "Codex", "cwd": "/w/codex", "status": proto.StatusIdle},
+		{"session_id": "paseo-grok", "title": "Grok", "agent": "paseo", "agent_label": "Grok", "cwd": "/w/grok", "status": proto.StatusIdle},
+	}})
+	waitFor(t, "Paseo sessions listed", func() bool {
+		m := listed(t, n)
+		_, codex := m["paseo-codex"]
+		_, grok := m["paseo-grok"]
+		return codex && grok
+	})
+
+	allow := true
+	hub.mu.Lock()
+	hub.resolve = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &allow, Always: true} }
+	hub.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ask := func(ix map[string]any) proto.Interaction {
+		t.Helper()
+		var res proto.Resolution
+		if err := host.peer.Call(ctx, "interaction.create", map[string]any{"interaction": ix}, &res); err != nil {
+			t.Fatal(err)
+		}
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return hub.asked[len(hub.asked)-1]
+	}
+
+	codexBash := ask(map[string]any{
+		"kind": "permission", "session_id": "paseo-codex", "tool_name": "Bash", "tool_use_id": "codex-bash",
+		"always_label": "本会话不再问 Bash", "tool_input": map[string]any{"command": "git status"},
+	})
+	if !slices.Equal(codexBash.AlwaysKeys, []string{"runtime:paseo:tool:Bash"}) || codexBash.AlwaysLabel != "本会话不再问 Bash" {
+		t.Fatalf("Codex Bash card keys=%q label=%q, want the Paseo session grant", codexBash.AlwaysKeys, codexBash.AlwaysLabel)
+	}
+
+	grokBash := ask(map[string]any{
+		"kind": "permission", "session_id": "paseo-grok", "tool_name": "Bash", "tool_use_id": "grok-bash",
+		"always_label": "本会话不再问 Bash", "tool_input": map[string]any{"command": "git status"},
+	})
+	if len(grokBash.AlwaysKeys) != 0 || grokBash.AlwaysLabel != "本会话不再问 Bash" {
+		t.Fatalf("Grok Bash card keys=%q label=%q, want Paseo's own behavior", grokBash.AlwaysKeys, grokBash.AlwaysLabel)
+	}
+
+	codexOther := ask(map[string]any{
+		"kind": "permission", "session_id": "paseo-codex", "tool_name": "WebSearch", "tool_use_id": "codex-search",
+		"always_label": "Always allow WebSearch", "tool_input": map[string]any{"query": "docs"},
+	})
+	if len(codexOther.AlwaysKeys) != 0 {
+		t.Fatalf("non-Bash Codex card got AlwaysKeys=%q", codexOther.AlwaysKeys)
+	}
+
+	noOffer := ask(map[string]any{
+		"kind": "permission", "session_id": "paseo-codex", "tool_name": "Bash", "tool_use_id": "codex-no-offer",
+		"tool_input": map[string]any{"command": "go test ./..."},
+	})
+	if len(noOffer.AlwaysKeys) != 0 {
+		t.Fatalf("Bash card without an always offer got AlwaysKeys=%q", noOffer.AlwaysKeys)
+	}
+}
+
 func TestRuntimeAssistantAlwaysKeysSecurityBoundaries(t *testing.T) {
 	oldCtx := larkContextFromCLI
 	larkContextFromCLI = func(context.Context, *Node, proto.AssistantLark, larkCall) larkCardContext {

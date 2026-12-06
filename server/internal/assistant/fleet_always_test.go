@@ -72,6 +72,41 @@ func TestAssistantAlwaysAllowKept(t *testing.T) {
 	}
 }
 
+// Paseo Codex command approvals use the hub's runtime/session key. A different command in this
+// conversation inherits the grant, while another conversation still asks and a different tool never
+// matches it.
+func TestPaseoBashAlwaysGrantScope(t *testing.T) {
+	ft := newFleetTest(t)
+	s := ft.s
+	yes := true
+	const key = "runtime:paseo:tool:Bash"
+
+	first := ask(t, s, alwaysIx("ix_paseo_1", "paseo-conv", key), &proto.Resolution{Allow: &yes, Always: true})
+	if first.Remembered || !first.Always {
+		t.Fatalf("first Paseo Bash answer = %+v, want an explicit always answer", first)
+	}
+	next := ask(t, s, alwaysIx("ix_paseo_2", "paseo-conv", key), nil)
+	if next.Allow == nil || !*next.Allow || !next.Always || !next.Remembered {
+		t.Fatalf("another Bash command in the same conversation was not remembered: %+v", next)
+	}
+	if _, ok := s.alwaysAllowed(context.Background(), alwaysIx("ix_paseo_other_tool", "paseo-conv", "tool:Read(//tmp/**)")); ok {
+		t.Fatal("the Paseo Bash grant matched a different tool")
+	}
+
+	otherDone := make(chan proto.Resolution, 1)
+	go func() {
+		r, _ := s.nodeInteraction(context.Background(), alwaysIx("ix_paseo_other_conversation", "paseo-conv-2", key))
+		otherDone <- r
+	}()
+	ft.waitPending(1)
+	if err := s.resolve("ix_paseo_other_conversation", proto.Resolution{Allow: &yes}); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-otherDone; got.Remembered {
+		t.Fatalf("a new conversation reused the grant: %+v", got)
+	}
+}
+
 // A card of the same conversation waiting when another one is answered with "Always Allow in Session" is answered with it.
 func TestAssistantAlwaysAnswersWaitingCards(t *testing.T) {
 	ft := newFleetTest(t)

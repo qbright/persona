@@ -1359,7 +1359,7 @@ func TestRuntimeAskAlwaysKeys(t *testing.T) {
 }
 
 // A runtime that did not ask the hub to keep its grants gets no key, whatever its card offers: opencode's always is its
-// own save rule and Paseo's its suggestions (Bash(npm test)), narrower than the whole tool (#3974 review).
+// own save rule, and an older Paseo bridge leaves Claude's suggestions (Bash(npm test)) in Paseo (#3974 review).
 func TestRuntimeAskAlwaysKeysOnlyWhenAsked(t *testing.T) {
 	for _, c := range []struct {
 		runtime, label string

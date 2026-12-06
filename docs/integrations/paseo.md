@@ -504,6 +504,7 @@ launcher ran on another account, and a provider added in Persona never applied i
     Claude Code Agents created since #6293 do not ask at all: they are created with these tools preapproved (below); this answer covers the Agents created before, and every other provider's.
   - Everything else → permission card:
     - If Claude Code provides a suggested rule, the card offers "Always allow," stating which rule will be added and where it applies.
+    - Codex command approvals have no native suggestion. Their Bash card offers a Persona session grant instead: later Bash commands in the same conversation skip the card, while another conversation still asks and Codex's other tools are unchanged.
     - Denial includes the reason you entered.
   - Card IDs are derived from Paseo request IDs: after a node restart the next bridge asks with the same ID, and the hub hangs that on the card the phone already shows.
     A card put up again (below) has an ID of its own.

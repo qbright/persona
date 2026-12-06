@@ -794,6 +794,11 @@ func (n *Node) runtimeAlwaysKeys(h *runtimeConn, rt string, ix *proto.Interactio
 		return nil
 	}
 	toolName := strings.TrimSpace(ix.ToolName)
+	// Paseo's Codex command approvals have no native session rule. Only that exact tool gets the
+	// hub grant; Grok, Claude, file and MCP cards keep Paseo's own/native approval behavior.
+	if rt == proto.EnginePaseo && (!strings.EqualFold(strings.TrimSpace(ix.Agent), "codex") || !strings.EqualFold(toolName, "Bash")) {
+		return nil
+	}
 	if h.assistantEnvironment() {
 		if isAsstSession {
 			// Assistant sessions never create native ACP allow_always grants; Persona's scoped AlwaysKeys govern.
