@@ -1,6 +1,6 @@
 ---
 name: persona-views
-description: Use before constructing persona-view cards, live views, named detail pages, forms, dashboards, or free-form HTML views, and proactively when explaining mechanisms, algorithms, architectures, memory or spatial layouts, formulas, interactive parameter calculators, trade-offs, comparisons, choices, or progress (unless visual_answers_density is text_only).
+description: Use before constructing persona-view cards, live views, named detail pages, forms, dashboards, or free-form HTML views, and proactively for mechanisms, algorithms, architectures, memory or spatial layouts, formulas, interactive parameter calculators, trade-offs, qualitative and quantitative comparisons, choices, progress, multi-dimensional metrics, statistical summaries, distributions, breakdowns, or structured data analysis (unless visual_answers_density is text_only).
 ---
 
 # Building Persona views
@@ -14,6 +14,13 @@ Read this guide before constructing a `persona-view` code block or free-form HTM
 - Optional `display_mode`: `"inline"` (default), `"side_panel"` (wide-screen companion pane), or `"fullscreen"`.
 - Card budgets: each `persona-view` block <= 64 KB; at most 3 cards per reply; at most 8 named detail pages (no nested `pages`, max push depth 4); at most 300 components per page. Single-component shorthand must still include `fallback`.
 - Live updating cards: use `view_show` (remember returned `id`), `view_update` (replace in place with updated `ratio`/`detail`/`fallback`, never re-open an answered card), and `view_get` (read `version` and `actions` before resolving conflicts). Only update cards in the current conversation; use `notify_user` for reminders. For recurring dashboards kept in the sidebar, use `page` when available.
+
+## Assigned todo adaptive canvas
+
+- An Agent working on its currently assigned open todo uses **`todo_visual`** with `{view, summary}`; an optional `todo_id` is only an assertion and another todo is refused. This is separate from `view_show`: it writes the todo's persistent adaptive canvas, not a conversation card.
+- The View is **UI v14 declarative only**, <= 32 KiB: no `html`, named `pages`, secret fields, image refs, or row/tile controls. Use `View.model`, `$expr`, `control_bar`, and `Action.set` for local interactivity. The server derives conversation provenance, Agent identity, and current source freshness.
+- Refresh only at meaningful progress, a changed blocker, or a verification result—not every turn. Always replace `summary` with the current plain-text conclusion and next step.
+- When `visual_answers_density` is `text_only`, do not spend turns generating new visuals. Existing generated views are hidden; their mandatory `summary` and the factual timeline remain readable.
 
 ## Aesthetic discipline (v3.5 Borderless Seamless Flat + 90/8/2 Semantic Color)
 
@@ -42,7 +49,7 @@ Apply these four rules consistently to both declarative `persona-view` cards and
 
 ## Module: chart
 
-- Use `metric` (required `label`, `value`) and `stat_grid` (`stats` array of `label`, `value`, optional `detail`, `tone`) for key figures, `table` for structured comparisons, `chart` (`kind`: `line`/`bar`/`area`/`candlestick`/`donut`/`pie`; stacked bars use `kind: "bar"` + `stacked: true`, up to 4 named series) for trends, and `progress` (required `label`, `ratio` in `[0, 1]`, optional `detail`, never `value`) for progress.
+- Use `metric` (required `label`, `value`) for a key figure in a card and `stat_grid` (`stats` array of `label`, `value`, optional `detail`, `tone`) for multiple metrics. Use `table` for precise comparisons or breakdowns and `chart` for trends or distributions (`kind` can be `line`/`bar`/`area`/`candlestick`/`donut`/`pie`, with `kind: "bar"` and `stacked: true` for stacked bars and up to 4 named series). Use `progress` for progress (required `label`, `ratio` in `[0, 1]`, optional `detail`, never `value`). Keep simple one- or two-sentence answers, including single-number Q&A, in plain text.
 - Always name series and provide plain labels/values rather than relying on color alone. Use `markdown` for explanatory prose and `empty`/`loading` for empty or pending states.
 
 ## Module: diagram
