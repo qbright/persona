@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -153,9 +154,13 @@ func TestNewAgentStartFitsTheStartsHost(t *testing.T) {
 func TestPaseoNativeCodexIgnoresShellSignInHealth(t *testing.T) {
 	ctx := context.Background()
 	s, f := hostSetHub(t, proto.EngineOrca)
+	f.sessions["server"] = nil
 	f.hostLaunchers["sbox"] = []proto.Launcher{{
 		Name: "codex", Agent: "codex", Source: proto.EnginePaseo, PromptOptional: true,
 	}}
+	// A real start would have moved to this healthy-looking destination before the fix.
+	f.zshrc["server"] = []proto.Launcher{{Name: "codex", Agent: "codex", Source: "zshrc"}}
+	s.recordHealth(ctx, "server", "codex", healthResult{agent: "codex", ok: true, source: healthSourceCheck})
 	s.recordHealth(ctx, "sbox", "codex", healthResult{
 		agent: "codex", notLoggedIn: true, err: "not logged in", source: healthSourceCheck,
 	})
@@ -179,9 +184,61 @@ func TestPaseoNativeCodexIgnoresShellSignInHealth(t *testing.T) {
 		t.Fatalf("Paseo Codex task start = %+v, %v", taskParams, err)
 	}
 
+	resolved := assistantwire.ResolvedLaunchWire{
+		Machine: "sbox", Runtime: "codex", Channel: proto.NativeChannel("codex"), Host: proto.EnginePaseo, LegacyLauncher: "codex",
+	}
+	task := PlanTask{Machine: "sbox", Cwd: "/home/me/code", Launcher: "codex", Host: proto.EnginePaseo,
+		MachinePolicy: machineFlexible, Resolved: &resolved}
+	if s.healthyPlace(ctx, &task) || task.Machine != "sbox" || task.Reroute != nil {
+		t.Fatalf("Paseo-native Codex task was rerouted from its selected host: %+v", task)
+	}
+
+	if _, err := s.runTool(ctx, "server", "conv1", "agent_start", json.RawMessage(`{
+		"machine":"sbox","cwd":"/home/me/code","launcher":"codex","host":"paseo",
+		"prompt":"Reply with exactly PASEO_CODEX_OK."
+	}`)); err != nil {
+		t.Fatalf("agent_start through Paseo native Codex: %v", err)
+	}
+	f.mu.Lock()
+	var starts []DeviceCall
+	for _, call := range f.calls {
+		if call.Method == DeviceSessionStart {
+			starts = append(starts, call)
+		}
+	}
+	f.mu.Unlock()
+	if len(starts) != 1 || starts[0].Device != "sbox" {
+		t.Fatalf("session.start destinations = %+v, want only sbox", starts)
+	}
+
 	if _, err := s.AgentStartParams(ctx, AgentStartParams{MachineID: "sbox", Lang: "en", Params: map[string]any{
 		"cwd": "/home/me/code", "launcher": "codex", "host": proto.EngineOrca,
 	}}); err == nil {
 		t.Fatal("the unauthenticated shell Codex was allowed in a terminal")
+	}
+}
+
+func TestNativeRuntimeHostCodexIsExact(t *testing.T) {
+	base := assistantwire.ResolvedLaunchWire{
+		Runtime: "codex", Channel: proto.NativeChannel("codex"), Host: proto.EnginePaseo, LegacyLauncher: "codex",
+	}
+	for _, tc := range []struct {
+		name     string
+		resolved assistantwire.ResolvedLaunchWire
+		launcher string
+		agent    string
+		want     bool
+	}{
+		{name: "Paseo native Codex", resolved: base, launcher: "codex", agent: "codex", want: true},
+		{name: "Paseo Grok", resolved: assistantwire.ResolvedLaunchWire{Runtime: "grok", Channel: proto.NativeChannel("grok"), Host: proto.EnginePaseo, LegacyLauncher: "grok"}, launcher: "grok", agent: "grok"},
+		{name: "name and agent mismatch", resolved: base, launcher: "codex", agent: "grok"},
+		{name: "custom endpoint", resolved: assistantwire.ResolvedLaunchWire{Runtime: "codex", Channel: "gateway", Host: proto.EnginePaseo, LegacyLauncher: "codex"}, launcher: "codex", agent: "codex"},
+		{name: "terminal host", resolved: assistantwire.ResolvedLaunchWire{Runtime: "codex", Channel: proto.NativeChannel("codex"), Host: proto.EngineOrca, LegacyLauncher: "codex"}, launcher: "codex", agent: "codex"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nativeRuntimeHostCodex(tc.resolved, tc.launcher, tc.agent); got != tc.want {
+				t.Fatalf("nativeRuntimeHostCodex() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

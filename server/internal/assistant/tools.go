@@ -1131,7 +1131,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		picked := gated
 		launcher := s.startLauncher(ctx, picked)
 		alt, note, moved := am, "", false
-		if a.Pool == "" { // a pool chose the computer among its own: the detour chooses among every computer
+		if a.Pool == "" && !nativeRuntimeHostCodex(resolved, gated, fit.agent) { // a pool chose the computer among its own: the detour chooses among every computer
 			alt, note, moved = s.healthDetour(ctx, am, launcher)
 		}
 		decision.Reason = note

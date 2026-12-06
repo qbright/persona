@@ -375,6 +375,17 @@ func clearHostRuntimeNativeSignInHealth(d *execDecl, machine, host string, list 
 	}
 }
 
+// nativeRuntimeHostCodex is an exact provider supplied by the runtime host selected for this start.
+// The shell CLI's sign-in record belongs to a different execution path even when both are named
+// "codex"; healthDetour must not use that record to move a runtime-native start to another machine.
+func nativeRuntimeHostCodex(r assistantwire.ResolvedLaunchWire, launcher, agent string) bool {
+	runtime := strings.TrimSpace(r.Runtime)
+	host := compat.Source(strings.TrimSpace(r.Host))
+	return runtime == "codex" && proto.RuntimeEngine(host) &&
+		strings.TrimSpace(launcher) == runtime && strings.TrimSpace(agent) == runtime &&
+		strings.TrimSpace(r.Channel) == proto.NativeChannel(runtime)
+}
+
 func hasCompanionInList(list []proto.Launcher) bool {
 	return slices.ContainsFunc(list, func(l proto.Launcher) bool {
 		return compat.Source(l.Source) == proto.HostAgy && l.Agent == "agy"

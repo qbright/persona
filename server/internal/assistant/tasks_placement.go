@@ -110,7 +110,7 @@ func (s *Service) healthyPlace(ctx context.Context, t *PlanTask) bool {
 			note = s.quotaMachineDetourNote(ctx, m, alt, t.tierChoice)
 			t.Dispatch.QuotaNote = note
 		}
-	} else {
+	} else if t.Resolved == nil || !nativeRuntimeHostCodex(*t.Resolved, t.Launcher, t.Resolved.Runtime) {
 		alt, note, moved = s.healthDetour(ctx, m, launcher, suitable)
 	}
 	t.noteWhy(note)
