@@ -196,6 +196,11 @@ func (c *Coordinator) Run(ctx context.Context, update sessionhost.UpdateID) (ses
 	err = c.spawner.Spawn(sctx, snap)
 	cancel()
 	if err != nil {
+		if replacement, ok := c.spawner.(interface{ SpawnAbandoned() bool }); ok && replacement.SpawnAbandoned() {
+			// Another node took over in this same process. The old state machine is being retired, so taking the
+			// sessions back here would steal them from the node that has just adopted the generation.
+			return report, nil, err
+		}
 		return c.rollback(ctx, report, snap, sessionhost.StageSpawn, fmt.Errorf("spawn: %w", err))
 	}
 

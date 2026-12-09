@@ -567,6 +567,10 @@ func (h *runnerHooks) Spawn(ctx context.Context, _ sessionhost.Snapshot) error {
 	return ctx.Err()
 }
 
+// SpawnAbandoned says this handover process was replaced by another node in the same address space (tests and the
+// resident attach path), so its old state machine must not take the handed-off sessions back from the new node.
+func (h *runnerHooks) SpawnAbandoned() bool { return h.replaced.Load() }
+
 func (h *runnerHooks) Rollback(_ context.Context, snap sessionhost.Snapshot, report sessionhost.Report) error {
 	if h.replaced.Load() {
 		return nil
@@ -1003,7 +1007,6 @@ func AdoptOrReclaimRunners(ctx context.Context, version string, logf func(string
 func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf func(string, ...any)) {
 	ctx, cancel := context.WithTimeout(ctx, reclaimRunnersWait)
 	defer cancel()
-	stopRunnerExit()
 	runnerHandover.Lock()
 	runnerHandover.dataDir = dataDir
 	runnerHandover.armed, runnerHandover.armedID, runnerHandover.frozen = false, "", false
@@ -1061,6 +1064,11 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	runnerHandover.Unlock()
 	if pending != nil {
 		logf("runner handover: generation %d, %d conversation(s) to take over", pending.snap.Generation, len(keep))
+	} else {
+		// No new node in this process needs the runners, so retire a previous same-process exit state now. When a
+		// generation is pending, leave it until installRunnerAdoptions has attached the new node; cancelling it first
+		// would give an obsolete state machine a chance to interfere with the takeover.
+		stopRunnerExit()
 	}
 }
 
@@ -1251,6 +1259,7 @@ func (n *Node) installRunnerAdoptions() {
 	runnerHandover.adopting = false
 	runnerHandover.report = &report
 	runnerHandover.Unlock()
+	stopRunnerExit()
 }
 
 // salvageRunnerHandover finishes a take back that failed: it is final, so the sessions it could not account for are

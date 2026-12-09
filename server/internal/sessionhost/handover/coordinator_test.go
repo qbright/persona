@@ -484,6 +484,28 @@ func TestAFreezeThatDoesNotTakeIsRefused(t *testing.T) {
 	}
 }
 
+// A process replacement cancels the old exit state machine. It must leave the detached sessions for the node that
+// takes over instead of rolling them back into the process that is being retired.
+func TestAnAbandonedSpawnDoesNotRollBack(t *testing.T) {
+	r := newRig(t)
+	r.spawner.abandoned = true
+	r.spawner.spawn = func(context.Context, sessionhost.Snapshot) error { return context.Canceled }
+
+	report, attached, err := r.c.Run(context.Background(), "update-1")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run error = %v, want context.Canceled", err)
+	}
+	if attached != nil || report.Generation != 1 || report.Before == 0 {
+		t.Fatalf("Run report = %+v, attached=%v; want the detached generation left for takeover", report, attached)
+	}
+	if spawned, rolledBack := r.spawner.counts(); spawned != 1 || rolledBack != 0 {
+		t.Fatalf("spawned=%d rolledBack=%d, want 1 and 0", spawned, rolledBack)
+	}
+	if got := committed(t, r.store); got != 0 {
+		t.Fatalf("committed generation = %d, want 0", got)
+	}
+}
+
 func TestQueuedInputsReachTheChildOnceAcrossARollback(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()

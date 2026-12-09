@@ -235,6 +235,7 @@ type fakeSpawner struct {
 	snaps     []sessionhost.Snapshot
 	spawn     func(ctx context.Context, snap sessionhost.Snapshot) error
 	rollback  func(ctx context.Context, snap sessionhost.Snapshot) error
+	abandoned bool
 }
 
 func (f *fakeSpawner) Spawn(ctx context.Context, snap sessionhost.Snapshot) error {
@@ -259,6 +260,8 @@ func (f *fakeSpawner) Rollback(ctx context.Context, snap sessionhost.Snapshot, r
 	}
 	return nil
 }
+
+func (f *fakeSpawner) SpawnAbandoned() bool { return f.abandoned }
 
 func (f *fakeSpawner) counts() (spawned, rolledBack int) {
 	f.mu.Lock()

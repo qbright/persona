@@ -47,6 +47,16 @@ func resetRunnerHandover(t *testing.T) {
 func residentFixture(t *testing.T, dataDir, version string) *cliFixture {
 	t.Helper()
 	f := cliTestBash(t)
+	// cliTestBash creates and selects a fresh fake Claude HOME for each node fixture. A restart of the same resident
+	// process keeps HOME and its runner mirror; preserve the first fixture's short private HOME for every later image
+	// in this test so adoption and cleanup resolve the same socket root.
+	if home := os.Getenv("PERSONA_TEST_RESIDENT_HOME"); home != "" {
+		t.Setenv("HOME", home)
+		t.Setenv("ZDOTDIR", home)
+		t.Setenv("PATH", filepath.Join(home, "bin")+":/usr/bin:/bin")
+	} else {
+		t.Setenv("PERSONA_TEST_RESIDENT_HOME", os.Getenv("HOME"))
+	}
 	f.n.dir = dataDir
 	f.n.keeper = newAssistantKeeper()
 	f.n.Version = version
@@ -577,6 +587,9 @@ func TestRunnerHandoverNodeProcessA(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "a.done"), []byte(id), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "a.home"), []byte(os.Getenv("HOME")), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	os.Exit(0)
 }
 
@@ -607,6 +620,11 @@ func TestRunnerHandoverAcrossRealNodeProcesses(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(dir, "a.done")); string(got) != id {
 		t.Fatalf("node A did not finish its hot exit:\n%s", out)
 	}
+	home, err := os.ReadFile(filepath.Join(dir, "a.home"))
+	if err != nil {
+		t.Fatalf("node A home: %v", err)
+	}
+	t.Setenv("PERSONA_TEST_RESIDENT_HOME", string(home))
 	var rec runnerRecord
 	b, err := os.ReadFile(runnerRecordPath(dir, id))
 	if err == nil {

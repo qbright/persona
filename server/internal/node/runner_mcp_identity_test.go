@@ -41,9 +41,9 @@ func legacyStartMarkForMCPTest(t *testing.T, canonical string) string {
 	}
 }
 
-func rewriteRunnerChildStartTime(t *testing.T, dir, conv, childStart string) {
+func rewriteRunnerChildStartTime(t *testing.T, meta runnerproto.Metadata, childStart string) {
 	t.Helper()
-	path := filepath.Join(dir, "run", "runners", conv+".json")
+	path := filepath.Join(filepath.Dir(meta.Socket), meta.Conv+".json")
 	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -257,10 +257,13 @@ func TestAdoptedRunnerLegacyAndInvalidChildStartTime(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if err := os.MkdirAll(filepath.Dir(runnerRecordPath(dir, id)), 0o700); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.WriteFile(runnerRecordPath(dir, id), recBytes, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			rewriteRunnerChildStartTime(t, dir, id, tc.childStartTime)
+			rewriteRunnerChildStartTime(t, meta, tc.childStartTime)
 
 			bf := residentFixture(t, dir, "v2")
 			adoptOrReclaimRunnersIn(ctx, dir, "v2", func(string, ...any) {})
@@ -303,10 +306,13 @@ func TestAdoptedRunnerLegacyAndInvalidChildStartTime(t *testing.T) {
 
 	// Re-adopt once with valid metadata to tear down the real runner cleanly.
 	if lastQ == nil {
+		if err := os.MkdirAll(filepath.Dir(runnerRecordPath(dir, id)), 0o700); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(runnerRecordPath(dir, id), recBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		rewriteRunnerChildStartTime(t, dir, id, wantStart)
+		rewriteRunnerChildStartTime(t, meta, wantStart)
 		cf := residentFixture(t, dir, "v2")
 		adoptOrReclaimRunnersIn(ctx, dir, "v2", func(string, ...any) {})
 		cf.n.installRunnerAdoptions()
