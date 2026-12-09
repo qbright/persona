@@ -349,15 +349,16 @@ func TestLarkDownloadTargetHardening(t *testing.T) {
 		downloadSharedTempRoots = []string{"/private/var/tmp", "/private/tmp", "/var/tmp"}
 		t.Cleanup(func() { downloadSharedTempRoots = origRoots })
 		t.Setenv("TMPDIR", linkTmp+string(os.PathSeparator))
+		roots := downloadTempRootsFor(nil, linkTmp)
 
-		if got := sharedTempRootOf(filepath.Join(linkTmp, "sub", "out.png")); got != linkTmp {
+		if got := sharedTempRootOfWith(filepath.Join(linkTmp, "sub", "out.png"), roots); got != linkTmp {
 			t.Fatalf("sharedTempRootOf(linkTmp/sub/out.png) = %q, want %q", got, linkTmp)
 		}
 		wantReal := realPath(realTmp)
-		if got := sharedTempRootOf(filepath.Join(wantReal, "sub", "out.png")); got != wantReal {
+		if got := sharedTempRootOfWith(filepath.Join(wantReal, "sub", "out.png"), roots); got != wantReal {
 			t.Fatalf("sharedTempRootOf(realTmp/sub/out.png) = %q, want %q", got, wantReal)
 		}
-		if got := sharedTempRootOf(filepath.Join(linkTmp+"2", "out.png")); got != "" {
+		if got := sharedTempRootOfWith(filepath.Join(linkTmp+"2", "out.png"), roots); got != "" {
 			t.Fatalf("sharedTempRootOf(sibling prefix) = %q, want empty", got)
 		}
 
@@ -414,16 +415,17 @@ func TestLarkDownloadTargetHardening(t *testing.T) {
 		}
 		t.Setenv("TMPDIR", otherTmp)
 
-		if safeDownloadFilesystemTarget(filepath.Join(publicDir, "out.png")) {
+		roots := downloadTempRootsFor(nil, otherTmp)
+		if safeDownloadFilesystemTargetWith(filepath.Join(publicDir, "out.png"), os.Geteuid(), fileInfoSys, roots) {
 			t.Fatal("direct output inside non-sticky 0777 dir outside temp roots must be rejected")
 		}
-		if safeDownloadFilesystemTarget(filepath.Join(nestedDir, "out.png")) {
+		if safeDownloadFilesystemTargetWith(filepath.Join(nestedDir, "out.png"), os.Geteuid(), fileInfoSys, roots) {
 			t.Fatal("nested output under non-sticky 0777 ancestor outside temp roots must be rejected")
 		}
-		if !safeDownloadFilesystemTarget(filepath.Join(work, "out.png")) {
+		if !safeDownloadFilesystemTargetWith(filepath.Join(work, "out.png"), os.Geteuid(), fileInfoSys, roots) {
 			t.Fatal("private 0700 dir under home should be allowed")
 		}
-		if !safeDownloadFilesystemTarget(filepath.Join(stickyDir, "out.png")) {
+		if !safeDownloadFilesystemTargetWith(filepath.Join(stickyDir, "out.png"), os.Geteuid(), fileInfoSys, roots) {
 			t.Fatal("sticky 01777 dir outside temp roots should be allowed")
 		}
 	})
@@ -483,6 +485,7 @@ func TestLarkDownloadTargetHardening(t *testing.T) {
 		t.Setenv("TMPDIR", fakeTmp)
 
 		opts := larkDownloadOpts{relaxedPath: true, cwd: work, home: home}
+		roots := downloadTempRootsFor(nil, fakeTmp)
 		for _, tc := range []struct {
 			name string
 			out  string
@@ -497,7 +500,7 @@ func TestLarkDownloadTargetHardening(t *testing.T) {
 			{"symlink to private temp dir", filepath.Join(dropPrivTmp, "out.png"), true},
 			{"symlink to safe work dir", filepath.Join(dropWork, "out.png"), true},
 		} {
-			if got := safeRelaxedLarkDownloadOutput(tc.out, opts); got != tc.want {
+			if got := safeRelaxedLarkDownloadOutputWithTempRoots(tc.out, opts, roots); got != tc.want {
 				t.Errorf("%s (%s): got %v, want %v", tc.name, tc.out, got, tc.want)
 			}
 		}
@@ -570,7 +573,7 @@ func TestLarkDownloadTargetHardening(t *testing.T) {
 		}
 
 		uid := os.Geteuid()
-		roots := downloadTempRootsFor([]string{"/private/var/tmp", "/private/tmp", "/var/tmp"}, fakeTmp)
+		roots := downloadTempRootsFor(nil, fakeTmp)
 		samePath := func(a, b string) bool {
 			ca, cb := filepath.Clean(a), filepath.Clean(b)
 			return ca == cb || realPath(ca) == realPath(cb)

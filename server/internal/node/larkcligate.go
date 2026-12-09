@@ -367,6 +367,10 @@ func larkCLISafeDownloadWithOpts(flags []string, opts larkDownloadOpts) (safe, l
 }
 
 func safeRelaxedLarkDownloadOutput(val string, opts larkDownloadOpts) bool {
+	return safeRelaxedLarkDownloadOutputWithTempRoots(val, opts, downloadTempRoots())
+}
+
+func safeRelaxedLarkDownloadOutputWithTempRoots(val string, opts larkDownloadOpts, tempRoots []string) bool {
 	if opts.remote {
 		return false
 	}
@@ -417,7 +421,7 @@ func safeRelaxedLarkDownloadOutput(val string, opts larkDownloadOpts) bool {
 		return false
 	}
 	for _, cand := range candidates {
-		if !safeDownloadFilesystemTarget(cand) {
+		if !safeDownloadFilesystemTargetWith(cand, os.Geteuid(), fileInfoSys, tempRoots) {
 			return false
 		}
 	}
@@ -526,6 +530,7 @@ func sharedTempRootOf(clean string) string {
 
 func sharedTempRootOfWith(clean string, roots []string) string {
 	slash := filepath.ToSlash(filepath.Clean(clean))
+	match := ""
 	for _, root := range roots {
 		if len(slash) < len(root) {
 			continue
@@ -534,10 +539,12 @@ func sharedTempRootOfWith(clean string, roots []string) string {
 			continue
 		}
 		if len(slash) == len(root) || slash[len(root)] == '/' {
-			return filepath.FromSlash(slash[:len(root)])
+			if len(root) > len(match) {
+				match = slash[:len(root)]
+			}
 		}
 	}
-	return ""
+	return filepath.FromSlash(match)
 }
 
 func isNonStickyWorldWritable(info os.FileInfo) bool {

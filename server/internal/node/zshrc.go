@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/shellcmd"
@@ -42,7 +43,15 @@ func (n *Node) zshrcPath() string {
 func (n *Node) aliasFiles(shell string) []aliasFile {
 	zsh := aliasFile{"~/.zshrc", n.zshrcPath()}
 	bash := []aliasFile{{"~/.bashrc", filepath.Join(n.home, ".bashrc")}, {"~/.bash_aliases", filepath.Join(n.home, ".bash_aliases")}}
-	if profile := bashRCFile(shellFlag("bash")); profile == "~/.bash_profile" {
+	hasLogin := func() bool {
+		for _, name := range []string{".bash_profile", ".bash_login", ".profile"} {
+			if _, err := os.Stat(filepath.Join(n.home, name)); !errors.Is(err, fs.ErrNotExist) {
+				return true
+			}
+		}
+		return false
+	}
+	if profile := bashRCFile(shellFlagFor(runtime.GOOS, "bash", hasLogin)); profile == "~/.bash_profile" {
 		bash = append([]aliasFile{{profile, filepath.Join(n.home, ".bash_profile")}}, bash...)
 	}
 	if shell == "zsh" {

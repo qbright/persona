@@ -20,6 +20,9 @@ func codexStartShellProgram() string { return loginShellProgram() }
 // shellFlag is the command mode for a PowerShell script. Profiles remain enabled.
 func shellFlag(string) string { return "-Command" }
 
+// shellFlagFor keeps zshrc's testable login-file decision available on Windows; PowerShell has no login-file flag.
+func shellFlagFor(_, shell string, _ func() bool) string { return shellFlag(shell) }
+
 // windowsPowerShell is osproc.PersonaPowerShell: PERSONA_PWSH, then Herdr's configured PowerShell, so service and
 // interactive launches (and modules' commands) use the same installation.
 func windowsPowerShell() (string, error) {

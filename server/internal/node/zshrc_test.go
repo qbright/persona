@@ -118,7 +118,7 @@ func TestShellAliasesUnreadableFiles(t *testing.T) {
 		}{"bash", ".bash_profile", "~/.bash_profile could not be read", nil}, struct {
 			shell, unreadable, err string
 			want                   []string
-		}{"bash", ".bashrc", "", []string{"acc", "zcc"}})
+		}{"bash", ".bashrc", "~/.bashrc could not be read", nil})
 	} else {
 		cases = append(cases, struct {
 			shell, unreadable, err string
