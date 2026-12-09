@@ -188,10 +188,12 @@ menu_app() {
     echo "PersonaLink: otool and install_name_tool are required to embed Sparkle.framework" >&2
     exit 1
   fi
-  if ! otool -l "$APP/Contents/MacOS/PersonaLink" | grep -q '@executable_path/../Frameworks'; then
+  # grep -q can exit before otool finishes, and pipefail then treats otool's SIGPIPE as failure.
+  # Consume the complete otool output so the rpath check reports only the actual lookup result.
+  if ! otool -l "$APP/Contents/MacOS/PersonaLink" | grep -F '@executable_path/../Frameworks' >/dev/null; then
     install_name_tool -add_rpath '@executable_path/../Frameworks' "$APP/Contents/MacOS/PersonaLink"
   fi
-  if ! otool -l "$APP/Contents/MacOS/PersonaLink" | grep -q '@executable_path/../Frameworks'; then
+  if ! otool -l "$APP/Contents/MacOS/PersonaLink" | grep -F '@executable_path/../Frameworks' >/dev/null; then
     echo "PersonaLink: failed to configure @executable_path/../Frameworks rpath" >&2
     exit 1
   fi
