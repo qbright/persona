@@ -504,6 +504,9 @@ func TestWorktreeTargetCacheCargoOfflineE2E(t *testing.T) {
 	if err != nil {
 		t.Skipf("cargo not installed in PATH: %v", err)
 	}
+	if out, err := exec.Command(cargoBin, "--version").CombinedOutput(); err != nil {
+		t.Skipf("cargo is not usable: %v\n%s", err, out)
+	}
 	runCargo := func(wtDir string, args ...string) []byte {
 		t.Helper()
 		cmd := exec.Command(cargoBin, args...)

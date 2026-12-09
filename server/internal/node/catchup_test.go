@@ -146,7 +146,10 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	// last-registered first. Called here, before the stop registered below, that removal runs after every conversation
 	// has stopped, whatever directory a test hands its conversations later.
 	_ = t.TempDir()
-	home := shortTempDir(t)
+	home, err := filepath.EvalSymlinks(shortTempDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{}, procs: map[string]*assistantProc{},
 		agents: map[string]host.Agent{}, watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into

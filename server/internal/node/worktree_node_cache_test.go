@@ -174,6 +174,14 @@ func TestWorktreeNodeCacheExt4HardlinkRoSymlinkSafetyAndRollback(t *testing.T) {
 			UpdatedAt: time.Now().UTC().Add(time.Duration(i-10) * time.Minute),
 		})
 	}
+	// Keep the cache under test newer than the deliberately stale entries: otherwise this test's pruning setup can
+	// evict the exact warm cache that the rollback assertion below verifies.
+	if err := writeTargetCacheMeta(filepath.Join(cacheRoot, cacheKey, targetCacheMetaFile), targetCacheMeta{
+		Mode:      targetCacheModeExt4,
+		UpdatedAt: time.Now().UTC().Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	pruneWarmCachesByPrefix(cacheRoot, nodeCachePrefix, maxWarmTargetCaches)
 	ents, _ := os.ReadDir(cacheRoot)
 	nodeCount := 0

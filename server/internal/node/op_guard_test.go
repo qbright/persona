@@ -304,6 +304,16 @@ func TestCliCallAllowsVerifiedAgentOnePasswordMetadataAndRejectsUnverified(t *te
 		t.Skip("no local peer process lookup")
 	}
 	n, hub := runtimeNode(t)
+	// This test simulates a session in the current process. macOS cannot expose environment changes made after the
+	// process starts, so make the cached local-session lookup authoritative rather than disabling it for a node scope.
+	n.sessionScope = nil
+	// The test itself may run under Codex, whose ambient thread binding would take precedence over the synthetic Claude
+	// session this test installs. The kernel environment cannot be changed after this process starts, so isolate the
+	// process-environment seam as well as the ordinary environment.
+	oldPaneEnv := paneEnvOfPID
+	paneEnvOfPID = func(int) map[string]string { return nil }
+	t.Cleanup(func() { paneEnvOfPID = oldPaneEnv })
+	t.Setenv("CODEX_THREAD_ID", "")
 	var seen []map[string]any
 	hub.mu.Lock()
 	hub.answer = func(method string, raw json.RawMessage) (any, error, bool) {
@@ -354,8 +364,26 @@ func TestCliCallAllowsVerifiedAgentOnePasswordMetadataAndRejectsUnverified(t *te
 	claudeDir := t.TempDir()
 	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
 	const agentSession = "44444444-4444-4444-8444-444444444444"
-	writeFile(t, filepath.Join(claudeDir, "sessions", strconv.Itoa(os.Getpid())+".json"), `{"sessionId":"`+agentSession+`"}`)
-
+	sessionBody, err := json.Marshal(map[string]any{
+		"pid": os.Getpid(), "sessionId": agentSession, "cwd": claudeDir, "procStart": ownProcStart(),
+		"kind": "interactive", "entrypoint": "cli", "status": "idle", "startedAt": time.Now().UnixMilli(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(claudeDir, "sessions", strconv.Itoa(os.Getpid())+".json"), string(sessionBody))
+	if n.cdirs != nil {
+		n.cdirs.mu.Lock()
+		n.cdirs.byPID[os.Getpid()] = claudeDir
+		n.cdirs.mu.Unlock()
+	}
+	if got := n.procConfigDirOf(os.Getpid()); got != claudeDir {
+		t.Fatalf("test process config dir = %q, want %q", got, claudeDir)
+	}
+	wantSessionFile := filepath.Join(claudeDir, "sessions", strconv.Itoa(os.Getpid())+".json")
+	if got := n.claudeSessionFile(os.Getpid()); got != wantSessionFile {
+		t.Fatalf("test process session file = %q, want %q", got, wantSessionFile)
+	}
 	for _, tool := range onePasswordReadTools {
 		res := n.cliCall(context.Background(), serverConn, sockRequest{Name: tool, Args: json.RawMessage(`{}`)})
 		if res.IsError {

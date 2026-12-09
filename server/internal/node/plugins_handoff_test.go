@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -90,6 +91,13 @@ func TestPluginIMessageHandoff(t *testing.T) {
 	if !slices.Contains(info.BuiltinPrograms, imessagewire.ID) {
 		t.Fatalf("imessage missing from builtin_programs: %v", info.BuiltinPrograms)
 	}
+	builtinBeforePackage, err := handoffCall(t, n, "connector.list", nil)
+	if err != nil {
+		t.Fatalf("built-in before the package start: %v", err)
+	}
+	if runtime.GOOS != "darwin" && string(builtinBeforePackage) != `{"connectors":[]}` {
+		t.Fatalf("built-in before the package start on %s: %s", runtime.GOOS, builtinBeforePackage)
+	}
 	res, err := pluginCall(t, n, "node.info", map[string]any{})
 	if err != nil {
 		t.Fatal(err)
@@ -154,8 +162,8 @@ func TestPluginIMessageHandoff(t *testing.T) {
 		t.Fatalf("legacy connector.older error: %T %v", err, err)
 	}
 
-	// (d1) plugin.node.sync without the package stops it; the built-in answers again. On this Linux test build the
-	// built-in reader (when linked) reports no Mac connectors, exactly like a build without the module.
+	// (d1) plugin.node.sync without the package stops it; the built-in answers again. The fake package and this test
+	// run on every host, where a built-in reader may report launchd-managed status rather than the module-less empty list.
 	if _, err := pluginCall(t, n, "plugin.node.sync", proto.PluginNodeSync{Programs: []proto.PluginNodeProgram{}, Installed: []string{}}); err != nil {
 		t.Fatal(err)
 	}
@@ -163,19 +171,19 @@ func TestPluginIMessageHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("built-in after sync: %v", err)
 	}
-	if strings.Contains(string(raw), `"via":"launchd"`) {
+	if strings.Contains(string(raw), `"id":"imessage","status":"ok"`) {
 		t.Fatalf("the package still answers after sync: %s", raw)
 	}
-	if string(raw) != `{"connectors":[]}` {
-		t.Fatalf("built-in answer after sync: %s", raw)
+	if string(raw) != string(builtinBeforePackage) {
+		t.Fatalf("built-in answer after sync: %s, want %s", raw, builtinBeforePackage)
 	}
 	legacyRes, err = pluginCall(t, n, "connector.list", map[string]any{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	legacyRaw, _ = json.Marshal(legacyRes)
-	if string(legacyRaw) != `{"connectors":[]}` {
-		t.Fatalf("legacy built-in answer after sync: %s", legacyRaw)
+	if string(legacyRaw) != string(builtinBeforePackage) {
+		t.Fatalf("legacy built-in answer after sync: %s, want %s", legacyRaw, builtinBeforePackage)
 	}
 
 	// The hub sends the package again and starts it; lease expiry then hands back to the built-in as well. The
@@ -203,8 +211,8 @@ func TestPluginIMessageHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("built-in after lease expiry: %v", err)
 	}
-	if string(raw) != `{"connectors":[]}` {
-		t.Fatalf("built-in answer after lease expiry: %s", raw)
+	if string(raw) != string(builtinBeforePackage) {
+		t.Fatalf("built-in answer after lease expiry: %s, want %s", raw, builtinBeforePackage)
 	}
 }
 
