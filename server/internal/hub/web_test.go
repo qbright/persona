@@ -493,6 +493,64 @@ func TestWebAppServesStoredBrotliCopies(t *testing.T) {
 	}
 }
 
+// A full staged deploy can copy the embedded layout, where compressible assets are stored only as name.gz. The data
+// dir must serve those plain asset URLs without exposing the compressed bytes as an unencoded JavaScript or stylesheet.
+func TestWebAppServesCompressedOnlyDataDir(t *testing.T) {
+	js := strings.Repeat("export const answer = 42; // a hashed chunk\n", 100)
+	licenses := strings.Repeat("MIT License, Copyright (c) the authors\n", 100)
+	br := []byte("\x1b\x00brotli copy of App-1.js")
+	dir := t.TempDir()
+	write := func(name string, data []byte) {
+		t.Helper()
+		p := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("index.html", []byte("<html>app</html>"))
+	write("assets/App-1.js", []byte(js))
+	write("third-party-licenses.txt", []byte(licenses))
+	if _, err := webasset.Precompress(dir); err != nil {
+		t.Fatal(err)
+	}
+	write("assets/App-1.js.br", br)
+
+	h := gzipResponses(t.Logf, webFrom(dir, nil))
+	request := func(path, accept string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		if accept != "" {
+			r.Header.Set("Accept-Encoding", accept)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := request("/assets/App-1.js", "gzip"); w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != "gzip" ||
+		gunzip(t, w.Body.Bytes()) != js || !strings.Contains(w.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("gzip asset: %d %v", w.Code, w.Header())
+	}
+	if w := request("/assets/App-1.js", ""); w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != "" || w.Body.String() != js {
+		t.Fatalf("identity asset: %d %v", w.Code, w.Header())
+	}
+	if w := request("/third-party-licenses.txt", ""); w.Code != http.StatusOK || w.Body.String() != licenses {
+		t.Fatalf("identity licenses: %d %v", w.Code, w.Header())
+	}
+	if w := request("/assets/App-1.js", "br"); w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != "br" || !bytes.Equal(w.Body.Bytes(), br) {
+		t.Fatalf("brotli asset: %d %v", w.Code, w.Header())
+	}
+	for _, path := range []string{"/assets/App-1.js.gz", "/assets/App-1.js.br"} {
+		if w := request(path, "gzip"); w.Code != http.StatusNotFound {
+			t.Errorf("stored form %s: %d", path, w.Code)
+		}
+	}
+	if w := request("/third-party-licenses.txt.gz", "gzip"); w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/html; charset=utf-8" {
+		t.Fatalf("licenses stored form should be a client route: %d %v", w.Code, w.Header())
+	}
+}
+
 // The built-in copy's root files keep their names across builds and have no modification time: no-cache with an ETag
 // of their content, so a repeat load (the service worker's network-first icons, the shell) is a 304, not the file
 // again. index.html's covers the sub-path's <base>, and is weak when it goes gzipped. Hashed assets stay a year; the

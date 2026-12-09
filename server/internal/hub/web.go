@@ -34,11 +34,11 @@ var webDist embed.FS
 // into personad serves (published builds), and without either every non-API path is a 404, as before. Paths without a
 // file fall back to index.html (client-side routes).
 //
-// The built-in copy's precompressed files (docs/web/web.md "Precompressed assets") go out as they are stored to a
-// client that takes gzip, and decompressed to any other request, with the headers and bytes a plain file would
-// have. A first-screen asset the web build also wrote as name.br (webasset.BrotliSuffix) goes out as that copy to a
-// client that takes br (serveBrotli). The data dir's files are plain and gzipResponses compresses them as it sends
-// them, as before; its .br copies are not sent.
+// Precompressed files (docs/web/web.md "Precompressed assets") go out as they are stored to a client that takes gzip,
+// and decompressed to any other request, with the headers and bytes a plain file would have. A first-screen asset the
+// web build also wrote as name.br (webasset.BrotliSuffix) goes out as that copy to a client that takes br
+// (serveBrotli). A data dir with both forms prefers the plain file; compressed-only files remain valid when a staged
+// deploy copied the embedded layout rather than web/dist's unpacked layout.
 //
 // Hashed assets are kept for a year. Everything else at the root (index.html, sw.js, the manifest, the icons) keeps its
 // name across builds, so it is no-cache: checked again on every load, and a 304 while it has not changed. The data
@@ -76,7 +76,7 @@ func webFromWithIdentity(dir string, embedded fs.FS, identity func(*http.Request
 		// unless it is older than the copy built into personad: a web-only deploy left behind by an update that brought
 		// a newer web client inside the binary would otherwise keep serving the old one for good (#11794).
 		var site fs.FS
-		builtIn := false // site is the copy built into personad, whose assets may be stored gzipped
+		builtIn := false // site is the copy built into personad
 		if st, err := os.Stat(filepath.Join(dir, "index.html")); err == nil && !st.IsDir() && !(hasEmbedded && embeddedAt.After(disk.at(dir, st))) {
 			site = os.DirFS(dir)
 		} else if hasEmbedded {
@@ -91,15 +91,16 @@ func webFromWithIdentity(dir string, embedded fs.FS, identity func(*http.Request
 		asset, hidden := strings.HasPrefix(name, "assets/"), strings.HasPrefix(path.Base(name), ".")
 		extensionZip := name == "browser-extension.zip"
 		kept := asset || name == webasset.Licenses // a file the build may keep gzipped (webasset.Precompressible)
-		// In the built-in copy an asset's .gz is how another asset is stored, never a file of its own (Vite makes none);
-		// so is the licenses' .gz, which falls back to index.html like any other path without a file. An asset's .br is
-		// the build's brotli copy of another asset in either copy, never a file of its own either.
-		storedForm := builtIn && (asset && strings.HasSuffix(name, webasset.Suffix) || name == webasset.Licenses+webasset.Suffix) ||
-			asset && strings.HasSuffix(name, webasset.BrotliSuffix)
+		// A compressible asset's .gz stores another asset, never a file of its own (Vite makes none); so does the
+		// licenses' .gz. An asset's .br is the build's brotli copy of another asset. This holds for both the embedded
+		// copy and a data dir so a compressed-only deploy cannot expose compressed bytes under a plain media type.
+		storedForm := asset && (strings.HasSuffix(name, webasset.Suffix) || strings.HasSuffix(name, webasset.BrotliSuffix)) ||
+			name == webasset.Licenses+webasset.Suffix
 		stored := false // file is kept as file + webasset.Suffix
-		if name == "" || hidden || storedForm || !isFile(site, name) {
+		plain := isFile(site, name)
+		if name == "" || hidden || storedForm || !plain {
 			switch {
-			case builtIn && kept && !hidden && !storedForm && isFile(site, name+webasset.Suffix):
+			case kept && !hidden && !storedForm && isFile(site, name+webasset.Suffix):
 				stored = true
 			case asset || extensionZip: // missing downloads and hashed assets are not app routes
 				http.NotFound(w, r)
@@ -134,7 +135,9 @@ func webFromWithIdentity(dir string, embedded fs.FS, identity func(*http.Request
 			serveIndex(w, r, site, builtIn, tags, identity)
 			return
 		}
-		if builtIn && asset && brotliWanted(r) && serveBrotli(w, r, site, name) {
+		// A normal data-dir deploy keeps both plain files and .br copies; preserve its plain/gzip behavior. The brotli
+		// copy is also a fallback when a compressed-only package omitted the plain asset.
+		if asset && (builtIn || !plain) && brotliWanted(r) && serveBrotli(w, r, site, name) {
 			return
 		}
 		if stored {
