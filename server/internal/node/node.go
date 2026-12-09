@@ -47,6 +47,7 @@ import (
 
 type Node struct {
 	cacheWarm           *assistantCachePool
+	pollExists          pollExistsCache
 	agyOutside          agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
 	agyModelPool        *agyModelRunPool
 	segmentStarts       segmentStarts
@@ -2246,12 +2247,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		list := n.sessionList(ctx, true)
-		visible := n.visibleSessions(list)
+		visible, filterCounts := n.visibleSessionsWithCounts(list)
 		n.rememberSessionProbeList(visible)
 		// E1: the node no longer refuses an update while conversations are busy — every session is held by a
 		// detached session host and handed over at the exit. The legacy Hub deployment path still decodes
 		// update_busy from older nodes; the current session_host_v1 flow does not read it.
-		return map[string]any{"sessions": visible}, nil
+		return map[string]any{"sessions": visible, "persona_filter": filterCounts}, nil
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
@@ -3191,10 +3192,20 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return res, err
 	case "terminal.watch":
 		var a struct {
-			Control *termControl `json:"control"`
+			Control *termControl            `json:"control"`
+			Pace    devicewire.TerminalPace `json:"pace"`
 		}
 		_ = json.Unmarshal(params, &a)
-		return n.terminalWatch(ctx, p.SessionID, a.Control)
+		return n.terminalWatch(ctx, p.SessionID, a.Control, a.Pace)
+	case devicewire.MethodTerminalPace:
+		var a devicewire.TerminalPaceParams
+		if err := json.Unmarshal(params, &a); err != nil {
+			return nil, err
+		}
+		if s := n.termStreamOf(string(a.SessionID)); s != nil {
+			s.setPace(a.Pace)
+		}
+		return map[string]bool{"ok": true}, nil
 	case "panes.list": // the terminal browser: every workspace, tab and pane, agent or shell (panes.go)
 		n.configured()
 		res, err := n.listPanes(ctx)
