@@ -310,6 +310,18 @@ function isRelativeLink(raw: string): boolean {
   return !/%(?:25)*5c/i.test(p) && !/(?:^|\/|%2f)(?:\.|%(?:25)*2e){2}(?:$|\/|%2f)/i.test(p);
 }
 
+function safeRootAppURL(raw: string, base: string, localOrigin: string): URL | null {
+  if (!raw.startsWith("/") || raw.startsWith("//") || CTRL.test(raw) || raw.includes("\\")) return null;
+  const p = raw.split(/[?#]/, 1)[0];
+  if (p.includes("//") || /%(?:25)*5c/i.test(p) || /(?:^|\/|%2f)(?:\.|%(?:25)*2e){1,2}(?:$|\/|%2f)/i.test(p)) return null;
+  if (isApiPath(raw)) return null;
+  const u = parse(raw, localOrigin);
+  if (!u || u.origin !== localOrigin) return null;
+  if (!base) return u;
+  if (u.pathname === base || u.pathname.startsWith(`${base}/`)) return u;
+  return parse(`${base}${u.pathname}${u.search}${u.hash}`, localOrigin);
+}
+
 /**
  * Where `url` opens. `lark`: whether the hub reads Feishu (store.larkOn); without it Feishu links are web pages.
  * `origin`: this page's and the hub's advertised ones, for telling the hub's own pages from other sites.
@@ -317,6 +329,12 @@ function isRelativeLink(raw: string): boolean {
 export function linkRoute(url: string, lark = larkOn(), origin?: string | string[], base = BASE): LinkRoute {
   const raw = url.trim();
   if (!raw || CTRL.test(raw)) return { kind: "none" };
+  if (raw.startsWith("/")) {
+    const localOrigin = typeof location !== "undefined" ? location.origin : "https://hub.invalid";
+    const rel = safeRootAppURL(raw, base, localOrigin);
+    if (!rel) return { kind: "none" };
+    return matchHubPage(rel, [{ origin: localOrigin, base }])?.route ?? { kind: "none" };
+  }
   const u = parse(raw);
   if (!u) return { kind: "none" };
   const scheme = u.protocol.toLowerCase();
@@ -407,7 +425,16 @@ export function linkHref(url: string): string | undefined {
   if (r.kind === "app") return r.url;
   if (r.kind === "system") return safeSystemHref(raw);
   if (r.kind === "none") return isApiPath(raw) || isRelativeLink(raw) ? raw : undefined;
+  if (r.kind === "page" && raw.startsWith("/")) return `${BASE}${r.path}`;
   if (r.kind === "agent" || r.kind === "task" || r.kind === "conversation" || r.kind === "page") {
+    if (raw.startsWith("/")) {
+      if (r.kind === "agent") return `${BASE}/s/${encodeURIComponent(r.mid)}/${encodeURIComponent(r.sid)}`;
+      if (r.kind === "task") return `${BASE}/todos?id=${encodeURIComponent(r.id)}`;
+      if (r.kind === "conversation") {
+        const u = parse(raw, "https://hub.invalid");
+        return `${BASE}/persona/${encodeURIComponent(r.sid)}${u?.search ?? ""}`;
+      }
+    }
     const safe = safeWebURL(raw);
     const su = safe ? parse(safe) : null;
     const hit = su ? matchHubPage(su, currentHubAddresses(BASE)) : null;
@@ -533,7 +560,7 @@ export const WHOLE = "（整篇）";
 export { contextXML, withContexts } from "./context-xml";
 
 /** "AI edit": the picked text and what to do with it, sent at once (LinkSheet.swift sendEdit). */
-export function editMessage(r: Pick<ContextRef, "title" | "url" | "text">, ask: string): string {
+export function editMessage(r: Pick<ContextRef, "title" | "url" | "text" | "attrs">, ask: string): string {
   const a = ask.trim();
   return `${contextXML({ ...r, kind: "edit" })}\n\n${a ? t("lib-links.edit_with_ask", { ask: a }) : t("lib-links.edit_plain")}`;
 }
@@ -560,7 +587,9 @@ export function addContext(key: string, ref: ContextRef) {
   if (conversationKeyDeleted(key)) return;
   const cur = getContexts(key);
   // the same passage of the same page once
-  if (cur.some((c) => ref.kind === "skill" ? c.kind === "skill" && c.attrs?.ref === ref.attrs?.ref : c.url === ref.url && c.text === ref.text && c.kind === ref.kind)) return;
+  if (cur.some((c) => ref.kind === "skill" ? c.kind === "skill" && c.attrs?.ref === ref.attrs?.ref :
+    c.url === ref.url && c.text === ref.text && c.kind === ref.kind &&
+    c.attrs?.block_id === ref.attrs?.block_id && c.attrs?.revision === ref.attrs?.revision)) return;
   pending.set(key, [...cur, ref]);
   emitContexts();
 }
@@ -573,11 +602,13 @@ export function removeContext(key: string, id: string) {
 }
 
 export function useContexts(key: string): ContextRef[] {
+  // The third argument is the server snapshot: the composer is drawn with renderToStaticMarkup in ChatView's tests.
   return useSyncExternalStore(
     (l) => {
       ctxListeners.add(l);
       return () => ctxListeners.delete(l);
     },
+    () => getContexts(key),
     () => getContexts(key),
   );
 }

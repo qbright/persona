@@ -52,6 +52,9 @@ export type Route =
   // First-class Messages surface: aggregates enabled `contributes.messaging` sources, AI assistants, and coding Agents.
   | { name: "messages"; path: string[] }
   | { name: "starred" }
+  | { name: "published"; draft?: string }
+  // where a published page's owner sign-in redirects to mint a one-time claim URL (/artifacts/sign-in?return_to=...)
+  | { name: "artifact-sign-in"; returnTo?: string }
   | { name: "routines" }
   | { name: "kb"; kind?: string; id?: string }
   | { name: "machines" }
@@ -62,7 +65,11 @@ export type Route =
   // session's id, or "pane:<pane>" for a plain shell); `view` is the list beside it, `?view=sessions|terminals`
   // (lib/terminal-list.ts): without it the one this browser chose last
   | { name: "terminal"; mid?: string; id?: string; view?: "sessions" | "terminals" }
+  // the Terminal page (docs/web/web.md "Terminal"): a computer's home space, the user's own shells; `mid` the computer,
+  // `id` the shell shown ("pane:<pane>"). Without them, the computer and the shell this browser used last.
+  | { name: "shell"; mid?: string; id?: string }
   | { name: "settings" }
+  | { name: "review-center"; id?: string }
   | { name: "agents"; id?: string }
   // the phone's "Agents" page (#1996): the sidebar's Agents block on a page of its own, next to the assistant
   | { name: "agent-list" }
@@ -70,6 +77,8 @@ export type Route =
   | { name: "agent-archives" }
   // the runs of one New agent start side by side (#8916, lib/compare-runs.ts)
   | { name: "compare"; id: string }
+  // multi-session split stage (/split): monitor and control up to 6 live sessions side by side
+  | { name: "split" }
   // view=calendar: the to-dos' calendar (#2029), its mode and the day it shows ("YYYY-MM-DD"); view=board: the read-only
   // progress board (#12713). Either view keeps the open to-do beside it.
   | { name: "todos"; id?: string; direction?: string; manager?: string; view?: "list" | "calendar" | "board"; mode?: "day" | "week" | "month" | "year"; date?: string }
@@ -119,6 +128,13 @@ function parseAuthorizeHash(hash: string): Route | null {
   return authorizeBrowserRoute(q >= 0 ? raw.slice(q + 1) : "");
 }
 
+function legacyReviewCenterRoute(p: readonly string[]): Route | null {
+  if (p[0] === "reviews" && (!p[1] || !/^\d{4}-W\d{2}$/i.test(p[1]))) {
+    return p[1] ? { name: "review-center", id: p[1] } : { name: "review-center" };
+  }
+  return null;
+}
+
 export function parse(path: string, search = "", hash = ""): Route {
   // a malformed escape must still route: parse runs outside every error boundary
   const p = path.split("/").filter(Boolean).map(decodeURIComponentSafe);
@@ -146,6 +162,11 @@ export function parse(path: string, search = "", hash = ""): Route {
   if (p[0] === "lark-oauth" && !p[1]) return { name: "lark-oauth" };
   if (p[0] === "authorize-browser" && !p[1]) return authorizeBrowserRoute(search);
   if (p[0] === "history") return p[1] ? { name: "history", origin: p[1] } : { name: "history" };
+  if (p[0] === "review-center") return p[1] ? { name: "review-center", id: p[1] } : { name: "review-center" };
+  // External Review Center owns `/review-center/...` plus legacy `/reviews` and `/reviews/<snapshot_id>`, while the
+  // weekly-review module owns ISO-week paths (`/reviews/YYYY-WNN/...`). Handled via helper so `reviews` stays out of CORE_PATHS.
+  const legacyReview = legacyReviewCenterRoute(p);
+  if (legacyReview) return legacyReview;
   const moduleQuery = new URLSearchParams(search);
   const trackAt = moduleQuery.get("at") ?? undefined;
   const module = moduleRouteAt(p, moduleQuery.get("manager") ?? undefined);
@@ -169,6 +190,14 @@ export function parse(path: string, search = "", hash = ""): Route {
   }
   if (p[0] === "messages") return { name: "messages", path: p.slice(1) };
   if (p[0] === "starred" && p.length === 1) return { name: "starred" };
+  if (p[0] === "published" && p.length === 1) {
+    const draft = new URLSearchParams(search).get("draft")?.trim() || undefined;
+    return draft ? { name: "published", draft } : { name: "published" };
+  }
+  if (p[0] === "artifacts" && p[1] === "sign-in" && !p[2]) {
+    const returnTo = new URLSearchParams(search).get("return_to")?.trim() || undefined;
+    return returnTo ? { name: "artifact-sign-in", returnTo } : { name: "artifact-sign-in" };
+  }
   if (p[0] === "notifications" && p.length <= 2) return inboxHistory(p[1]);
   if (p[0] === "routines") return { name: "routines" };
   // An entry of a kind only a feature module draws is unknown while that module is off. Existing recordings are the
@@ -188,9 +217,11 @@ export function parse(path: string, search = "", hash = ""): Route {
     const shown = list === "sessions" || list === "terminals" ? { view: list as "sessions" | "terminals" } : {};
     return p[1] && p[2] ? { name: "terminal", mid: p[1], id: p[2], ...shown } : { name: "terminal", ...shown };
   }
+  if (p[0] === "shell") return p[1] ? { name: "shell", mid: p[1], ...(p[2] && { id: p[2] }) } : { name: "shell" };
   if (p[0] === "a") return { name: "agents", id: p[1] };
   if (p[0] === "agents") return p[1] === "archived" ? { name: "agent-archives" } : { name: "agent-list" };
   if (p[0] === "compare" && p[1] && !p[2]) return { name: "compare", id: p[1] };
+  if (p[0] === "split" && !p[1]) return { name: "split" };
   if (p[0] === "settings") return { name: "settings" };
   if (p[0] === "subscriptions") return { name: "subscriptions" };
   // /plugin/<id>/<ui>: the same page under its name before #1845 (bookmarks)
@@ -291,6 +322,10 @@ export function routePath(r: Route): string {
       return r.path.length ? `/messages/${r.path.map(encodeURIComponent).join("/")}` : "/messages";
     case "starred":
       return "/starred";
+    case "published":
+      return r.draft ? `/published?draft=${encodeURIComponent(r.draft)}` : "/published";
+    case "artifact-sign-in":
+      return r.returnTo ? `/artifacts/sign-in?return_to=${encodeURIComponent(r.returnTo)}` : "/artifacts/sign-in";
     case "routines":
       return "/routines";
     case "kb":
@@ -305,6 +340,8 @@ export function routePath(r: Route): string {
       const path = r.mid && r.id ? `/terminal/${encodeURIComponent(r.mid)}/${encodeURIComponent(r.id)}` : "/terminal";
       return r.view ? `${path}?view=${r.view}` : path;
     }
+    case "shell":
+      return ["/shell", r.mid, r.mid && r.id].filter(Boolean).map((x, i) => (i ? encodeURIComponent(x as string) : x)).join("/");
     case "workspace-board":
       return "/workspace-board";
     case "settings":
@@ -317,6 +354,8 @@ export function routePath(r: Route): string {
       return "/agents/archived";
     case "compare":
       return `/compare/${encodeURIComponent(r.id)}`;
+    case "split":
+      return "/split";
     case "tasks": {
       const query = r.manager ? `?manager=${encodeURIComponent(r.manager)}` : "";
       return r.id ? `/tasks/${encodeURIComponent(r.id)}${query}` : `/tasks${query}`;
@@ -338,6 +377,8 @@ export function routePath(r: Route): string {
       return `/extension/${encodeURIComponent(r.extension)}/${encodeURIComponent(r.ui)}${r.state ? `?state=${encodeURIComponent(r.state)}` : ""}`;
     case "subscriptions":
       return "/subscriptions";
+    case "review-center":
+      return r.id ? `/review-center/${encodeURIComponent(r.id)}` : "/review-center";
     case "lark-oauth":
       return "/lark-oauth";
     case "authorize-browser":

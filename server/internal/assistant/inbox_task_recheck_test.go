@@ -38,16 +38,16 @@ func taskRecheckHub(t *testing.T) (*inboxHub, Todo, *InboxItem) {
 	it.Recap = "The investigation traced the crash to screen rotation."
 	it.Context = "The original human message reports a login crash when rotating the screen."
 	it.Suggestion = &InboxSuggestion{Kind: SuggestReply, Text: it.Agent.Draft, Version: 3}
-	h.inbox.mu.Lock()
-	h.inbox.items[it.ID] = it
-	h.inbox.mu.Unlock()
+	h.Service.inbox.mu.Lock()
+	h.Service.inbox.items[it.ID] = it
+	h.Service.inbox.mu.Unlock()
 	return h, todo, it
 }
 
 func TestInboxTaskRecheckDraft(t *testing.T) {
 	h, todo, it := taskRecheckHub(t)
 	turnInboxSignalsOn(t, h.Service)
-	h.superviseTodo(context.Background(), todo.ID, "conv1", []string{"Verified"}, 0)
+	h.Service.superviseTodo(context.Background(), todo.ID, "conv1", []string{"Verified"}, 0)
 	before := *it.Agent
 	model, calls := captureModel(t, `{"task_id":"`+todo.ID+`","evidence":"修登录崩溃"}`)
 	h.in.setModel(model)
@@ -118,7 +118,7 @@ func TestInboxTaskRecheckConcurrentChanges(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			h, todo, it := taskRecheckHub(t)
 			model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				h.inbox.mu.Lock()
+				h.Service.inbox.mu.Lock()
 				switch change {
 				case "new message":
 					it.Last = "new"
@@ -128,18 +128,18 @@ func TestInboxTaskRecheckConcurrentChanges(t *testing.T) {
 				case "linked elsewhere":
 					it.Agent.TodoID = "other"
 				}
-				h.inbox.mu.Unlock()
+				h.Service.inbox.mu.Unlock()
 				if change == "task closed" {
-					h.todos.mu.Lock()
+					h.Service.todos.mu.Lock()
 					now := time.Now()
-					h.todos.todos[todo.ID].DoneAt = &now
-					h.todos.mu.Unlock()
+					h.Service.todos.todos[todo.ID].DoneAt = &now
+					h.Service.todos.mu.Unlock()
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": `{"task_id":"` + todo.ID + `","evidence":"修登录崩溃"}`}}})
 			}))
 			t.Cleanup(model.Close)
 			h.in.setModel(modelAt(t, model.URL))
-			out, code, err := h.recheckInboxTask(context.Background(), it.ID)
+			out, code, err := h.Service.recheckInboxTask(context.Background(), it.ID)
 			if change == "linked elsewhere" {
 				if err != nil || code != 200 || out.Status != "existing" || it.Agent.TodoID != "other" {
 					t.Fatalf("existing link overwritten: %d %+v %v", code, out, err)
@@ -153,31 +153,41 @@ func TestInboxTaskRecheckConcurrentChanges(t *testing.T) {
 
 func TestInboxTaskRecheckSaveFailure(t *testing.T) {
 	h, st := newBulkFailHub(t)
-	h.inbox.handing.Lock()
-	t.Cleanup(h.inbox.handing.Unlock)
+	h.Service.inbox.handing.Lock()
+	t.Cleanup(h.Service.inbox.handing.Unlock)
 	h.in.svc, h.f.inbox = h.Service, h.in
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
-	todo, err := h.createTodo(context.Background(), "Check the fix", "Verify it", "conv1", "")
+	todo, err := h.Service.createTodo(context.Background(), "Check the fix", "Verify it", "conv1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	it := actionItem("example:old", time.Now())
-	h.todos.mu.Lock()
-	h.todos.todos[todo.ID].PRURL = "https://github.com/example/project/pull/42"
-	h.todos.mu.Unlock()
-	it.Connector = &InboxConnector{URL: "https://github.com/example/project/pull/42"}
-	h.inbox.items[it.ID] = it
+	it, pr := githubItem("github:old", "issues", "7"), githubItem("github:fix", "pull", "42")
+	pr.Context = "Fixes #8"
+	h.Service.todos.mu.Lock()
+	h.Service.todos.todos[todo.ID].PRURL = pr.Connector.URL
+	h.Service.todos.mu.Unlock()
+	putItems(h.Service, it, pr)
+	if got := h.Service.matchInboxTaskURL(t.Context(), it); got != "" {
+		t.Fatalf("before the closing text changed, matched %q", got)
+	}
+	h.Service.inbox.mu.Lock()
+	pr.Context = "Fixes #7"
+	h.Service.inbox.mu.Unlock()
 	h.in.setModel(fakeModel(t, `{"task_id":"`+todo.ID+`","evidence":"Check the fix"}`))
 	before := stateOf(h, it)
 	st.failAll = true
-	_, code, err := h.recheckInboxTask(context.Background(), it.ID)
+	_, code, err := h.Service.recheckInboxTask(context.Background(), it.ID)
 	if code != 503 || err == nil || stateOf(h, it) != before || st.hasRow(it.ID) || changedTo(h, it.ID) {
 		t.Fatalf("failed write stuck: %d %v %+v", code, err, it.Agent)
 	}
 	st.failAll = false
-	out, code, err := h.recheckInboxTask(context.Background(), it.ID)
-	if code != 200 || err != nil || out.Status != "linked" || !st.hasRow(it.ID) {
+	out, code, err := h.Service.recheckInboxTask(context.Background(), it.ID)
+	if code != 200 || err != nil || out.Status != "linked" || out.Method != "url" || !st.hasRow(it.ID) {
 		t.Fatalf("retry: %d %+v %v", code, out, err)
+	}
+	putItems(h.Service, &InboxItem{ID: pr.ID, Source: pr.Source, Connector: pr.Connector, Title: pr.Title, Context: "Fixes #7", VisibilityExcluded: true})
+	if got := h.Service.matchInboxTaskURL(t.Context(), it); got != "" {
+		t.Fatalf("with the closing PR excluded, matched %q", got)
 	}
 }
 
@@ -186,20 +196,20 @@ func TestInboxTaskRecheckAllOpenCandidates(t *testing.T) {
 	ctx := context.Background()
 	var ids []string
 	for i := range 15 {
-		td, err := h.createTodo(ctx, fmt.Sprintf("Open task %d", i), "Check progress", "conv1", "")
+		td, err := h.Service.createTodo(ctx, fmt.Sprintf("Open task %d", i), "Check progress", "conv1", "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, td.ID)
 	}
-	h.todos.mu.Lock()
-	h.todos.todos[todo.ID].UpdatedAt = time.Now().Add(-8 * 24 * time.Hour)
+	h.Service.todos.mu.Lock()
+	h.Service.todos.todos[todo.ID].UpdatedAt = time.Now().Add(-8 * 24 * time.Hour)
 	now := time.Now()
-	h.todos.todos[ids[0]].DoneAt = &now
-	h.todos.mu.Unlock()
+	h.Service.todos.todos[ids[0]].DoneAt = &now
+	h.Service.todos.mu.Unlock()
 	model, calls := captureModel(t, `{"task_id":"`+todo.ID+`","evidence":"修登录崩溃"}`)
 	h.in.setModel(model)
-	out, code, err := h.recheckInboxTask(ctx, it.ID)
+	out, code, err := h.Service.recheckInboxTask(ctx, it.ID)
 	if err != nil || code != 200 || out.Status != "suggested" {
 		t.Fatalf("old open task was lost: %d %+v %v", code, out, err)
 	}

@@ -59,6 +59,12 @@ extension AppModel {
         return true
     }
 
+    func openPhoneConnectorSettings() {
+        extensionOpen = nil
+        settingsPath = NavigationPath([SettingsPage.phoneData])
+        showSettings()
+    }
+
     /// The subscription pages' Set Up with … (`persona://ask`, #5278; `ExtensionViewModel.opens` lets only them answer
     /// it): Settings' sheet closes and the text goes to the assistant's main conversation, which opens (`askPersona`; a
     /// sheet of the pages closes on its reveal).
@@ -162,6 +168,11 @@ extension AppModel {
     }
 }
 
+/// The hub allows this action link exactly as written. Check the wire string before URL parsing can normalize it.
+nonisolated enum PhoneConnectorSettingsLink {
+    static func matches(_ raw: String) -> Bool { raw == "persona://settings/connectors/phone" }
+}
+
 /// Whose extension settings an extension's settings link opens (`AppModel.openIfExtensionSettings`).
 nonisolated enum ExtensionSettingsOwner: Equatable {
     /// The current assistant's: a link in a chat's card.
@@ -199,7 +210,8 @@ private struct ExtensionSystemPresentation: ViewModifier {
     /// for one not pinned), any other page Extensions.
     private func openedTitle(_ link: ExtensionSystemLink, ui: String) -> String {
         guard DashboardsUI.owns(link.owner) else { return String(localized: "Extensions") }
-        let places = link.group == app.hub?.group ? ExtensionSlots.shared.pages : []
+        let scope = ExtensionSlots.shared.scope
+        let places = scope?.group == link.group && scope?.manager == nil ? ExtensionSlots.shared.pages : []
         return DashboardsUI.title(view: nil, place: DashboardsUI.placeTitle(ui, in: places), ui: ui)
     }
 }

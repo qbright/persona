@@ -47,7 +47,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(upload["if"], "always()")
         self.assertIn("unverified artifacts are diagnostic only", str(jobs["cli-web"]))
         self.assertEqual(jobs["android"]["steps"][2]["with"]["packages"], "platform-tools")
-        self.assertEqual(jobs["cli-web"]["steps"][5]["env"]["NODE_OPTIONS"], "--max-old-space-size=4096")
+        # The December typed-web graph outgrew 4096 MB (beta.2 run 47659820187 tsc OOM, #24594);
+        # every release-path web build shares the 8192 MB old-space cap.
+        self.assertEqual(jobs["cli-web"]["steps"][5]["env"]["NODE_OPTIONS"], "--max-old-space-size=8192")
         self.assertIn('--receipt "$RUNNER_TEMP/android-receipt.json"', str(jobs["android"]))
         self.assertEqual(jobs["android"]["steps"][4]["with"]["path"], "${{ runner.temp }}/release-plan")
         self.assertIn('RUNNER_TEMP', str(jobs["android"]))
@@ -160,6 +162,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('subprocess.run(["security", "list-keychains", "-d", "user", "-s", sys.argv[1], *paths], check=True)', script)
         self.assertIn('security list-keychains -d user | grep -F "$PERSONA_SIGNING_KEYCHAIN"', script)
         self.assertNotIn('security list-keychains -d user -s "$PERSONA_SIGNING_KEYCHAIN" $existing', script)
+
+    def test_both_apple_release_jobs_pass_the_push_relay_to_the_release_config(self):
+        # The hosted TestFlight build shipped an empty PersonaPushRelay because no protected value reached
+        # ci_release_config.py (#25892); release.sh refuses one, so a job that drops it fails before the archive.
+        for name, job in (("release-pr", self.pr["jobs"]["apple"]),
+                          ("ios-release", self.ios_release["jobs"]["ios-testflight-release"])):
+            with self.subTest(workflow=name):
+                self.assertEqual(job["environment"], "persona-release")
+                prepare = next(step for step in job["steps"]
+                               if "ci_release_config.py apple" in step.get("run", ""))
+                self.assertEqual(prepare["env"]["PERSONA_PUSH_RELAY"], "${{ secrets.PERSONA_PUSH_RELAY }}")
+                self.assertNotIn("PERSONA_RELEASE_WITHOUT_PUSH_RELAY", str(job))
 
     def test_apple_archive_stages_exact_source_and_resolved_input(self):
         text = PR.read_text()
@@ -680,7 +694,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                         "'PERSONA_APPLE_APP_ID': '1', 'PERSONA_APPLE_TEAM_ID': 'T', "
                         "'PERSONA_APP_BUNDLE_ID': 'org.example.app', "
                         "'PERSONA_TESTFLIGHT_FEEDBACK_EMAIL': 'me@example.com', "
-                        "'PERSONA_TESTFLIGHT_EXTERNAL_JSON': '{}'}); "
+                        "'PERSONA_TESTFLIGHT_EXTERNAL_JSON': '{}', "
+                        "'PERSONA_PUSH_RELAY': 'https://relay.example.com/relay'}); "
                         "cfg = json.loads(cfg_path.read_text()); "
                         "assert cfg['xcode'] == ''; "
                         "os.environ['DEVELOPER_DIR'] = '/Applications/Xcode_27.2.app/Contents/Developer'; "

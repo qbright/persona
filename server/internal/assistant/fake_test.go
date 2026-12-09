@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -258,6 +259,8 @@ type fakeHub struct {
 	authHold chan struct{}
 	// nodes answer node methods on any machine, by method, before the answers below (answerNode).
 	nodes map[string]nodeAnswer
+	// loopbacks answer node methods the hub hands back to the manager, before nodes (answerNodeLoopback).
+	loopbacks map[string]nodeAnswer
 	// assistantSendHangs: assistant.send to a conversation is never answered and ends with the call's context.
 	assistantSendHangs bool
 }
@@ -513,6 +516,17 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 	if !ok {
 		return nil, fmt.Errorf("%w %q", ErrNoDevice, p.Device)
 	}
+	if answer := f.loopbacks[p.Method]; answer != nil {
+		out, err := func() (any, error) {
+			f.mu.Unlock() // the real hub holds no lock of its own across a call it hands back to the manager
+			defer f.mu.Lock()
+			return answer(p.Device, p.Params)
+		}()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(out)
+	}
 	if answer := f.nodes[p.Method]; answer != nil {
 		out, err := answer(p.Device, p.Params)
 		if err != nil {
@@ -656,7 +670,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 					external = append(external, l)
 				}
 			}
-			return json.Marshal(launcherListing{Source: proto.ExternalLauncherSource, Launchers: external})
+			return json.Marshal(models.LauncherListing{Source: proto.ExternalLauncherSource, Launchers: external})
 		}
 		if f.launcherGate != nil {
 			gate := f.launcherGate
@@ -707,7 +721,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			models = []proto.AgentModel{}
 		}
 		return json.Marshal(proto.LauncherModels{Agent: launcherAgent(name), Models: models, Locked: f.modelsLocked[name]})
-	case DeviceLaunchersCatalog:
+	case models.DeviceLaunchersCatalog:
 		if !f.catalogNodes {
 			return nil, fmt.Errorf("unknown method %s", p.Method)
 		}
@@ -720,7 +734,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		}
 		f.catalog[p.Device] = m.Launchers
 		return json.RawMessage(`{"ok":true}`), nil
-	case DeviceLaunchersOwnService:
+	case models.DeviceLaunchersOwnService:
 		agent, _ := a["agent"].(string)
 		st, ok := f.ownServices[p.Device+"/"+agent]
 		if !ok {
@@ -1122,11 +1136,20 @@ func (f *fakeHub) forget(id string) {
 }
 
 // setSessions replaces the sessions machine has.
+// setFailStart makes every session.start fail with err; nil lets them start again.
+func (f *fakeHub) setFailStart(err error) {
+	f.mu.Lock()
+	f.failStart = err
+	f.mu.Unlock()
+}
+
 func (f *fakeHub) setSessions(machine string, list ...proto.Session) {
 	f.mu.Lock()
 	f.sessions[machine] = slices.Clone(list)
 	f.mu.Unlock()
 }
+
+func init() { hookPromptSyncWait = 2 * time.Second } // a hook whose prompt never reaches a fake transcript waits this long
 
 func (f *fakeHub) setItems(items ...proto.Item) {
 	f.mu.Lock()
@@ -1183,7 +1206,7 @@ func (f *fakeHub) itemsReadAfter(from int) bool {
 	return false
 }
 
-// watcherReadAfter is the goroutine ("goroutine N") of the first run watcher (watchScheduledRun, through
+// watcherReadAfter is the goroutine ("goroutine N") of the first run watcher (WatchScheduledRun, through
 // waitTurnEnd's poll) that read sid's session after the first `from` calls, or "" when none did yet. Calls are logged
 // under the lock the sessions are, so that read saw every change made before `from` was taken.
 func (f *fakeHub) watcherReadAfter(from int, sid string) string {
@@ -1203,8 +1226,8 @@ func (f *fakeHub) watcherReadAfter(from int, sid string) string {
 func runWatcherGoroutine() (string, bool) {
 	buf := make([]byte, 1<<14)
 	stack := string(buf[:runtime.Stack(buf, false)])
-	header, _, _ := strings.Cut(stack, " [")
-	return header, strings.Contains(stack, ".watchScheduledRun(")
+	id, _, _ := strings.Cut(strings.TrimPrefix(stack, "goroutine "), " ") // the id alone: GOTRACEBACK=system adds a changing m=
+	return "goroutine " + id, strings.Contains(stack, ".WatchScheduledRun(")
 }
 
 func (f *fakeHub) callCount() int {
@@ -1218,6 +1241,8 @@ func (f *fakeHub) eventTypes() string {
 	defer f.mu.Unlock()
 	return strings.Join(f.events, " ")
 }
+
+var overrideDB, overrideRepos = platformtest.OverrideDB, platformtest.OverrideRepos // store fakes' replacements (#24085)
 
 // memStore is platformtest.MemStore (settings kept as JSON, like Postgres does; no plans or feed, as a hub without a
 // database keeps those in memory, as Service does with no store) with the tables only the root package's tests need:
@@ -1304,9 +1329,7 @@ func (m *memStore) OutsideDirections(_ context.Context) (map[string]db.OutsideDi
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make(map[string]db.OutsideDirection, len(m.outside))
-	for id, ref := range m.outside {
-		out[id] = ref
-	}
+	maps.Copy(out, m.outside)
 	return out, nil
 }
 
@@ -1383,11 +1406,7 @@ func (noPlans) FeedConversations(context.Context, []string, []string) (map[strin
 func testLogf(t testing.TB) func(string, ...any) {
 	var mu sync.Mutex
 	done := false
-	t.Cleanup(func() {
-		mu.Lock()
-		done = true
-		mu.Unlock()
-	})
+	t.Cleanup(func() { mu.Lock(); done = true; mu.Unlock() })
 	return func(format string, args ...any) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -1399,23 +1418,14 @@ func testLogf(t testing.TB) func(string, ...any) {
 
 func newTestService(t *testing.T, f *fakeHub) *Service {
 	t.Helper()
-	st := &memStore{}
-	return withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	return newServiceOn(t, f, &memStore{})
 }
 
 // newKBService is newTestService with a knowledge base in a directory of its own (kb.go), on as the hub says (its
 // hello's kb section, the defaults unless the test set one).
 func newKBService(t *testing.T, f *fakeHub) *Service {
 	t.Helper()
-	st := &memStore{}
-	f.mu.Lock()
-	if f.hello.KB == nil {
-		f.hello.KB = &KBSettings{}
-	}
-	f.mu.Unlock()
-	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), KB: &knowledge.Options{Dir: t.TempDir()}}))
-	t.Cleanup(s.knowledge.End)
-	return s
+	return newKBServiceOn(t, f, &memStore{})
 }
 
 // newKBServiceOn is newKBService with st as its database.
@@ -1466,9 +1476,7 @@ func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service
 	if database, ok := st.(*db.DB); ok {
 		st = repositorystore.New(database)
 	}
-	if opts.Hub == nil {
-		opts.Hub = f
-	}
+	opts.Hub = cmp.Or(opts.Hub, Hub(f))
 	if opts.Store == nil && st != nil {
 		opts.Store = func() Store { return st }
 	}
@@ -1481,7 +1489,18 @@ func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
 func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	t.Helper()
-	t.Cleanup(s.stopReceiptRechecks)
+	t.Cleanup(func() { s.stopReceiptRechecks(); s.waitInboxTaskTerminal(); todosFlush.Delete(s) })
+	s.tpush.mu.Lock()
+	if s.tpush.after == nil { // todosPushSoon's own time.AfterFunc(d, send); a cleanup's todosTold sends it sooner
+		last := new(sync.Map) // under 0, the push still settling: todosPushSoon arms one at a time
+		todosFlush.Store(s, last)
+		s.tpush.after = func(d time.Duration, send func()) {
+			run := sync.OnceFunc(send) // once: at d, or from todosTold if sooner
+			last.Store(0, run)
+			time.AfterFunc(d, run)
+		}
+	}
+	s.tpush.mu.Unlock()
 	s.handoffs = newFailingHandoffStore(nil, nil, nil)
 	installTestTrackKinds(s)
 	f.fakeModel(t)
@@ -1501,7 +1520,7 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	s.noReportHold = true
 	// Legacy tests pre-populate synthetic shell/runtime launchers on fake hubs without opting each in;
 	// execution_discovered_test.go turns this off to exercise production opt-in directly.
-	s.discoveredAllowAll = true
+	s.models().AllowAllDiscovered(true)
 	// And with no information tagging (info_tag.go), as before it: its tests turn it on (f.infoTagModel).
 	s.noInfoTag = !f.infoTagModel
 	if f.settings != nil {
@@ -1544,7 +1563,9 @@ func onlyTodo(s *Service) Todo {
 // appAnswer is a test's answer to an app method's params. It runs under the fake's lock.
 type appAnswer func(params json.RawMessage) (any, error)
 
-// nodeAnswer is a test's answer to a node method's params on machine. It runs under the fake's lock.
+// nodeAnswer is a test's answer to a node method's params on machine. It runs under the fake's lock, so it must not
+// call the Service: nearly every Service path reads the hub's hello, which waits for that lock forever (#24233).
+// An answer that calls back is given to answerNodeLoopback.
 type nodeAnswer func(machine string, params json.RawMessage) (any, error)
 
 // answerNode has the machines' nodes answer method with answer.
@@ -1555,6 +1576,18 @@ func (f *fakeHub) answerNode(method string, answer nodeAnswer) {
 		f.nodes = map[string]nodeAnswer{}
 	}
 	f.nodes[method] = answer
+}
+
+// answerNodeLoopback has the hub hand method back to the manager, as it does for a conversation the manager serves:
+// answer runs without the fake's lock, so it may call the Service, whose own hub calls then reach the fake as usual.
+// The call is recorded and its machine checked like any other; answerNode's answer for the same method is not asked.
+func (f *fakeHub) answerNodeLoopback(method string, answer nodeAnswer) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.loopbacks == nil {
+		f.loopbacks = map[string]nodeAnswer{}
+	}
+	f.loopbacks[method] = answer
 }
 
 // answerApp has the hub answer app's method with answer.
@@ -1740,6 +1773,8 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		}
 		f.mu.Lock()
 		reply, fail, down, delay, stop := "", false, false, time.Duration(0), "end_turn"
+		var judgeBy func(string) string
+		var judgeFails bool
 		var tabModelGate <-chan struct{}
 		var tabModelEntered chan struct{}
 		switch {
@@ -1781,14 +1816,10 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly):
 			f.judged++
 			f.judgeAsked = append(f.judgeAsked, user)
-			reply, fail, delay = f.judge, f.judge == "", f.judgeDelay
-			if f.judgeBy != nil {
-				reply = f.judgeBy(user)
-				fail = reply == ""
-			}
+			reply, fail, delay, judgeBy = f.judge, f.judge == "", f.judgeDelay, f.judgeBy
 			if f.judgeFails > 0 {
 				f.judgeFails--
-				fail = true
+				judgeFails = true
 			}
 		case f.noModel:
 			fail = true
@@ -1804,6 +1835,13 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 			down = f.modelDown
 		}
 		f.mu.Unlock()
+		if judgeBy != nil {
+			reply = judgeBy(user)
+			fail = reply == ""
+		}
+		if judgeFails {
+			fail = true
+		}
 		if tabModelEntered != nil {
 			close(tabModelEntered)
 		}
@@ -1872,9 +1910,9 @@ type fakeAnswer struct {
 }
 
 // modelRecordOf is what s's model configuration has purpose set to.
-func modelRecordOf(t *testing.T, s *Service, purpose string) modelRecord {
+func modelRecordOf(t *testing.T, s *Service, purpose string) models.ModelRecord {
 	t.Helper()
-	r, err := s.modelRecord(context.Background(), purpose)
+	r, err := s.models().ModelRecord(context.Background(), purpose)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1885,16 +1923,21 @@ func modelRecordOf(t *testing.T, s *Service, purpose string) modelRecord {
 func setModel(t *testing.T, s *Service, purpose string, b ModelBinding) {
 	t.Helper()
 	r := modelRecordOf(t, s, purpose)
-	if err := s.saveModel(context.Background(), purpose, modelRecord{Revision: r.Revision, Binding: b}); err != nil {
+	if err := s.models().SaveModel(context.Background(), purpose, models.ModelRecord{Revision: r.Revision, Binding: b}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// todosTold waits (real time) until no {"type":"todos"} waits for the rest of its write (todosPushSoon): the events
-// the apps were sent so far include every to-do change made so far.
+var todosFlush sync.Map // *Service -> *sync.Map: its {"type":"todos"} push still settling (withSettings)
+
+// todosTold waits until no {"type":"todos"} waits for the rest of its write (todosPushSoon), in real time in a test; in
+// a cleanup it sends the one still settling at once. The events the apps were sent include every to-do change so far.
 func todosTold(t testing.TB, s *Service) {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(2 * time.Millisecond) { // sleep-ok: waits for the settle timer
+		if last, ok := todosFlush.Load(s); ok && t.Context().Err() != nil { // a cleanup's: t.Context() ends before them
+			last.(*sync.Map).Range(func(k, run any) bool { last.(*sync.Map).Delete(k); go run.(func())(); return true }) // not here: the 5 s below bounds a stuck send
+		}
 		s.tpush.mu.Lock()
 		n := s.tpush.sending
 		s.tpush.mu.Unlock()

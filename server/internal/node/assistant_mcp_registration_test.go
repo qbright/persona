@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/testkit"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 
 // Exercise the actual launch boundary, including guest restrictions. The fake runtimes never call a model or read a real home.
 func TestAssistantMCPRegistrationAtStart(t *testing.T) {
+	testkit.Slow(t, "starts real assistant processes for each case (about 11 s)")
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	for _, runtime := range []string{"cli", "guest", "windows-cli", "windows-guest"} {
@@ -45,7 +47,12 @@ func TestAssistantMCPRegistrationAtStart(t *testing.T) {
 					t.Fatal(err)
 				}
 				if engine == "guest" {
-					n.state.put(id, sessionState{Guest: []string{"lark_agent_reply"}})
+					// A guest runs in a guest's directory, never the owner's assistant workspace (checkGuestCwd, #24466).
+					cwd = filepath.Join(n.home, ".persona", "guest", "lark")
+					if err := os.MkdirAll(cwd, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					n.state.put(id, sessionState{Guest: []string{"lark_agent_reply"}, Cwd: cwd})
 				}
 				p, err := n.spawnClaude(id, cwd, "claude", tc.resume, false)
 				if err != nil {

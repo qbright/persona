@@ -15,11 +15,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -94,7 +98,7 @@ func (sc delegateScenario) input() prompts.AgentDelegateInput {
 
 // judge runs delegation on sc as the hub does, with m as the model.
 func (sc delegateScenario) judge(ctx context.Context, m jsonModel) (DelegateResult, error) {
-	return judgeDelegateWith(ctx, m, prompts.AgentDelegate{Owner: "Alex", Rules: sc.Rules}, sc.input(), sc.interaction())
+	return judgeDelegateWith(ctx, m, prompts.AgentDelegate{Owner: "Alex", Rules: sc.Rules}, sc.input(), sc.interaction(), "；")
 }
 
 func delegateDecision(res DelegateResult) string {
@@ -231,13 +235,13 @@ func newDispatchPolicyHarnessOn(t *testing.T, st Store) *dispatchPolicyHarness {
 		proto.Session{MachineID: "server", SessionID: d.patrolID, Assistant: true, Status: proto.StatusIdle},
 		proto.Session{MachineID: "server", SessionID: d.sideID, Assistant: true, Status: proto.StatusIdle},
 	)
-	sc := h.s.loadSchedule(context.Background())
-	sc.mu.Lock()
-	sc.tasks = append(sc.tasks, Task{
-		ID: "task_patrol", Title: "rounds", Prompt: "p", Repeat: repeatInterval, EveryMinutes: 30,
+	sc := h.s.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	sc.Tasks = append(sc.Tasks, schedule.Task{
+		ID: "task_patrol", Title: "rounds", Prompt: "p", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 		Enabled: true, RunMachineID: "server", RunSessionID: d.patrolID,
 	})
-	sc.mu.Unlock()
+	sc.Mu.Unlock()
 	return d
 }
 
@@ -327,25 +331,25 @@ func discoveredTestService(t *testing.T) (*Service, *fakeHub) {
 		"box-b": boxBLaunchers,
 	}
 	s := newServiceOn(t, f, &memStore{})
-	s.discoveredAllowAll = false // exercise production opt-in gate
-	if New(Options{}).discoveredAllowAll {
+	s.models().AllowAllDiscovered(false) // exercise production opt-in gate
+	if New(Options{}).models().DiscoveredAllowsAll() {
 		t.Fatal("production Service must enforce discovered opt-in by default")
 	}
 	ctx := context.Background()
-	if err := s.store().PutSetting(ctx, launchersZshrcKey, f.zshrc); err != nil {
+	if err := s.store().PutSetting(ctx, models.LaunchersZshrcKey, f.zshrc); err != nil {
 		t.Fatal(err)
 	}
 	// Add one Persona-managed launcher to verify Core managed entries always stay visible.
-	managed := []storedLauncher{{
+	managed := []models.StoredLauncher{{
 		ManagedLauncher: proto.ManagedLauncher{
 			Name:    "gw-primary",
 			Agent:   "claude",
 			BaseURL: "https://gw.example.com",
 			Model:   "claude-opus-5-5",
 		},
-		Share: shareAll,
+		Share: models.ShareAll,
 	}}
-	if err := s.store().PutSetting(ctx, launchersManagedKey, managed); err != nil {
+	if err := s.store().PutSetting(ctx, models.LaunchersManagedKey, managed); err != nil {
 		t.Fatal(err)
 	}
 	return s, f
@@ -935,11 +939,7 @@ func appendTestLesson(t *testing.T, e *kb.Engine, slug, id, kind, text string, a
 
 func repositoryDuplicateService(t *testing.T, links ...string) (*Service, *fakeHub, *db.DB, Todo) {
 	t.Helper()
-	database, err := db.Open(t.Context(), newDatabase(t), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := taskRecoveryDatabase(t) // a copy of the migrated template: these tests are about the plan, not the schema
 	s, f := newQuietServiceOn(t, database)
 	s.briefsOptional = false
 	todo, err := s.createTodo(t.Context(), "Repair the parser", "Existing work", "conv1", "")
@@ -1150,9 +1150,7 @@ func startRestartPlan(t *testing.T, s *Service, f *fakeHub, id string, failure e
 		over := len(cur.Agents) == 1 || failure != nil && (cur.StartError != "" || inRemedy)
 		return over && len(startsOf(f)) > before && s.taskStarting.Load() == 0
 	})
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	return todo, startsOf(f)[before]
 }
 
@@ -1404,7 +1402,7 @@ func trustFixture(t *testing.T) (*Service, *fakeHub) {
 // runtime closed the turn, its end as the transcript reader maps it (Codex's task_complete, transcript/codex.go).
 // An open turn ends on a tool call still running.
 func turnPage(turn, reply string, closed bool) []proto.Item {
-	at := time.Now().UTC()
+	at := turnStamp().UTC()
 	items := []proto.Item{{ID: turn + "-ask#0", Kind: proto.KindText, Role: "user", Text: "iPad 横屏时登录页崩溃，修好并补测试", TS: at}}
 	if reply != "" {
 		items = append(items, proto.Item{ID: turn + "-reply#0", Kind: proto.KindText, Role: "assistant", Text: reply, TS: at})
@@ -1428,7 +1426,14 @@ func turnRow(status string, rev int64, text string) proto.Session {
 		state = proto.StateUnknown
 	}
 	return proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "codex", Status: status, State: state,
-		LastText: text, Rev: rev, UpdatedAt: time.Now()}
+		LastText: text, Rev: rev, UpdatedAt: turnStamp()}
+}
+
+// turnStamp is a row's or a page's time, after the step before it: a turn stamped as the ledger began or its agent was
+// linked is one from before them. Outside a turnBubble the sleep is a short real one that yields the goroutine.
+func turnStamp() time.Time {
+	time.Sleep(time.Microsecond) // sleep-ok: in a turnBubble, returns once all its goroutines wait: steps go one at a time
+	return time.Now()
 }
 
 // nodeListed has box's node list row, and the manager hear that list (setSessions): all the manager is told of a session
@@ -1446,9 +1451,7 @@ func countTurns(t *testing.T, s *Service, todo string, hubs ...*fakeHub) (n turn
 	t.Helper()
 	n.receipts = len(recoveryReceipts(t, s, todo))
 	for _, f := range hubs {
-		f.mu.Lock()
-		n.judgments += f.judged
-		f.mu.Unlock()
+		n.judgments += judgeCalls(f)
 		n.messages += len(f.notices())
 	}
 	return n
@@ -1479,6 +1482,26 @@ func stillTurns(t *testing.T, what string, want turnCounts, s *Service, todo str
 		t.Fatalf("%s: receipts=%d judgments=%d supervision messages=%d, want %d, %d, %d", what, got.receipts, got.judgments, got.messages,
 			want.receipts, want.judgments, want.messages)
 	}
+}
+
+// turnBubble runs fn on newSupervisedService's task in a synctest bubble: waitFor's polls and stillTurns' window pass on
+// its clock, and the window ends only once nothing in the bubble can run before its end, so a late duplicate still lands
+// in it. The fake model's server starts outside (its accept loop would hold the clock); each call closes its connection.
+func turnBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
+	f := newFakeHub()
+	f.sessions["box"], f.settings = nil, &Settings{Timezone: "Asia/Shanghai"}
+	f.fakeModel(t)
+	f.hello.Models.AI.Headers = map[string]string{"Connection": "close"} // a custom header: model errors here read "close" as "***"
+	synctest.Test(t, func(t *testing.T) {
+		s, todo := newSupervisedServiceOnHub(t, f, nil, Options{})
+		endFleetQueue(t, s)
+		fn(t, s, f, todo)
+	})
+}
+
+// runTurnBubble is turnBubble as t's subtest name.
+func runTurnBubble(t *testing.T, name string, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
+	t.Run(name, func(t *testing.T) { turnBubble(t, fn) })
 }
 
 // workMark is when the manager last took a start of todo's work (zero: none).
@@ -1515,8 +1538,15 @@ func shortTurnRetries(t *testing.T, base time.Duration) {
 // second time. The test's first manager is not stopped the way a process is, and what it still runs reads them.
 func restartedOn(t *testing.T, st Store) (*Service, *fakeHub) {
 	t.Helper()
+	return restartedOnTimed(t, st, shortSuperviseTimings)
+}
+
+// restartedOnTimed is restartedOn with times as the supervision timings, set before main is listed: a restored
+// digest can go out from there on.
+func restartedOnTimed(t *testing.T, st Store, times superviseTimings) (*Service, *fakeHub) {
+	t.Helper()
 	s, f := newTaskServiceOn(t, st)
-	shortSupervise(t, s)
+	superviseTimed(t, s, times)
 	f.mu.Lock()
 	f.hello.Assistant.MachineID = "server"
 	f.known["conv1"] = true
@@ -2000,7 +2030,7 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 	return cloneWorkspaceRecord(r), nil
 }
 
-func (m *containerWorkspaceMemStore) MutateTaskWorkspace(_ context.Context, todo, op string, version int64, action, use string, closedBefore ...time.Time) (*taskworkspace.Record, error) {
+func (m *containerWorkspaceMemStore) MutateTaskWorkspace(_ context.Context, todo, op string, version int64, action, use string) (*taskworkspace.Record, error) {
 	m.wmu.Lock()
 	defer m.wmu.Unlock()
 	r, ok := m.workspaces[op]
@@ -2103,7 +2133,7 @@ type containerTestHarness struct {
 
 type workspaceFixtureStore interface {
 	Store
-	workspaceNamingStore
+	managedworkspace.PlanStore
 	todoRepositoryStore
 }
 
@@ -2938,4 +2968,16 @@ func workspaceTaskService(t *testing.T) (*Service, *fakeHub) {
 		},
 	}
 	return s, f
+}
+
+func countDeviceCalls(f *fakeHub, device, method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, call := range f.calls {
+		if (device == "" || call.Device == device) && call.Method == method {
+			n++
+		}
+	}
+	return n
 }

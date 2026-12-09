@@ -18,13 +18,15 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/progress"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Host is a progress's host: TriageHost's base, database and models, ReadModel as the reading model (nil: none set
-// up), the main chat on Main, Away as the module's stored setting, and the conversations, cards, archives and
-// closings it was asked for. StartErr fails the conversation's start; OnCard, when set, hears each card drawn.
+// up), the main chat on Main, Away as the module's stored setting, the tasks' to-do views (SetView; FailViews fails their
+// read), and the conversations, cards, archives and closings it was asked for. StartErr fails the conversation's start;
+// OnCard, when set, hears each card drawn.
 type Host struct {
 	*ownerwordstest.TriageHost
 	ReadModel *ai.Client
@@ -32,14 +34,28 @@ type Host struct {
 	Away      json.RawMessage
 	StartErr  error
 	OnCard    func(id string, version int64, v wire.View)
+	// HandErr fails a sort's hand-off to the main chat.
+	HandErr error
 
 	settings *platformtest.MemStore
 	mu       sync.Mutex
 	started  []Started
+	pinned   map[string]string // conversation → its pinned card
+	steps    []string
 	cards    map[string]*Card
 	order    []string
 	archived []string
 	closed   []string
+	views    map[string]assistantwire.TodoSummary
+	viewsErr error
+	handed   []Handed
+	reopened []string
+}
+
+// Handed is a sort handed to the main chat: its text, its key, and the main chat it went to.
+type Handed struct {
+	Text, Key             string
+	Machine, Conversation string
 }
 
 // Started is a run's conversation as it was started: its first message, the source it is marked with, its title, and
@@ -102,13 +118,22 @@ func (h *Host) ArchiveConversation(_ context.Context, _, conversation string) (b
 	return true, nil
 }
 
-// ShowCard keeps v as the card's first version; a card that is no assistant card fails, as the apps would refuse it.
-func (h *Host) ShowCard(_ context.Context, machine, conversation, id string, v wire.View) error {
+// DrawCard keeps v as the card's next version, or with show as its first; a card that is no assistant card fails, as
+// the apps would refuse it.
+func (h *Host) DrawCard(ctx context.Context, machine, conversation, id string, v wire.View, show bool) error {
+	if !show {
+		return h.redraw(ctx, conversation, id, v)
+	}
 	if err := check(v); err != nil {
 		return err
 	}
 	h.mu.Lock()
 	h.cards[id] = &Card{Machine: machine, Conversation: conversation, Views: []wire.View{v}}
+	if h.pinned == nil {
+		h.pinned = map[string]string{}
+	}
+	h.pinned[conversation] = id
+	h.steps = append(h.steps, "show "+id)
 	h.order = append(h.order, id)
 	on := h.OnCard
 	h.mu.Unlock()
@@ -118,8 +143,8 @@ func (h *Host) ShowCard(_ context.Context, machine, conversation, id string, v w
 	return nil
 }
 
-// DrawCard keeps v as the card's next version.
-func (h *Host) DrawCard(_ context.Context, conversation, id string, v wire.View) error {
+// redraw keeps v as the card's next version.
+func (h *Host) redraw(_ context.Context, conversation, id string, v wire.View) error {
 	if err := check(v); err != nil {
 		return err
 	}
@@ -131,6 +156,7 @@ func (h *Host) DrawCard(_ context.Context, conversation, id string, v wire.View)
 	}
 	c.Views = append(c.Views, v)
 	version := int64(len(c.Views))
+	h.steps = append(h.steps, "draw "+id)
 	on := h.OnCard
 	h.mu.Unlock()
 	if on != nil {
@@ -149,16 +175,83 @@ func check(v wire.View) error {
 	return err
 }
 
-// CloseTask closes the task: it leaves the open tasks.
-func (h *Host) CloseTask(_ context.Context, id string) error {
+// SetTaskDone closes the task (it leaves the open tasks), or opens it again.
+func (h *Host) SetTaskDone(_ context.Context, id string, done bool) error {
 	h.mu.Lock()
-	h.closed = append(h.closed, id)
+	if done {
+		h.closed = append(h.closed, id)
+	} else {
+		h.reopened = append(h.reopened, id)
+	}
 	h.mu.Unlock()
-	h.Database.CloseTask(id)
+	if done {
+		h.Database.CloseTask(id)
+	} else {
+		h.Database.ReopenTask(id)
+	}
 	return nil
 }
 
 func (h *Host) AwaySetting(context.Context) []byte { return h.Away }
+
+// HandToMain keeps the hand-off (once per key) and answers the main chat; HandErr fails it.
+func (h *Host) HandToMain(_ context.Context, text, key string) (string, string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.HandErr != nil {
+		return "", "", h.HandErr
+	}
+	if !slices.ContainsFunc(h.handed, func(x Handed) bool { return x.Key == key }) {
+		h.handed = append(h.handed, Handed{Text: text, Key: key, Machine: h.Main[0], Conversation: h.Main[1]})
+	}
+	return h.Main[0], h.Main[1], nil
+}
+
+// Handoffs are the sorts handed to the main chat, in order; Reopened the tasks reopened.
+func (h *Host) Handoffs() []Handed {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.handed)
+}
+
+func (h *Host) Reopened() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.reopened)
+}
+
+// SetView makes task id's to-do view the one in phase and section, as the To-dos list would have it now.
+func (h *Host) SetView(id string, phase assistantwire.TodoPhase, section assistantwire.TodoListSection) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.views == nil {
+		h.views = map[string]assistantwire.TodoSummary{}
+	}
+	h.views[id] = assistantwire.TodoSummary{Phase: phase, Section: section}
+}
+
+// FailViews makes every read of the tasks' views fail with err from now on (nil: they are read again).
+func (h *Host) FailViews(err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.viewsErr = err
+}
+
+// TaskViews are the views set of ids (SetView); FailViews fails them.
+func (h *Host) TaskViews(_ context.Context, ids map[string]bool) (map[string]assistantwire.TodoSummary, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.viewsErr != nil {
+		return nil, h.viewsErr
+	}
+	out := map[string]assistantwire.TodoSummary{}
+	for id := range ids {
+		if v, ok := h.views[id]; ok {
+			out[id] = v
+		}
+	}
+	return out, nil
+}
 
 // Conversations are the run conversations started, in order.
 func (h *Host) Conversations() []Started {
@@ -183,6 +276,20 @@ func (h *Host) Cards() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return slices.Clone(h.order)
+}
+
+// Pinned is conversation's pinned card ("" for none): the newest the progress showed, as the database keeps it.
+func (h *Host) Pinned(conversation string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.pinned[conversation]
+}
+
+// Steps are the cards shown and drawn, in order ("show <id>", "draw <id>").
+func (h *Host) Steps() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.steps)
 }
 
 // Archived are the run conversations archived, in order; Closed the tasks closed.

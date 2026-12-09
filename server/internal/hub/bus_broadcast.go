@@ -28,6 +28,7 @@ var managerMessageTypes = map[string]bool{
 	"resources": true, "meeting_live": true, "urgent_call": true, "health_intake": true, "health_strength": true,
 	"health_items": true, "assistant_pages": true, "assistant_labs_seen": true, "assistant_settings": true, "assistant_notifications": true, "assistant_watches": true,
 	"timeline_highlights": true,
+	"assistant_tray":      true, // a conversation's tray changed (assistant conversation_tray.go, #25810)
 	"live_calls":          true, // the calls going on now changed (assistant live_calls.go, #21320)
 	// its extensions' manager
 	"agents": true, "agents.prefs": true, "inbox": true, "mail_accounts": true, "messaging": true,
@@ -54,7 +55,10 @@ var hubMessageTypes = map[string]bool{
 	"fleet": true, "liveactivity": true, "look": true, "personas": true, "managers": true, "hub_update": true,
 	"mutes": true, "pins": true,
 	"hub_restarting":                           true,
+	"read_settings":                            true, // Manual mark as read (#7356): the hub's own switch (read_settings.go)
 	"extension_ui_stream":                      true, // reserved targeted transport; never a manager broadcast
+	"device_relay_call":                        true, // reserved targeted transport; never a manager broadcast
+	"device_relay_cancel":                      true, // reserved targeted transport; never a manager broadcast
 	"assistant_surface_stream":                 true, // hub-validated stream protocol 2 relay (surface_stream.go)
 	string(extwire.EventWebBundleGrantRevoked): true,
 }

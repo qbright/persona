@@ -69,6 +69,13 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 - herdr 0.9.5 has `pane.focus {pane_id}` over the socket, but CLI `herdr pane focus` has only `--direction`; focus by ID must use the socket. Old documentation claiming "herdr cannot focus by pane ID" applies only to older versions.
 - Share the full client for a computer: routing between sessions unmounts and remounts the page, so one client per page closes and reopens it every time (also losing the `xterm` screen). Keep the shared feed briefly after the last page unmounts (`LINGER_MS` in `full-registry.ts`) for the next page to take over. Also delay releasing the client when yielding (`YIELD_MS`), or it is released and reconnects between "unmount old page → mount new page".
 - To move xterm to another container, `appendChild` its `term.element` into the new container, then `fit` + `refresh`. Reattach size, drop, and paste listeners to the new container; do not call `term.open` twice. Hidden (`inert`) pages must not claim the feed: mount-time `unseen` has not been computed yet, so check `closest("[inert]")` directly.
+- WebGL addon disposal removes its canvas, but Chromium can retain the context until collection. Explicitly release it
+  when the terminal hibernates, moves or closes. When a retained tab loses `inert`, its computed visibility can stay
+  hidden for two animation frames with no intersection change. Recheck the style after it settles. During DPR
+  emulation, Chromium can also report CSS pixel dimensions
+  for the device-pixel box. Xterm 0.19 can then shrink the canvas while retaining its larger viewport, leaving a
+  blank screen even though atlas uploads continue. Compare actual terminal pixels at DPR above one and keep the
+  canvas backing size aligned with the viewport when the reported device box is wrong.
 - Terminal streams (observe, the phone's control) outlive the `terminal.watch` reply, so they hang off the hub connection's ctx (`rpc.ConnContext`), never `context.Background()` (#5331, fixed in #5351).
   A resident node serves each connection with a new `Node`: on `Background` the old one kept observing forever, and its control kept the attach slot, so the reconnected node got `attach_busy` until the lease ran out.
   To test what one connection leaves behind, serve it under a pprof label and count the goroutines carrying it (`goroutinesOf` in `terminal_conn_test.go`), plus the fake herdr's pids and slot file.
@@ -91,6 +98,12 @@ A correct worktree creation result and a successful Agent reply do not prove tha
   test both directions: what moves by itself keeps `rev`, and every row of what is asked (each command row in view, the question, the
   options) changes it. A test that only checks the first can pass on a parser that compares nothing. The hub keeps every card's screen
   (`interactions.payload`), and a chain of `prompt_changed` lines in its log with the same question is the sign to look for.
+- Reading more rows than 40 is not free for every dialog: the parser walks up from the options to the first solid rule, and a dialog
+  with no rule over it (a rewind list, a model picker, a Codex approval, the usage-limit question) takes in every row above it, so a
+  whole-pane read would put the conversation into its `rev`. A plain divider in an answer (`──────`) also passes for a dialog's top
+  rule. #23323 reads the whole pane only for a permission prompt cut at the top, and only when the rows from the rule above read as a
+  whole command prompt asking the same thing. Sweep every fixture under a block of conversation (a numbered list, a drawn table, a
+  divider) and compare against the bottom 40 rows before widening any read.
 
 ## Orca's screen read lifts the input box's text out of the rows (#17042)
 
@@ -155,3 +168,19 @@ confirmed close that rechecks the fingerprint (`node/close_occupant.go`). Treat 
 by its own process's `sessions/<pid>.json`, never by the engine's report alone: herdr keeps the last reported session.
 Every pane close stays in a function listed in `terminal_guard_test.go`'s `paneClosers`; a helper that decides
 (refuse, quit first, already gone) and leaves the close to the listed caller needs no new entry.
+
+## Never pick out a workspace the node made by a label herdr can give on its own (#24420)
+
+The home space (My terminals) was first the classic herdr workspace labelled exactly `~`, on the reasoning that folder
+names never produce `~`. herdr does: a workspace it opens without a name is labelled after its folder, and one opened in
+the home folder is labelled `~` (`custom_name: null` in herdr's `session.json`). That is herdr's usual first workspace,
+full of Agents, so the node took the user's main Agent workspace for My terminals: the listing marked it home, the
+catalog dropped it, and `panes.home` reused its plain shell. The home space is now labelled `Persona ~/`, which no folder
+name or git branch can hold; herdr keeps custom labels and workspace ids across its restarts, so no node state is needed.
+When a label picks out a workspace the node made, choose one herdr can never generate (check herdr's own naming, not only
+folder names), keep it off every workspace the node makes or renames with a caller's label at the host's one create and
+rename call (`ordinarySpaceLabel`), refuse renaming the special one, and leave it out through one test
+(`homeSpaceCandidate`) in every reader that places Agents or folders: the catalog, the launch spaces, the space holding a
+directory and the folder spaces sessions join. Send the role to clients on the wire (`role`, `space_role`) so they never
+match the label, and copy it wherever a session's space is copied from another's (a sub-Agent takes its root's space in
+`resolveCodexHierarchy`): a row with the home space's id and name but no role shows the raw label and offers a rename.

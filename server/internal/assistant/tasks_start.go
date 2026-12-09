@@ -14,6 +14,10 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -120,6 +124,11 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if task.CloseTabOnAccept && (task.ReuseTodo != "" || task.Continues != "" || task.Parent != "") {
 			return nil, planInvalid{errors.New("close_tab_on_accept requires a new to-do from this plan")}
 		}
+		if task.Parent == "" { // Recheck waiting cards against the current to-do before resolving permissions.
+			if err := s.takeOver(ctx, p.Conversation, task, false); err != nil {
+				return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
+			}
+		}
 		if task.Continues != "" && task.HandoffOperationID != "" {
 			if strings.TrimSpace(task.Permission) == "plan" {
 				task.Readonly = true
@@ -142,7 +151,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if p.Tasks[i].Machine == "" && (p.Tasks[i].backendWorkspace() || p.Tasks[i].containerWorkspace()) {
 			return nil, planInvalid{errors.New("workspace.backend and workspace.container require an explicit machine")}
 		}
-		if err := checkModelID(p.Tasks[i].Model); err != nil { // typed on the card (#1644): refused before anything starts
+		if err := models.CheckModelID(p.Tasks[i].Model); err != nil { // typed on the card (#1644): refused before anything starts
 			return nil, planInvalid{err}
 		}
 		if err := p.Tasks[i].ModelAliases.Validate(); err != nil {
@@ -169,7 +178,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			ReadonlyWork: preview.Readonly, Todo: preview.TodoID,
 		}
 		if _, df := kitoutcome.Unpack(launchadapt.DraftFromTaskPlan(draftIn)); df != nil {
-			return nil, planInvalid{formatLaunchFailure(df, s.lang(ctx))}
+			return nil, planInvalid{models.FormatLaunchFailure(df, s.lang(ctx))}
 		}
 		if p.Tasks[i].Machine != "" {
 			if !s.placeTask(ctx, &p.Tasks[i]) {
@@ -187,12 +196,6 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 		}
 		p.Tasks[i].Permission = strings.TrimSpace(p.Tasks[i].Permission)
-		// Recheck waiting cards, including ones saved before continuations always reused their original to-do.
-		if p.Tasks[i].Parent == "" {
-			if err := s.takeOver(ctx, p.Conversation, &p.Tasks[i]); err != nil {
-				return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
-			}
-		}
 		if task.Continues != "" {
 			if prevTodo, ok := s.todoNow(task.Continues); ok {
 				resolvedLauncher := cmp.Or(task.Launcher, preview.Launcher)
@@ -200,7 +203,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				if providerSwitch && task.Permission == "plan" {
 					task.Readonly = true
 				}
-				if err := s.checkContinuationBlockers(ctx, prevTodo, task.Permission, task.Readonly, providerSwitch); err != nil {
+				if err := s.checkContinuationBlockers(ctx, prevTodo, task.Permission, task.Readonly, providerSwitch, task.ReadonlyOwnerApproved); err != nil {
 					return nil, planInvalid{fmt.Errorf("task %d: %w", i+1, err)}
 				}
 				if providerSwitch && task.HandoffOperationID == "" {
@@ -285,7 +288,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		// Remembered by startTaskAgent once admission fixed the folder that runs: its repository is the kind, never
 		// the one the plan was made from when the workspace is in another (#8259).
 		p.Tasks[i].rememberKind = remember
-		if scheduleGrants(ctx) && ownerStarts(ctx) && p.Tasks[i].Schedule != "" && !p.Tasks[i].Readonly && !s.selfPolicy(ctx, p.Conversation).ConfirmOutbound {
+		if schedule.ScheduleGrants(ctx) && ownerStarts(ctx) && p.Tasks[i].Schedule != "" && !p.Tasks[i].Readonly && !s.selfPolicy(ctx, p.Conversation).ConfirmOutbound {
 			p.Tasks[i].grantSchedule = p.Tasks[i].Schedule // added once admission fixed the folder (startTaskAgent)
 		}
 	}
@@ -344,23 +347,22 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				continue
 			}
 			s.applyTodosV2DispatchDefaults(ctx, p.Conversation, supervisors[i], t, &todo)
+			var edit db.TodoEdit
+			if origin := cmp.Or(p.Conversation, supervisors[i]); todo.Origin == "" && origin != "" {
+				edit.Origin = &origin
+			}
 			if t.Project != "" && todo.Project != t.Project {
-				if moved, err := s.editTodo(ctx, todo.ID, db.TodoEdit{Project: &t.Project}); err != nil {
-					s.logf("task %s: project: %v", todo.ID, err)
-				} else {
-					todo = moved
-				}
+				edit.Project = &t.Project
 			}
 			if t.Audience != "" && todo.Audience != t.Audience {
-				if updated, err := s.editTodo(ctx, todo.ID, db.TodoEdit{Audience: &t.Audience}); err != nil {
-					s.logf("task %s: audience: %v", todo.ID, err)
-				} else {
-					todo = updated
-				}
+				edit.Audience = &t.Audience
 			}
 			if t.DirectionID != "" && todo.DirectionID != t.DirectionID {
-				if updated, err := s.editTodo(ctx, todo.ID, db.TodoEdit{DirectionID: &t.DirectionID}); err != nil {
-					s.logf("task %s: direction_id: %v", todo.ID, err)
+				edit.DirectionID = &t.DirectionID
+			}
+			if edit.Origin != nil || edit.Project != nil || edit.Audience != nil || edit.DirectionID != nil {
+				if updated, err := s.editTodo(ctx, todo.ID, edit); err != nil {
+					s.logf("task %s: dispatch metadata: %v", todo.ID, err)
 				} else {
 					todo = updated
 				}
@@ -434,7 +436,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			effMachine := s.effectiveBoardMachine(t.Machine)
 			wsPath := t.WorkspaceResolved.Path
 			wsKey := effMachine + "\x00" + s.taskDirKey(ctx, t.Machine)(wsPath)
-			owner := s.taskWorkspaceOwner(ctx, t.Machine, wsPath, t.TodoID, false)
+			owner := s.taskWorkspaceOwner(ctx, t.Machine, wsPath, t.TodoID)
 			if owner == nil {
 				if prev, ok := planOwners[wsKey]; ok {
 					cp := prev
@@ -462,8 +464,6 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			t.Placement = queuedPlacement(*t, t.Queue)
 		}
 		s.briefStarted(ctx, p, t, todo) // what was asked, kept from now on (task_brief_plan.go)
-		// Its stage kind from that brief; how it is handed out is kept for every later look (task_stage_kind.go).
-		s.restage(ctx, todo.ID, func(st *todoStage) { st.Readonly = t.Readonly })
 		// The planning lead owns its task from the first dispatch; main owns its own plans. A task leader's worker
 		// keeps its leader Agent through supervisors[i].
 		if sup := supervisors[i]; sup != "" {
@@ -511,6 +511,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		s.signalPlannedWriteConflicts(ctx, p)
 	}
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
+	s.issuePlanShareGrants(ctx, p, ownerStarts(ctx) && automatic == nil)
 	// Pre-claim workspaces that have a later queued sibling in this same plan so deterministic FIFO order holds
 	// before goroutines reach admitTaskWorkspace.
 	for i := range p.Tasks {
@@ -560,6 +561,10 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				s.releaseTakenTodo(held)
 				queuedRecheck = append(queuedRecheck, workspaceTarget{machine: task.Queue.Workspace.Machine, path: task.Queue.Workspace.Path})
 				continue
+			}
+			if opts.shareDelegation != nil && task.Queue == nil && task.Continues == "" && task.ReuseTodo == "" {
+				req := *opts.shareDelegation
+				task.shareDelegation = &req
 			}
 			s.startPlanTaskAsync(p.ID, p.Conversation, i, task, false, func() {
 				held := task.ReuseTodo
@@ -701,15 +706,27 @@ func notReusable(id, why string) error {
 	return fmt.Errorf("todo_id %s cannot be used: %s (leave todo_id out and the task gets a todo of its own)", id, why)
 }
 
-func (s *Service) taskTodoForConversation(conversation, id string) (Todo, error) {
+func (s *Service) taskTodoForConversation(ctx context.Context, conversation, id string) (Todo, error) {
 	t, ok := s.todoNow(id)
-	switch {
-	case !ok:
+	if !ok {
 		return Todo{}, notReusable(id, "there is no such todo")
-	case conversation == "" || t.Origin != conversation && (t.Supervision == nil || t.Supervision.Supervisor != conversation):
-		return Todo{}, notReusable(id, "it was not opened from this conversation, nor is it supervised by it")
 	}
-	return t, nil
+	if conversation != "" && (t.Origin == conversation || supervisorOf(t) == conversation ||
+		(supervisorOf(t) == "" && t.DirectionID == conversation && s.isLeader(ctx, conversation))) {
+		return t, nil
+	}
+	return Todo{}, tododir.TaskTodoRefusal(id, s.todoHolderPhrase(ctx, t))
+}
+
+func (s *Service) conversationPhrase(ctx context.Context, id string) string {
+	_, _, leaderRef := parseLeaderRef(id)
+	return tododir.ConversationPhrase(id, s.isMain(ctx, id), s.isLeader(ctx, id), leaderRef)
+}
+
+func (s *Service) todoHolderPhrase(ctx context.Context, t Todo) string {
+	return tododir.HolderPhrase(supervisorOf(t), t.DirectionID, t.Origin,
+		func(id string) bool { return s.isLeader(ctx, id) },
+		func(id string) string { return s.conversationPhrase(ctx, id) })
 }
 
 // reusableTodo says whether a task of a plan from conversation may run on todo id (task_plan's todo_id): the todo is
@@ -723,10 +740,9 @@ func (s *Service) taskTodoForConversation(conversation, id string) (Todo, error)
 // taking: the plan hold and the start are what the caller claimed itself, so they are not looked at (takeTodoForTask
 // holds them).
 func (s *Service) reusableTodo(ctx context.Context, conversation, id string, taking bool) (stopped []TodoAgent, err error) {
-	t, err := s.taskTodoForConversation(conversation, id)
+	t, err := s.taskTodoForConversation(ctx, conversation, id)
 	if err != nil && ownerStarts(ctx) && ctx.Value(ownerBackendTodoKey{}) == id {
-		// An owner's manual to-do has no originating conversation. The owner
-		// route binds this one exact to-do; all ordinary takeover checks follow.
+		// The owner route authorized this exact manual to-do.
 		if manual, ok := s.todoNow(id); ok && manual.Origin == "" && supervisorOf(manual) == "" {
 			t, err = manual, nil
 		}
@@ -991,6 +1007,10 @@ func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation stri
 	if err := s.claimTodoTakeover(id); err != nil {
 		return Todo{}, err
 	}
+	if err := s.takeOver(ctx, conversation, task, false); err != nil {
+		s.releaseTakenTodo(id)
+		return Todo{}, err
+	}
 	var stopped []TodoAgent
 	var err error
 	if task.Continues == id {
@@ -1176,20 +1196,6 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 				sess, hasSess = liveRow, true
 			} else {
 				sess = proto.Session{MachineID: a.MachineID, SessionID: a.SessionID}
-			}
-		}
-		if refused, why := sessionSafetyRefusal(sess); refused {
-			return nil, handoffBlockerError{
-				code: "safety_refusal",
-				msg:  fmt.Sprintf("continues: agent %s/%s on to-do %s is blocked by a provider safety refusal (%s); safety refusals remain recorded blockers", a.MachineID, short(a.SessionID), todo.ID, why),
-			}
-		}
-		if listed {
-			if refused, why := sessionSafetyRefusal(liveRow); refused {
-				return nil, handoffBlockerError{
-					code: "safety_refusal",
-					msg:  fmt.Sprintf("continues: agent %s/%s on to-do %s is blocked by a provider safety refusal (%s); safety refusals remain recorded blockers", a.MachineID, short(a.SessionID), todo.ID, why),
-				}
 			}
 		}
 		if s.sessionUnresolvedApproval(sess) || (listed && s.sessionUnresolvedApproval(liveRow)) {
@@ -1554,6 +1560,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	var lost startLinkLost
 	var quota *gatewayQuotaWaitError
 	var wsWait *workspaceBusyQueueError
+	if err != nil && !errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) {
+		s.humanSent.planGrants.Drop(t.planID, t.planIndex, t.TodoID)
+	}
 	if !t.reconnectReplay && !t.startWithoutReplay() && errors.As(err, &lost) && lost.back {
 		// The link took the start's answer and the machine, back, does not show the agent: start it once more, with
 		// a whole start's time of its own (the first may have spent its own on the dead link). Not counted against
@@ -1563,7 +1572,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		defer rcancel()
 		ctx = rctx
 		mid, sid, err = s.startTaskAgent(ctx, &t, retry)
-	} else if !t.reconnectReplay && t.startAttempt == nil && !t.startWithoutReplay() && err != nil && ctx.Err() == nil && !startStalled(err) &&
+	} else if !t.reconnectReplay && t.startAttempt == nil && !t.startWithoutReplay() && err != nil && ctx.Err() == nil && !models.StartStalled(err) &&
 		!errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) {
 		// The machine's link dropped (a node restarting, a tunnel blinking): try once more after a moment. Any other
 		// launcher failure may move a flexible task, after verifying its directory on the destination.
@@ -1660,7 +1669,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	launched := err == nil
 	linkedDone := false
 	if !launched && t.Dispatch != nil {
-		if t.tierChoice == nil || !t.tierChoice.quotaBlocked {
+		if t.tierChoice == nil || !t.tierChoice.QuotaBlocked {
 			t.Dispatch.QuotaNote = ""
 		}
 		// A failed start keeps its dispatch, with the candidate's failed starts in a row, for the next try to read
@@ -1675,6 +1684,12 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		stop()
 	}
+	markLaunchedStage := func(st *todoStage) {
+		st.Readonly = t.Readonly
+		if t.Readonly {
+			st.ReadonlyOrigin, st.ReadonlyAt = true, t.startSince.UTC()
+		}
+	}
 	if launched {
 		// The start's own context can be spent already: an unanswered start whose session was just reconciled
 		// (#6540) reaches here after taskStartTimeout, and a database write on that context fails at once, which
@@ -1688,6 +1703,11 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}); saveErr != nil {
 				s.logf("task %s: record terminal identity: %v", t.TodoID, saveErr)
 			}
+		}
+		if t.deferredStart == nil {
+			// Record launch scope and stage kind before publishing the link so observers never read an empty StageKind
+			// or missing read-only launch scope right after the Agent is linked (#26261).
+			s.restage(linkCtx, t.TodoID, markLaunchedStage)
 		}
 		err = s.linkPlanAgent(linkCtx, t, mid, sid, false)
 		linkCancel()
@@ -1736,6 +1756,13 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		s.closeDeferredTaskStart(ctx, &t, mid, sid)
 	}
 	if err == nil {
+		if t.deferredStart != nil {
+			// Only an Agent actually handed out changes the latest launch scope. A saved or waiting plan must not erase
+			// the read-only predecessor that a later continuation still has to answer for.
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+			s.restage(rctx, t.TodoID, markLaunchedStage)
+			rcancel()
+		}
 		if !linkedDone && s.supervisedTaskRecoveryEnabled(ctx) {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 			if recErr := s.RecordSupervisedTaskActive(rctx, t.TodoID, mid, sid, s.runtimeBootEpoch()); recErr != nil {
@@ -1796,11 +1823,15 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	// on it failed too, and the task stayed "starting" with no agent for ever (#4510). The bookkeeping gets its own time.
 	ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
+	code, args := models.CodedStartRefusal(err)
+	if code == "" {
+		code, args = startfailure.FromWords(err.Error()) // a missing directory, Claude Code's sign-in screen (#24265)
+	}
 	limit := 200
-	if code, _ := codedStartRefusal(err); code != "" {
+	if code != "" {
 		limit = proto.CodedStartErrorMax // the hub's sentence, whose remedy comes last (#1642): kept whole
 	}
-	reason := clip(oneLine(s.startFailureText(ctx, t.Machine, err)), limit)
+	reason := clip(oneLine(s.startFailureText(ctx, t.Machine, s.models().StartLauncher(ctx, t.Launcher), err)), limit)
 	if t.Queue != nil && !t.reconnectReplay {
 		// A queued start got past the gate and failed otherwise: its wait is over, and its card reads what happened
 		// next rather than "waiting" until the queue's bounds run out (#8092).
@@ -1808,7 +1839,6 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	}
 	// The new tab's shell waits on a question, or the agent's screen stopped, and the computer keeps the tab: a
 	// supervised task's start is remedied first, not failed yet (start_remedy.go, #2570).
-	code, args := codedStartRefusal(err)
 	// The launcher this start ran, when the refusal does not name it: a tier, a start-defaults policy or the agent.new
 	// binding may have chosen it, which the plan does not keep, and a retry on another launcher starts from it
 	// (ranLauncher, #10365).
@@ -1816,7 +1846,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		if args == nil {
 			args = map[string]string{}
 		}
-		args["launcher"] = s.startLauncher(ctx, t.Launcher)
+		args["launcher"] = s.models().StartLauncher(ctx, t.Launcher)
 	}
 	if !t.usesPreparedWorkspace() && t.RequestGate == "" && s.beginRemedy(ctx, planID, i, t, err, code, args, reason) {
 		return
@@ -1882,7 +1912,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		return
 	}
 	_, _ = s.appendFeed(ctx, conversation, feedReceipt, t.TodoID, receiptBody{Title: t.Title, State: "failed",
-		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})})
+		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason}), RetryWith: retryWith})
 	if todo, ok, err := s.todo(ctx, t.TodoID); err == nil && ok {
 		s.taskStartFailed(ctx, todo, t.Machine, t.Start, reason)
 		s.taskReport(todo, reportFailed, t.Machine, [2]string{}, reason, nil)
@@ -2130,6 +2160,9 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	if err != nil {
 		return nil, false, err
 	}
+	if s.todoStages(ctx)[todoID].Readonly && (p.Tasks[i].Continues != todoID || p.Tasks[i].Readonly) { // a started writable continuation passed the owner's gate
+		p.Tasks[i].Readonly, p.Tasks[i].Capability = true, "readonly"
+	}
 	p.Tasks[i].normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
 	t := p.Tasks[i]
 	if t.RequestGate != "" || s.planRequestGate(t) != "" {
@@ -2143,7 +2176,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		if with.launcher == "" && with.model != "" {
 			return nil, false, planInvalid{i18n.Err("assistant-tasks.retry_model_without_launcher")}
 		}
-		if err := checkModelID(with.model); err != nil {
+		if err := models.CheckModelID(with.model); err != nil {
 			return nil, false, planInvalid{err}
 		}
 		from := s.ranLauncher(ctx, t)
@@ -2699,4 +2732,13 @@ func (s *Service) dismissPlan(ctx context.Context, id string) (*TaskPlan, error)
 	}
 	s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, p)})
 	return p, nil
+}
+
+// failedStart is whether a start's error counts against its candidate: a start that waits in a queue (admission, a
+// workspace, a gateway's quota) or was handled elsewhere did not fail.
+func failedStart(err error) bool {
+	var quota *gatewayQuotaWaitError
+	var wsWait *workspaceBusyQueueError
+	return err != nil && !errors.As(err, &quota) && !errors.As(err, &wsWait) && !isAdmissionDenied(err) &&
+		!errors.Is(err, errGatewayTaskHandled)
 }

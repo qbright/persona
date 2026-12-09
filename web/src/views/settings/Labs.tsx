@@ -1,12 +1,13 @@
 // Settings › Labs (#9877, docs/web/web.md "Labs") admits a temporary trial or a stable/new implementation choice.
-// Keep the stable default and a lossless rollback. Link a tracking issue with a plan to graduate or remove the trial.
+// Start with the stable default, and keep a lossless rollback for at least one stable release after the default flips.
+// Link a tracking issue with a plan to graduate or remove the trial.
 // Put permanent module switches in General and other lasting preferences in their owning category. Keep irreversible
 // changes, internal debug controls and placeholder demos out of Labs. ConfigurationForm draws each trial's source.
 import { useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
 import { BASE } from "../../lib/base";
-import type { ConfigurationSource } from "../../lib/configuration/contract";
+import type { ConfigurationDocument, ConfigurationGroup, ConfigurationSource } from "../../lib/configuration/contract";
 import type { ConfigurationGuidance } from "../../lib/configuration/guidance";
 import { ASSISTANT_LABS, TERMINAL_LABS_ID, unseenLabs, visibleLabs, type LabId } from "../../lib/labs-catalog";
 import { labsProfileMatches, useLabsInputs } from "../../lib/labs-seen";
@@ -16,9 +17,14 @@ import { getTasksKernelState, subscribeTasksKernelState, tasksKernelLabsSource }
 import { SIDEBAR_KEEP_PLACE_ID, sidebarKeepPlaceLabsSource } from "../../lib/labs-sidebar-keep-place";
 import { CODE_PROJECTS_LABS_ID, codeProjectsLabsSource } from "../../lib/labs-code-projects";
 import { SIDEBAR_MAIN_TASKS_ID, sidebarMainTasksLabsSource } from "../../lib/labs-sidebar-main-tasks";
+import { SIDEBAR_DERIVED_NAV_ID, sidebarDerivedNavLabsSource } from "../../lib/labs-sidebar-derived-nav";
+import { VERIFY_DRAWER_LABS_ID, verifyDrawerLabsSource } from "../../lib/labs-verify-drawer";
+import { todoDetailLayoutLabsSource } from "../../lib/labs-todo-detail-layout";
+import { reviewReportLabsSource } from "../../lib/labs-review-report";
 import { settingsV2LabsSource } from "../../lib/labs-settings-v2";
 import { timelineHighlightsLabsSource } from "../../lib/labs-timeline-highlights";
 import { visualAnswersLabsSource } from "../../lib/labs-visual-answers";
+import { worktreeBuildCacheLabsSource } from "../../lib/labs-worktree-build-cache";
 import { getTodosV2State, subscribeTodosV2State, todosV2LabsSource } from "../../lib/labs-todos-v2";
 import { sameManager, shownManager, useChosenManager, useKnownDefault, useShownManager } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";
@@ -42,6 +48,10 @@ const terminal = terminalLabsSource();
 const keepPlace = sidebarKeepPlaceLabsSource();
 const codeProjects = codeProjectsLabsSource();
 const mainTasks = sidebarMainTasksLabsSource();
+const derivedNav = sidebarDerivedNavLabsSource();
+const verifyDrawer = verifyDrawerLabsSource();
+const todoDetail = todoDetailLayoutLabsSource();
+const reviewReport = reviewReportLabsSource();
 const assistantSources = {
   todos_v2: todosV2LabsSource,
   tasks_kernel: tasksKernelLabsSource,
@@ -94,6 +104,12 @@ function TodosV2AfterFields({ manager }: { manager: string }) {
   return <TodosV2AttentionPrefs manager={manager} />;
 }
 
+function labTocTitle(doc: ConfigurationDocument, group: ConfigurationGroup): string | undefined {
+  if (group.title && group.title !== t("settings-labs.trial")) return group.title;
+  if (group.fields.length === 1 && group.fields[0].title) return group.fields[0].title;
+  return group.title || doc.title || undefined;
+}
+
 function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly LabId[] }) {
   const offersSettingsV2 = useStore(({ assistant }) =>
     labsProfileMatches(assistant, manager) && typeof assistant.settings_v2 === "boolean");
@@ -101,6 +117,7 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
     <div key={source.key} className="mb-6">
       <ConfigurationForm
         source={source}
+        tocTitle={labTocTitle}
         fieldBadge={newIds.includes(id) ? {
           id: id === TERMINAL_LABS_ID ? TERMINAL_LABS_FIELD : id,
           content: <Pill tone="accent">{t("settings-labs.new_badge")}</Pill>,
@@ -122,14 +139,21 @@ function LabCards({ manager, newIds = [] }: { manager: string; newIds?: readonly
           {ASSISTANT_LABS.map((id) => id === "settings_v2" && !offersSettingsV2
             ? null : card(id, assistantSources[id](manager)))}
           <div key={`labs:assistant-visual-answers:${manager}`} className="mb-6">
-            <ConfigurationForm source={visualAnswersLabsSource(manager)} />
+            <ConfigurationForm source={visualAnswersLabsSource(manager)} tocTitle={labTocTitle} />
+          </div>
+          <div key={`labs:assistant-worktree-build-cache:${manager}`} className="mb-6">
+            <ConfigurationForm source={worktreeBuildCacheLabsSource(manager)} tocTitle={labTocTitle} />
           </div>
         </>
       ) : <Loading />}
+      <div data-settings-group="todo-detail-layout-lab" className="mb-6"><ConfigurationForm source={todoDetail} tocTitle={labTocTitle} /></div>
       {card(TERMINAL_LABS_ID, terminal)}
-      <div key={SIDEBAR_KEEP_PLACE_ID} className="mb-6"><ConfigurationForm source={keepPlace} /></div>
-      <div key={CODE_PROJECTS_LABS_ID} className="mb-6"><ConfigurationForm source={codeProjects} /></div>
-      <div key={SIDEBAR_MAIN_TASKS_ID} className="mb-6"><ConfigurationForm source={mainTasks} /></div>
+      <div key={SIDEBAR_KEEP_PLACE_ID} className="mb-6"><ConfigurationForm source={keepPlace} tocTitle={labTocTitle} /></div>
+      <div key={CODE_PROJECTS_LABS_ID} className="mb-6"><ConfigurationForm source={codeProjects} tocTitle={labTocTitle} /></div>
+      <div key={SIDEBAR_MAIN_TASKS_ID} className="mb-6"><ConfigurationForm source={mainTasks} tocTitle={labTocTitle} /></div>
+      <div key={SIDEBAR_DERIVED_NAV_ID} className="mb-6"><ConfigurationForm source={derivedNav} tocTitle={labTocTitle} /></div>
+      <div key={VERIFY_DRAWER_LABS_ID} data-settings-group="verify-drawer-lab" className="mb-6"><ConfigurationForm source={verifyDrawer} tocTitle={labTocTitle} /></div>
+      <div key={reviewReport.key} data-settings-group="review-report-lab" className="mb-6"><ConfigurationForm source={reviewReport} tocTitle={labTocTitle} /></div>
     </>
   );
 }
@@ -170,7 +194,7 @@ export function LabsSettings({ modules, trackVisit = true }: { modules?: readonl
       </Group>
       {modules ? modules.map(({ source, guidance }) => (
         <div key={source.key} className="mb-6">
-          <ConfigurationForm source={source} guidance={guidance} />
+          <ConfigurationForm source={source} guidance={guidance} tocTitle={labTocTitle} />
         </div>
       )) : trackVisit ? <LabsVisit key={manager} manager={manager} /> : <LabCards manager={manager} />}
     </>

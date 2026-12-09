@@ -5,10 +5,17 @@ package assistant
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // The tagging prompt (#13246), byte for byte, with and without a track's focus; the text goes as the user message
@@ -109,8 +116,61 @@ func TestInfoTagTurn(t *testing.T) {
 	if got := infoTagTurn("", ""); got != "" {
 		t.Errorf("empty turn = %q", got)
 	}
-	long := infoTagTurn("q", string(make([]rune, 2000)))
-	if n := len([]rune(long)); n != infoTagTurnText {
+	if n := len([]rune(infoTagTurn("q", string(make([]rune, 2000))))); n != infoTagTurnText {
 		t.Errorf("long turn has %d runes", n)
+	}
+}
+
+// A completed turn may be tagged by a slow Responses stream after the old 30-second deadline (every budget at 1/k: testkit.Scale).
+func TestInfoTagSettledTurnWaitsForSlowResponse(t *testing.T) {
+	turn, gate, k := infoTagTurnTimeout, outboundPrivacyTimeout, testkit.Scale(5) // the stream still outlasts gate/k and infoTagExitTimeout
+	infoTagTurnTimeout, outboundPrivacyTimeout = turn/k, gate/k
+	t.Cleanup(func() { infoTagTurnTimeout, outboundPrivacyTimeout = turn, gate })
+	testInfoTagSettledResponse(t, 45*time.Second/k, 31*time.Second/k, true)
+}
+
+func TestInfoTagSettledTurnHonorsParentDeadline(t *testing.T) {
+	testInfoTagSettledResponse(t, 500*time.Millisecond, 31*time.Second, false)
+}
+
+func testInfoTagSettledResponse(t *testing.T, parentBudget, streamDelay time.Duration, wantTag bool) {
+	t.Helper()
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"response.created\"}\n\n")
+		w.(http.Flusher).Flush()
+		started <- struct{}{}
+		select {
+		case <-release: // closed at cleanup, before model.Close
+			return
+		case <-time.After(streamDelay):
+		}
+		_, _ = fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"categories\\\":[\\\"finance\\\"]}\"}\n\ndata: {\"type\":\"response.completed\"}\n\n")
+	}))
+	t.Cleanup(func() { close(release); model.Close() }) // end a stream still unanswered: Close would wait it out
+
+	f := newFakeHub()
+	f.infoTagModel, f.ownModels = true, true
+	f.hello.Models.TriageAI = &ai.Config{BaseURL: model.URL, APIKey: "fixture-key", API: "responses", Model: "sorting"}
+	f.sessions["qa-machine"] = []proto.Session{{SessionID: "qa-main", Assistant: true, Status: proto.StatusIdle}}
+	f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Tag this monthly budget."}}
+	s := newServiceOn(t, f, &infoCategoryMemStore{trackRegistryStore: &trackRegistryStore{memStore: &memStore{}}})
+	s.noteConversationSpaces(t.Context(), []db.ConversationSpace{{MachineID: "qa-machine", SessionID: "qa-main"}})
+	ctx, cancel := context.WithTimeout(t.Context(), parentBudget)
+	defer cancel()
+	s.infoTagTurnEnded(ctx, "qa-main")
+	s.infoTagTurnSettled(ctx, "qa-machine", "qa-main")
+	select {
+	case <-started:
+	default:
+		t.Fatal("the model stream never began")
+	}
+	if !wantTag && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatal("the parent deadline did not expire")
+	}
+	cats, _ := s.conversationCategories(t.Context(), "qa-main")
+	if slices.Contains(cats, categoryFinance) != wantTag || s.infoTagWaiting.Has("qa-main") == wantTag {
+		t.Fatalf("settled categories = %v, pending = %t, want saved tag = %t", cats, s.infoTagWaiting.Has("qa-main"), wantTag)
 	}
 }

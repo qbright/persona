@@ -63,6 +63,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "appearance", group: t("ui-extensionthemepicker.label"), anchor: "extension-theme" },
   { tab: "appearance", group: t("ui-look.typography"), anchor: "typography" },
   { tab: "appearance", group: t("ui-look.text_size"), anchor: "text-size" },
+  { tab: "appearance", group: t("ui-look.tray_height"), anchor: "tray-height" },
   { tab: "appearance", group: t("ui-look.font"), hint: words(t("ui-look.font_sans"), t("ui-look.font_mono"), t("ui-look.font_browser")), anchor: "font" },
   { tab: "appearance", group: t("ui-look.icons_and_nav"), anchor: "icons-nav" },
   { tab: "appearance", group: t("ui-look.agent_icon_backdrop"), hint: words(t("ui-look.agent_icon_backdrop_none"), t("ui-look.agent_icon_backdrop_circle")), anchor: "agent-icon-backdrop" },
@@ -81,7 +82,9 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "general", group: t("settings-translationsettings.reply_display"), hint: words(t("settings-translationsettings.reply_group"), t("chat-messageactions.translation_bilingual"), t("chat-messageactions.translation_only")), anchor: "translate-reply-display" },
   { tab: "general", group: t("settings-translationsettings.target"), hint: words(t("settings-translationsettings.mail"), t("settings-translationsettings.mail_switch"), t("settings-translationsettings.lark_chats")), anchor: "settings-translation" },
   // General › Agents
-  { tab: "general", group: t("settings.agent_preferences"), hint: words(t("terminal-full.mode_group"), t("settings.sidebar_terminals")), anchor: "agent-preferences" },
+  // "Show Terminal in the sidebar" and "Offer Put in terminal…" are drawn only where the hub opens My terminals: found by
+  // their group, always there
+  { tab: "general", group: t("settings.agent_preferences"), hint: words(t("terminal-full.mode_group"), t("settings.sidebar_terminals"), t("settings.sidebar_shell"), t("settings.sidebar_shell_hint"), t("settings.put_in_terminal"), t("settings.put_in_terminal_hint")), anchor: "agent-preferences" },
   { tab: "general", group: t("settings-agentopen.label"), hint: words(t("settings-agentopen.panel"), t("settings-agentopen.page")), anchor: "agent-open" },
   { tab: "general", group: t("context.details"), anchor: "agent-details" },
   // General › hubs, this browser, about
@@ -124,6 +127,28 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.dashboards"), anchor: "dashboards" },
   { tab: "persona", group: t("settings-assistantsettings.start_requested"), hint: t("settings-assistantsettings.start_title"), anchor: "start-requested" },
   { tab: "persona", group: t("settings-assistantsettings.workspace_preference"), anchor: "workspace-preference" },
+  {
+    tab: "persona",
+    group: t("settings-assistantsettings.workspace_cleanup_retention"),
+    hint: words(
+      t("settings-assistantsettings.workspace_cleanup_retention_hint"),
+      t("settings-assistantsettings.workspace_cleanup_retention_off"),
+      t("settings-assistantsettings.workspace_cleanup_retention_immediate"),
+      t("settings-assistantsettings.workspace_cleanup_retention_24h"),
+      t("settings-assistantsettings.workspace_cleanup_retention_168h"),
+    ),
+    anchor: "workspace-cleanup-retention",
+  },
+  {
+    tab: "persona",
+    group: t("workspace-naming.title"),
+    hint: words(
+      t("workspace-naming.base_directory"),
+      t("workspace-naming.task_directory_template"),
+      t("workspace-naming.branch_template"),
+    ),
+    anchor: "workspace-naming",
+  },
   { tab: "persona", group: t("settings-assistantsettings.trust_title"), anchor: "task-trust" },
   {
     tab: "persona",
@@ -141,12 +166,22 @@ const SHARED_INDEX: SearchGroup[] = [
     ["main_supervises", "main-supervises"],
     ["auto_supervision_mode", "auto-supervision-mode"],
     ["supervision_triage", "supervision-triage"],
+    ["supervision_digest", "supervision-digest"],
     ["delivery_gate", "delivery-gate"],
-    ["orchestration_policy", "orchestration-policy"],
     ["claude_interactive", "claude-interactive"],
   ] as const).map(([key, anchor]): SearchGroup => ({
     tab: "persona", group: path(t("settings-assistantsettings.advanced_automation"), t(`settings-assistantsettings.${key}`)), anchor,
   })),
+  {
+    tab: "persona",
+    group: path(t("settings-assistantsettings.advanced_automation"), t("settings-assistantsettings.orchestration_policy")),
+    hint: words(
+      t("settings-assistantsettings.orchestration_policy_guided"),
+      t("settings-assistantsettings.orchestration_policy_model_led"),
+      t("settings-assistantsettings.orchestration_policy_autonomous"),
+    ),
+    anchor: "orchestration-policy",
+  },
   { tab: "persona", group: t("settings-assistantsettings.default_permissions"), hint: words(t("settings-directionnotes.title"), t("settings-directionnotes.permissions")), anchor: "default-permissions" },
   { tab: "persona", group: t("settings-assistantsettings.readonly_mode"), anchor: "readonly-mode" },
   { tab: "persona", group: t("settings-assistantsettings.approval_mirror_main"), anchor: "approval-mirror-main" },
@@ -175,6 +210,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-directionnotes.title"), anchor: "direction-notes" },
   { tab: "persona", group: t("settings-assistantsettings.task_lessons"), hint: t("settings-assistantsettings.task_lessons_hint"), anchor: "task-lessons" },
   { tab: "persona", group: t("settings-repositories.title"), anchor: "repositories" },
+  { tab: "persona", group: t("settings-repositories.mirror_defaults_title"), hint: t("settings-repositories.mirror_defaults_mode_hint"), anchor: "repository-mirror-defaults" },
   { tab: "persona", group: t("settings-skills.title"), anchor: "skills" },
   { tab: "persona", group: t("settings-assistantsettings.machine"), hint: t("settings-assistantsettings.runs_on_title"), anchor: "runs-on-machine" },
   { tab: "persona", group: t("settings-assistantsettings.cwd"), anchor: "runs-on-cwd" },
@@ -238,12 +274,18 @@ const SHARED_INDEX: SearchGroup[] = [
   // Labs: each module's settings by their names and choices (Labs.tsx; the form marks a field's row
   // configuration-<document>-<field>)
   { tab: "labs", group: t("settings-nav.tab_labs"), hint: t("settings-labs.trial"), anchor: "labs" },
+  { tab: "labs", group: path(t("settings-labs.todo_detail_area"), t("settings-labs.todo_detail_title")), anchor: "todo-detail-layout-lab" },
+  { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.verify_drawer_title")), anchor: "verify-drawer-lab" },
+  { tab: "labs", group: path(t("settings-labs.area_task_reviews"), t("settings-labs.review_report_title")), anchor: "review-report-lab" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.todos_v2_title")), anchor: "configuration-assistant-todos-v2-todos_v2" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.tasks_kernel_title")), hint: t("settings-labs.personal_todos_module_title"), anchor: "configuration-assistant-tasks-kernel-tasks_kernel" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.timeline_highlights_title")), anchor: "configuration-assistant-timeline-highlights-timeline_highlights" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.agents_highlights_title")), anchor: "configuration-assistant-agents-highlights-agents_highlights" },
+  { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.worktree_build_cache_title")), hint: t("settings-labs.worktree_build_cache_hint"), anchor: "configuration-assistant-worktree-build-cache-worktree_build_cache" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.terminal_renderer")), hint: words(t("settings-labs.terminal_renderer_standard"), t("settings-labs.terminal_renderer_webgl")), anchor: "configuration-terminal-renderer" },
+  { tab: "labs", group: path(t("settings-labs.area_sidebar"), t("settings-labs.sidebar_derived_nav_title")), hint: t("settings-labs.sidebar_derived_nav_hint"), anchor: "configuration-sidebar-derived-nav-derived_nav" },
   // This hub
+  { tab: "hub", group: t("settings-hubsettings.sharing_title"), hint: words(t("settings-hubsettings.sharing_address"), t("settings-hubsettings.sharing_address_hint")), anchor: "hub-sharing-site" },
   { tab: "hub", group: t("settings-recovery.title"), hint: t("settings-recovery.entry_hint"), anchor: "hub-recovery" },
   { tab: "hub", group: t("settings-hubsettings.version"), hint: words(t("settings-hubsettings.last_check"), t("settings-hubsettings.branch"), t("settings-hubsettings.current_commit"), t("settings-hubsettings.latest_commit")), anchor: "hub-version" },
   { tab: "hub", group: t("settings-hubsettings.channel"), hint: words(t("settings-hubsettings.source"), t("settings-hubsettings.web_dev")), anchor: "hub-channel" },
@@ -252,6 +294,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "hub", group: t("settings-hubsettings.dev_backup"), hint: words(t("settings-hubsettings.backup_folder"), t("settings-hubsettings.backup_retain"), t("settings-hubsettings.backup_contents")), anchor: "hub-dev-backup" },
   { tab: "agents", group: t("settings.turn_changes_card"), hint: t("settings.turn_changes_card_hint"), anchor: "turn-changes-card" },
   { tab: "agents", group: t("settings.show_botmux"), hint: t("settings.show_botmux_hint"), anchor: "botmux-display" },
+  { tab: "agents", group: t("settings.show_raw_botmux"), hint: t("settings.show_raw_botmux_hint"), anchor: "botmux-transcript-format" },
   { tab: "agents", group: t("settings.sort_by_activity"), hint: t("settings.sort_by_activity_hint"), anchor: "agents-sort-by-activity" },
   { tab: "agents", group: t("settings.use_herdr_tab_name"), hint: t("settings.use_herdr_tab_name_hint"), anchor: "herdr-tab-session-name" },
   { tab: "agents", group: t("settings.keep_seen_unread"), hint: t("settings.keep_seen_unread_hint"), anchor: "agents-keep-seen-unread" },
@@ -263,6 +306,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "devices", group: t("settings.device_tokens"), anchor: "devices" },
   { tab: "devices", group: t("settings.revoke"), anchor: "devices" },
   { tab: "devices", group: t("settings-connectdevice.add"), anchor: "devices" },
+  { tab: "devices", group: t("settings-browser-extension.title"), hint: words(t("settings-browser-extension.download"), t("settings-browser-extension.setup"), "Chrome", "Chromium"), anchor: "browser-extension" },
 ];
 
 /** General › Optional features follows the registry, including modules switched off on this browser. */

@@ -263,6 +263,13 @@ type Item struct {
 	// its pictures, or the notice it became (/compact). Set by the node, which ties the transcript's line to the send
 	// (node/echo.go); absent for anything else and from older nodes. docs/protocol/protocol.md "Matching pending messages".
 	ClientMsgID string `json:"client_msg_id,omitempty"`
+	// Withdrawn: Claude Code took this message back before answering it (Esc before any reply): the model never had it,
+	// and Claude put its words back into its input box. Set by the node on every item of the message (its words, its
+	// pictures), from the transcript and the terminal seen together, or from the file alone once a later message hangs
+	// beside it (transcript/withdrawn.go). The items stay for history and search; the apps do not draw them as a sent
+	// message, and the device that sent it gets the words back in its composer. Absent on anything else and from older
+	// nodes. docs/protocol/protocol.md "Withdrawn messages".
+	Withdrawn bool `json:"withdrawn,omitempty"`
 	// FullSize: Text was cut for pages and pushes (it ends in a "truncated, open for the full text" line, in Chinese); the whole of it, this many
 	// bytes, comes from GET /api/v1/sessions/{mid}/{sid}/items/{item id}/full.
 	FullSize int `json:"full_size,omitempty"`
@@ -311,6 +318,12 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// ModelSwitch is the model a switch of the model went to, on the notice Claude Code writes when it confirms one
+	// ("Set model to …"): the id the switch passed (Persona's own live switch, a /model typed into the terminal), else
+	// the name the confirmation gives. The apps draw it as a marker on the next reply, never as a message the owner
+	// typed (#26534). Absent on every other item and from older nodes, which reported a switch as a user message
+	// "/model <id>" followed by that notice.
+	ModelSwitch string `json:"model_switch,omitempty"`
 	// TextLang is the language an assistant text item is written in: "zh", "ja" or "en" (textlang.Of). Set by the
 	// node on every path that hands items to the hub, which forwards it to the apps; they offer Translate under a reply
 	// only when it is not in their language (#21695). Absent when the node can't tell, on other items, and from older
@@ -465,6 +478,11 @@ type ModelRefusal struct {
 	RecoveryExhausted bool       `json:"recovery_exhausted,omitempty"`
 	RecoveryReturning bool       `json:"recovery_returning,omitempty"`
 	RecoveryTried     string     `json:"recovery_tried,omitempty"`
+	// FallbackAnswered: a real reply from FallbackModel followed this refusal record in the transcript (#24015), so the
+	// runtime got past the refusal instead of leaving the refused request pending. The transcript reader sets it; a
+	// newer refusal record replaces the whole value with an unanswered one. Absent from older nodes, which reads as
+	// unanswered: the hub keeps such a session blocked.
+	FallbackAnswered bool `json:"fallback_answered,omitempty"`
 }
 
 // ModelRestore is a pending "back to the configured model" (node session.restore_model, #2528): State
@@ -605,7 +623,7 @@ type Injected struct {
 	// Level classifies supervision: info updates only, triage folds the turn, user is visible.
 	Level   string `json:"level,omitempty"`
 	Kind    string `json:"kind"`              // InjectedTaskNotice | InjectedFollowup | InjectedSystem | InjectedExtensionEvent
-	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed; extension_event: info|warning|critical
+	State   string `json:"state,omitempty"`   // task_notice: done|needs|interrupted|failed; followup: once|daily|interval|wake; system: lost_tasks|supervise|inbox|ask_answered|ask_expired|ask_closed|ask_todo_answered|ask_todo_defaulted|ask_todo_dropped; extension_event: info|warning|critical
 	Title   string `json:"title,omitempty"`   // the task's, the scheduled task's, the inbox item's, the extension event's, what a woken agent waits for, or a question's answers
 	Machine string `json:"machine,omitempty"` // task_notice: where its agent runs (a name)
 	TodoID  string `json:"todo_id,omitempty"` // task_notice: the task, when the hub can tell
@@ -634,13 +652,16 @@ const (
 	CompactionFailed  = "failed"
 )
 
-// Compaction is a compaction the user asked for: State running, done or failed (Error says why).
+// Compaction tracks standalone context maintenance. Compaction within an ordinary turn does not set it.
 type Compaction struct {
 	State      string     `json:"state"`
 	Error      string     `json:"error,omitempty"`
 	StartedAt  time.Time  `json:"started_at"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
+
+// Running reports whether the session is performing standalone context maintenance.
+func (c *Compaction) Running() bool { return c != nil && c.State == CompactionRunning }
 
 // TurnDuration preserves a recorded whole-turn duration and its native association.
 type TurnDuration struct {

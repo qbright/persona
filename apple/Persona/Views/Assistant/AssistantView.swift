@@ -35,6 +35,9 @@ struct AssistantView: View {
     /// Pages pushed by value: the shell's Inbox and Machines (and what they push themselves).
     @State private var path = NavigationPath()
     #if os(iOS)
+    @State private var drawerDirectionChat: SessionKey?
+    #endif
+    #if os(iOS)
     /// The Sidebar layout (#6332): this page is the root of the page beside the sidebar, without a stack of its own; its
     /// pages go on that page's one path (`unifiedPath`), every place a value there, so a pick in the sidebar replaces
     /// what was over the conversation (an Agent, a page) instead of landing under it.
@@ -57,6 +60,8 @@ struct AssistantView: View {
     #endif
     /// The last shell request shown (`ShellState.request`'s serial).
     @State private var handledRequest = 0
+    /// The last first message a space's place handed over (`ShellState.spaceStart`'s serial, #24916).
+    @State private var handledSpaceStart = 0
     /// The leader conversation a direction's page was just opened over from the sidebar (#11516): its becoming current
     /// is not the user leaving the page, which is already over it.
     @State private var directionLanding: SessionKey?
@@ -64,13 +69,15 @@ struct AssistantView: View {
     @State private var places = ShellPlaces()
     /// A first message whose start failed (#1368): it stays on the page until it is sent again or deleted.
     @State private var failedStart = FailedStart.shared
-    @State private var starterLauncher: String?
-    /// The model picked under `starterLauncher` (#11472); nil: its default entry, or nothing picked. Set together with the
-    /// launcher by the starter's model menu (`StarterModesMenu`); the Mac's launcher-only pickers never set it.
-    @State private var starterModel: String?
-    /// Health's own pick with several managers: its conversations are the default's, whichever manager the page shows.
-    @State private var healthLauncher: String?
-    @State private var healthModel: String?
+    /// What the composer has picked for the next conversation (`AssistantStarterPicks`): the launcher, its model
+    /// (#11472; set together by the starter's model menu, `StarterModesMenu`; the Mac's launcher-only pickers never set
+    /// it), Health's own pair, and the effort. This window's, so Health's own place — pushed inside More in the Tab Bar
+    /// layout, where it is not this page's child — picks the launcher this page then starts the conversation on
+    /// (#24916).
+    @Environment(AssistantStarterPicks.self) private var windowPicks: AssistantStarterPicks?
+    /// Where the picks go for a page built outside `RootView`: a unit test, a preview, the debug hosting controller.
+    @State private var ownPicks = AssistantStarterPicks()
+    private var picks: AssistantStarterPicks { windowPicks ?? ownPicks }
     @State private var showKnowledge = false
     @State private var showRoutines = false
     @State private var showTodos = false
@@ -107,7 +114,22 @@ struct AssistantView: View {
     #endif
     /// Permission mode for new conversations ("" = the launcher's own), remembered across launches.
     @StoredValue("assistant.newMode") private var starterMode = ""
-    @State private var starterEffort: (space: String?, value: String)?
+    /// The effort picked for the next conversation, and the page it was picked on (`AssistantStarterPicks.effort`).
+    private var starterEffort: (space: String?, value: String)? {
+        get { picks.effort }
+        nonmutating set { picks.effort = newValue }
+    }
+    private var starterLauncher: String? {
+        get { picks.launcher }
+        nonmutating set { picks.launcher = newValue }
+    }
+    private var starterModel: String? {
+        get { picks.model }
+        nonmutating set { picks.model = newValue }
+    }
+    /// The picks as bindings, for the composers that write them.
+    private var starterLauncherBinding: Binding<String?> { picks.launcherBinding }
+    private var starterModelBinding: Binding<String?> { picks.modelBinding }
 
     private var current: SessionKey? { model.assistantCurrent }
 
@@ -127,6 +149,23 @@ struct AssistantView: View {
         #endif
         return shell?.request
     }
+
+    private var sidebarDirectionAgent: SessionKey? {
+        if let shell { return shell.sidebarDirectionAgent }
+        #if os(iOS)
+        return padRouter?.sidebarDirectionAgent
+        #else
+        return nil
+        #endif
+    }
+
+    #if os(iOS)
+    private var directionChat: Binding<SessionKey?> {
+        guard let unified else { return $drawerDirectionChat }
+        @Bindable var sidebar = unified
+        return $sidebar.directionAgent
+    }
+    #endif
 
     var body: some View {
         #if DEBUG || PERF_SIGNPOST
@@ -184,6 +223,7 @@ struct AssistantView: View {
                                     // The conversation, not the page pushed over it (the same one open: no change to see).
                                     if places { leavePlace() }
                                 },
+                                openDirectionAgent: { openSidebarDirectionAgent($0) },
                                 newConversation: { newConversation(); drawer.close(); if places { leavePlace() } },
                                 // The iPad's column: places, each keeping its stack (`show`, docs/design/sidebar-navigation.md).
                                 openProfile: places ? { show(.profile) } : { drawer.close(); navPath.wrappedValue.append(AssistantProfileRootRoute()) },
@@ -201,12 +241,14 @@ struct AssistantView: View {
                                 },
                                 onOverview: places ? { show(.overview) } : nil,
                                 onMachines: places ? { show(.machines) } : nil,
+                                openTerminal: places ? { show(.terminal) } : nil,
                                 onOpenExtension: places ? { show(.extensionPage($0)) } : { r in drawer.close(); openedExtension = r },
                                 openHealth: places ? { show(.health) } : { drawer.close(); enterHealth() },
                                 openSpace: places ? { show(.space($0)) } : { slug in drawer.close(); enterSpace(slug) },
                                 openNewSpace: places ? { show(.newSpace) } : { drawer.close(); backToRoot(); present(.newSpace) },
                                 openRecordingsPage: Self.recordingsPage(places ? { show(.recordings) } : { drawer.close(); showRecordings = true }),
-                                openStarred: sidebarStars)
+                                openStarred: sidebarStars,
+                                openPublishedPages: { show(.publishedPages) })
     }
 
     private var sidebarStars: (() -> Void)? {
@@ -262,11 +304,21 @@ struct AssistantView: View {
         #endif
     }
 
+    /// A direction chat is pushed by view, outside the value path.
+    private var agentNavigationDepth: Int {
+        let depth = navPath.wrappedValue.count
+        #if os(iOS)
+        return directionChat.wrappedValue == nil ? depth : depth + 1
+        #else
+        return depth
+        #endif
+    }
+
     /// Nothing pushed on the page: the sidebar's drag only works here (pushed pages have their own back swipe).
     private var atRoot: Bool {
         var pushed = showKnowledge || showRoutines || showTodos || openedExtension != nil || showHealth || showRecordings
             || openedSpace != nil
-            || !navPath.wrappedValue.isEmpty
+            || agentNavigationDepth != 0
         #if DEBUG
         pushed = pushed || showAvatars
         #endif
@@ -308,8 +360,8 @@ struct AssistantView: View {
             } else if shell != nil || drawerPage || phonePage {
                 // A phone's page at regular width too (iPhone Duo open, either layout; #3680, #3641): the iPhone's new
                 // conversation, with what needs the user over the composer. The iPad keeps `AssistantHome`.
-                ShellHome(pending: shownStart, error: shownFailure?.reason, cleared: showsClearedMain, launcher: $starterLauncher,
-                          launcherModel: $starterModel, mode: $starterMode,
+                ShellHome(pending: shownStart, error: shownFailure?.reason, cleared: showsClearedMain, launcher: starterLauncherBinding,
+                          launcherModel: starterModelBinding, mode: $starterMode,
                           effort: effortBinding(in: nil), openInbox: openFromOutside,
                           onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
                           resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }) { text, images in
@@ -322,8 +374,8 @@ struct AssistantView: View {
                     #endif
                 }
             } else {
-                AssistantHome(pending: shownStart, error: shownFailure?.reason, cleared: showsClearedMain, launcher: $starterLauncher,
-                              launcherModel: $starterModel, mode: $starterMode,
+                AssistantHome(pending: shownStart, error: shownFailure?.reason, cleared: showsClearedMain, launcher: starterLauncherBinding,
+                              launcherModel: starterModelBinding, mode: $starterMode,
                               effort: effortBinding(in: nil),
                               onTokenUsage: { navPath.wrappedValue.append(MachineListRoute(section: .tokens)) },
                               resend: { resend(shownFailure) }, delete: { deleteFailed(shownFailure) }) { text, images in
@@ -337,6 +389,9 @@ struct AssistantView: View {
     /// The root with its top bar, the lift layer and the pages it pushes: split from `stack` for Xcode 26.0 (#5333).
     private var dressedRoot: some View {
         AnyView(rootPage)
+        #if os(iOS)
+        .pushedAgentChat(directionChat)
+        #endif
         .navigationDestination(isPresented: $showKnowledge) { KnowledgeView() }
         .navigationDestination(isPresented: $showRecordings) {
             RecordingsPage()
@@ -356,6 +411,7 @@ struct AssistantView: View {
             DirectionPage(id: $0.id)
                 .modifier(InboxDestinationEnvironment(chat: inboxChatPush, openFeishu: { navPath.wrappedValue.append($0) }))
         }
+        .navigationDestination(for: HubLinkSheet.self) { $0.destination.environment(\.detailPushed, true) }
         .navigationDestination(isPresented: $showHealth) { healthPage }
         .navigationDestination(item: $openedSpace) { spacePage($0) }
         .modifier(ShellDestinations(path: $path, enabled: placesByValue && !embedded, inboxChat: inboxChatPush))
@@ -403,6 +459,7 @@ struct AssistantView: View {
         }
         // A space conversation's categories under the bar (#13500); the conversation leaves their height free.
         .overlay(alignment: .top) { spaceCategories }
+        // The progress summary the hub pins is no longer drawn here (#25535): the capsule row's Summary entry opens it.
         .environment(\.assistantTopExtra, currentSpace == nil ? 0 : categoriesHeight)
         #if os(iOS)
         // A message pressed in the conversation, over the bar too: the whole page dims (#3188).
@@ -460,6 +517,23 @@ struct AssistantView: View {
                 handledRequest = serial
                 show(request?.page)
             }
+            .onChange(of: sidebarDirectionAgent, initial: true) { _, key in
+                guard let key else { return }
+                shell?.sidebarDirectionAgent = nil
+                #if os(iOS)
+                padRouter?.sidebarDirectionAgent = nil
+                #endif
+                openSidebarDirectionAgent(key)
+            }
+            // A space's own place (Health's, #24916) handed its first message over: the start, the message coming and
+            // a failure all belong here. Each ask once, as the requests above.
+            .onChange(of: shell?.spaceStart?.serial) { _, serial in
+                guard let serial, serial > handledSpaceStart, let ask = shell?.spaceStart?.ask else { return }
+                handledSpaceStart = serial
+                if let again = ask.resending { resend(again) } else { Task { await start(ask.text, ask.images, space: ask.space) } }
+            }
+            // A space's place holds its composer while a start runs, as this page holds its own.
+            .onChange(of: pending != nil, initial: true) { _, running in shell?.starting = running }
             .onChange(of: atRoot, initial: true) { _, root in
                 shell?.chatAtRoot = root
                 // Back out of a place by the user: it starts at its root next time.
@@ -522,9 +596,16 @@ struct AssistantView: View {
             .onChange(of: activeFoldPlace) { _, page in
                 if !leaving { foldNav?.recordPlace(page, tree: builtTree, shown: shownTree) }
             }
-            .onChange(of: navPath.wrappedValue.count) { _, depth in
+            .onChange(of: agentNavigationDepth) { _, depth in
                 if !leaving { foldNav?.assistantPathDepthChanged(depth, tree: builtTree, shown: shownTree) }
             }
+            #if os(iOS)
+            .onChange(of: directionChat.wrappedValue) { old, key in
+                if let old, key == nil, !leaving {
+                    foldNav?.dismissDirectionAgent(old, tree: builtTree, shown: shownTree)
+                }
+            }
+            #endif
             .onAppear { restoreFoldNavigationIfNeeded() })
     }
 
@@ -667,15 +748,25 @@ struct AssistantView: View {
     /// forwarding this environment value to its destination pages.
     private var inboxChatPush: ((InboxChatRoute) -> Void)? {
         guard placesByValue else { return nil }
-        return { route in
-            #if DEBUG
-            ShellTrace.shared.note("inbox chat push place=\(String(describing: places.current))")
-            #endif
+        return { pushAgent($0) }
+    }
+
+    private func pushAgent(_ route: InboxChatRoute, fromDirection: Bool = false) {
+        #if DEBUG
+        ShellTrace.shared.note("inbox chat push place=\(String(describing: places.current))")
+        #endif
+        #if os(iOS)
+        if fromDirection {
+            directionChat.wrappedValue = route.key
+        } else {
             navPath.wrappedValue.append(route)
-            if !leaving {
-                foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: navPath.wrappedValue.count,
-                                              tree: builtTree, shown: shownTree)
-            }
+        }
+        #else
+        navPath.wrappedValue.append(route)
+        #endif
+        if !leaving {
+            foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: agentNavigationDepth,
+                                          fromDirection: fromDirection, tree: builtTree, shown: shownTree)
         }
     }
 
@@ -737,13 +828,36 @@ struct AssistantView: View {
                     show(place)
                 }
                 if let agent = restore.agent {
-                    navPath.wrappedValue.append(InboxChatRoute(key: agent.key, manager: agent.manager))
-                    foldNav.recordAssistantAgent(key: agent.key, manager: agent.manager,
-                                                 depth: navPath.wrappedValue.count,
-                                                 tree: builtTree, shown: shownTree)
+                    pushAgent(InboxChatRoute(key: agent.key, manager: agent.manager), fromDirection: agent.fromDirection)
                 }
             }
         }
+    }
+
+    /// A worker or filed Agent is a drill-down over the selected Assistant conversation.
+    private func openSidebarDirectionAgent(_ key: SessionKey) {
+        // A wide column can be beside another page. Keep its sidebar picks on their existing route.
+        if taskDetailByValue && (!atRoot || unified?.atRoot != true) {
+            openTodoAgentChat(key, in: model)
+            return
+        }
+        let chat: ((InboxChatRoute) -> Void)? = placesByValue ? { route in
+            if atRoot && unified?.atRoot != false {
+                pushAgent(route, fromDirection: true)
+                return
+            }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                leavePlace()
+                backToRoot()
+                pushAgent(route, fromDirection: true)
+            }
+        } : nil
+        underDrawer {
+            openTodoAgentChat(key, in: model, push: conversationAgentPush(chat))
+        }
+        if activeDrawer.isOut { activeDrawer.close() }
     }
 
     /// A page the shell asked for (the drawer, the home page): from the conversation's root, so back comes to it. A place
@@ -758,6 +872,13 @@ struct AssistantView: View {
         // A To-dos place the sidebar picked (#10465): To-dos opens on it at its root, what it kept being the place
         // before's. Its own row is All To-dos where To-dos is the place in front.
         let fresh = page == .todos && TodoWorkspace.shared.opening(inFront: todosInFront)
+        // The Tab Bar layout keeps Health inside More, where its card opens it (#24916, `HealthPlacePage`): a route to
+        // it from anywhere else (the drawer in the other layouts, `-openShellPage health`, a deep link) lands there too.
+        if let shell, shell.tabBar, page == .health, healthShellPage != nil {
+            shell.openInMore(.health)
+            if shell.drawer.isOut { shell.drawer.close() }
+            return
+        }
         #if os(iOS)
         if embedded, let unified { return showRoot(page, in: unified, fresh: fresh) }
         #endif
@@ -788,11 +909,13 @@ struct AssistantView: View {
             case .inbox: navPath.wrappedValue.append(ShellRoute.inbox)
             case .todos: navPath.wrappedValue.append(ShellRoute.todos)
             case .machines: navPath.wrappedValue.append(ShellRoute.machines)
+            case .terminal: navPath.wrappedValue.append(ShellRoute.terminal)
             case .extensionPage(let r): navPath.wrappedValue.append(ShellRoute.extensionPage(r))
             case .health: enterHealth()
             case .space(let slug): enterSpace(slug)
             case .newSpace: present(.newSpace)
             case .recordings: if placesByValue { navPath.wrappedValue.append(ShellRoute.recordings) } else { showRecordings = true }
+            case .publishedPages: navPath.wrappedValue.append(ShellRoute.publishedPages)
             case .conversation: break // back at the conversation (`backToRoot`), the place's path kept (`ShellPlaces`)
             case .messages: navPath.wrappedValue.append(SidebarRoute.messages)
             }
@@ -1078,6 +1201,7 @@ struct AssistantView: View {
         openedSpace = nil
         showRecordings = false
         #if os(iOS)
+        directionChat.wrappedValue = nil
         // A task pushed beside the sidebar (regular width, `detailPresentation`) is a page of this stack too: going
         // back to the root, or to another conversation, takes it away (else the next chat would push it again). A
         // phone's task sheet stays as it was.
@@ -1143,10 +1267,10 @@ struct AssistantView: View {
     /// held by it had nothing on the space's page saying why.
     private func spaceFailure(_ space: String) -> FailedStart.Message? { failedStart.own(space: space) }
 
-    /// Health's launcher pick: home's with one manager. A space's home shares it on purpose (#13500): every space runs
-    /// on the default manager as Health does, with Health's launcher setting as the fallback, so one pick serves them.
-    private var healthLauncherPick: Binding<String?> { model.managerRoster?.isMulti == true ? $healthLauncher : $starterLauncher }
-    private var healthModelPick: Binding<String?> { model.managerRoster?.isMulti == true ? $healthModel : $starterModel }
+    /// Health's launcher pick, and a space home's (`AssistantStarterPicks.healthLauncher`): Health's launcher setting
+    /// is the fallback behind it (`startChoice`).
+    private var healthLauncherPick: Binding<String?> { picks.healthLauncherBinding(multi: model.managerRoster?.isMulti == true) }
+    private var healthModelPick: Binding<String?> { picks.healthModelBinding(multi: model.managerRoster?.isMulti == true) }
 
     /// Resend on a failed first message (the one this page shows, `shownFailure`, or a space page's own): the op id a
     /// chat's Resend would choose (`FailedStart.resendOp`), then the start.
@@ -1166,25 +1290,11 @@ struct AssistantView: View {
         }
     }
 
-    private func deleteFailed(_ m: FailedStart.Message?) {
-        model.readiness.failure = nil
-        guard let m else { return }
-        withAnimation(Theme.Motion.standard) { failedStart.clear { $0 == m } }
-        // As a chat's Delete (#4626): Undo puts it back on its page.
-        model.toast = .messageDeleted { [failedStart] in
-            withAnimation(Theme.Motion.standard) { failedStart.fail(m) }
-        }
-    }
+    /// As a chat's Delete (#4626): Undo puts it back on its page. Shared with a space's own place, which draws one too
+    /// (`deleteFailedStart`).
+    private func deleteFailed(_ m: FailedStart.Message?) { deleteFailedStart(m, in: model, store: failedStart) }
 
-    private func effortBinding(in space: String?) -> Binding<String> {
-        Binding(get: { starterEffort?.space == space ? starterEffort?.value ?? "" : "" }, set: { value in
-            if value.isEmpty {
-                if starterEffort?.space == space { starterEffort = nil }
-            } else {
-                starterEffort = (space, value)
-            }
-        })
-    }
+    private func effortBinding(in space: String?) -> Binding<String> { picks.effortBinding(in: space) }
 
     private func startChoice(space: String?, api: APIClient, includeEffort: Bool, main: Bool) -> FailedStart.Choice {
         let pick = AssistantStarterChoice.request(launcher: space == nil ? starterLauncher : healthLauncherPick.wrappedValue,
@@ -2004,6 +2114,7 @@ struct StarterComposer: View {
         }
         #if os(iOS)
         .modifier(attachHost)
+        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: $focused)
         // The Photos library warmed off the main thread, as a conversation's composer does (#4250).
         .task { if attachOpener != nil { AttachLibrary.prewarm() } }
         .modifier(ComposerCaptureSheets(camera: $showCamera, module: $moduleSheet, scan: $showScan, pages: { addScan($0) }) { add($0) })
@@ -2190,6 +2301,9 @@ struct BeautifulStarterComposer: View {
             // The assistant runs on its machine (the hub's unless set otherwise): files go to that one's temp directory.
             upload(urls)
         }
+        #if os(iOS)
+        .starterComposerKeyboard(model, request: uploadDest == nil && space == nil ? model.starterComposerFocus : nil, focused: $focused)
+        #endif
         .onChange(of: picks) { _, items in
             Task {
                 guard !items.isEmpty else { return }
@@ -2207,6 +2321,23 @@ struct BeautifulStarterComposer: View {
         }
     }
 }
+
+#if os(iOS)
+private extension View {
+    /// A widget may open the app before the field can become first responder. Keep the request through a tree swap.
+    func starterComposerKeyboard(_ model: AppModel, request: UUID?, focused: FocusState<Bool>.Binding) -> some View {
+        tabActiveTask(id: request) {
+            guard let request, model.assistantCurrent == nil, model.starterComposerFocus == request else { return }
+            for _ in 0..<10 {
+                focused.wrappedValue = true
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                if focused.wrappedValue { break }
+            }
+            if model.starterComposerFocus == request { model.starterComposerFocus = nil }
+        }
+    }
+}
+#endif
 
 /// Tool activity in the assistant: one quiet line ("Tools 4 · Run 3 · Read 1"), expandable to the steps.
 struct AssistantToolsRow: View {

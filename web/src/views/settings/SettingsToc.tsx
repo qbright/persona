@@ -16,6 +16,7 @@ import {
 import { t } from "../../i18n";
 import { cx } from "../../ui/atoms";
 import { scrollBehavior } from "../../ui/stream/motion";
+import { useSidewaysRow } from "../../ui/use-sideways-row";
 
 /** Minimum scroller inner width (px) to render the sticky right-rail outline beside the 760px form column. */
 export const TOC_WIDE_MIN_WIDTH = 1040;
@@ -354,6 +355,7 @@ function scrollPillIntoStrip(strip: HTMLElement, pill: HTMLElement) {
 function SettingsTocShell({ header, contentStyle, children }: { header?: ReactNode; contentStyle?: React.CSSProperties; children: ReactNode }) {
   const { mode, chapters, activeId, scrollTo } = useContext(SettingsTocContext);
   const pillsStripRef = useRef<HTMLDivElement>(null);
+  const pillsRow = useSidewaysRow({ ref: pillsStripRef });
   const pillRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
   // Keep the active pill visible within the horizontal strip without calling scrollIntoView,
@@ -377,7 +379,7 @@ function SettingsTocShell({ header, contentStyle, children }: { header?: ReactNo
           className="sticky top-0 z-10 border-b border-line/60 bg-canvas/90 px-5 py-2 backdrop-blur-sm sm:px-8"
         >
           <div
-            ref={pillsStripRef}
+            ref={pillsRow}
             className="mx-auto flex max-w-[760px] items-center gap-1.5 overflow-x-auto scrollbar-none"
           >
             {chapters.map((chapter) => {
@@ -443,6 +445,7 @@ function SettingsTocShell({ header, contentStyle, children }: { header?: ReactNo
                   <li key={chapter.id}>
                     <button
                       type="button"
+                      title={chapter.title}
                       onClick={() => scrollTo(chapter.id)}
                       aria-current={active ? "location" : undefined}
                       className={cx(
@@ -453,7 +456,7 @@ function SettingsTocShell({ header, contentStyle, children }: { header?: ReactNo
                           : "border-transparent text-ink-3 hover:border-line-strong hover:text-ink-2",
                       )}
                     >
-                      {chapter.title}
+                      <span data-settings-toc-label="">{chapter.title}</span>
                     </button>
                   </li>
                 );
@@ -498,6 +501,9 @@ export function ChaptersWatched({ onChange, children }: { onChange: () => void; 
 /** Tracks whether we are already inside a top-level <Group> so nested groups do not register duplicate TOC entries. */
 export const InsideTocGroupContext = createContext(false);
 
+/** Suppresses TOC registration for hidden/inactive kept-alive subtrees (e.g. inactive Models sub-view panels). */
+export const TocHiddenContext = createContext(false);
+
 /** Registers a top-level <Group> directly into SettingsToc as its single source of truth when autoGroupToc is active. */
 export function useTocItem(
   id: string,
@@ -505,15 +511,17 @@ export function useTocItem(
   titleRef: RefObject<HTMLElement | null>,
   enabled: boolean,
   titleDep: unknown,
+  explicitTitle?: string,
 ): { mode: TocMode; autoGroupToc: boolean } {
   const { mode, autoGroupToc, register } = useContext(SettingsTocContext);
   const insideGroup = useContext(InsideTocGroupContext);
+  const hiddenByContext = useContext(TocHiddenContext);
 
   useLayoutEffect(() => {
     const element = sectionRef.current;
-    if (!autoGroupToc || !enabled || insideGroup || !element) return;
+    if (!autoGroupToc || !enabled || insideGroup || hiddenByContext || !element) return;
     if (element.closest("[hidden]")) return;
-    const text = titleRef.current?.textContent?.trim() ?? "";
+    const text = (explicitTitle ?? titleRef.current?.textContent ?? "").trim();
     if (!text) return;
     element.setAttribute("data-toc-group", text);
     const unregister = register({ id, title: text, element });
@@ -521,7 +529,7 @@ export function useTocItem(
       element.removeAttribute("data-toc-group");
       unregister();
     };
-  }, [autoGroupToc, enabled, insideGroup, id, register, sectionRef, titleRef, titleDep]);
+  }, [autoGroupToc, enabled, insideGroup, hiddenByContext, id, register, sectionRef, titleRef, titleDep, explicitTitle]);
 
   return { mode, autoGroupToc };
 }

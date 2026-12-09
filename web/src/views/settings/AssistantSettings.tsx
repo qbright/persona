@@ -14,6 +14,7 @@ import { applyAssistantDictationConfig, type DictationMode } from "../../lib/dic
 import type { HubExtension } from "../../lib/extensions";
 import { MANAGER_HEADER, useKnownDefault } from "../../lib/manager-choice";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
+import { WORKSPACE_NAMING_VERSION } from "../../lib/workspace-naming";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
 import { PERMISSION_MODES } from "../../lib/session-actions";
 import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
@@ -34,10 +35,23 @@ import { SkillsGroup } from "./Skills";
 import { lazyPage } from "../../lib/lazy-page";
 import { textareaClass } from "../assistant/parts";
 import { MemoryDialog, MemoryRow } from "./AssistantMemory";
+import { MemoryDreams } from "./MemoryDreams";
 import { PersonaAvatar, usePersona } from "../assistant/Persona";
 import { TaskTrust } from "./TaskTrust";
 import { DirectionNotes, directionNotesDeps } from "./DirectionNotes";
 import { PageBoundary } from "../PageBoundary";
+import {
+  fetchModelLedBundlePreview,
+  hasPendingBundleItems,
+  type ModelLedBundleApplyResult,
+  type ModelLedBundlePreview,
+} from "../../lib/model-led-bundle";
+import { captureTaskTrustScope, emitTaskTrust, taskTrustLedger } from "../../lib/task-trust";
+import { ModelLedBundleEntryRow } from "./ModelLedBundleEntry";
+import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "./OrchestrationPolicyControl";
+import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow } from "./WorkspaceCleanupRetention";
+
+const ModelLedBundleDialog = lazyPage(() => import("./ModelLedBundleDialog").then((m) => m.ModelLedBundleDialog));
 
 const StandingAuthorizations = lazyPage(() => import("./StandingAuthorizations").then((m) => m.StandingAuthorizations));
 const OutboundMessages = lazyPage(() => import("./OutboundMessages").then((m) => m.OutboundMessages));
@@ -79,6 +93,7 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile {
   start_requested_tasks?: boolean;
   workspace_naming_version?: string;
   task_workspace_preference?: "prefer-existing" | "prefer-new";
+  workspace_cleanup_retention?: string;
   /** "Fold background rounds" (#4314, docs/assistant/assistant.md "Background rounds"): on by default; unset from a hub before it (on). */
   main_background_folded?: boolean;
   fold_routine_relay_replies?: boolean;
@@ -141,10 +156,16 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile {
    *  "outcomes" (results and decisions, no routine check-ins) or "off"; unset from a hub before it. */
   auto_supervision_mode?: string;
   supervision_triage?: boolean;
+  /** Opt-in routine supervision digest (#24025); absent from a hub before it. */
+  supervision_digest_enabled?: boolean;
+  supervision_batch_minutes?: number;
+  supervision_todo_interval_minutes?: number;
+  supervision_dedup_window_minutes?: number;
   /** Three-tier PR/Issue delivery closeout gate (#12034): "off", "merged" (default), or "live"; unset from a hub before it. */
   delivery_gate?: string;
-  /** Task orchestration policy: "guided" (default) or "model_led"; unset from a hub before it. */
+  /** Task orchestration policy: "guided" (default), "model_led", or "autonomous"; unset from a hub before it. */
   orchestration_policy?: string;
+  autopull_idle_directions?: boolean;
   /** Days a closed session stays listed before it archives itself (#3618, docs/assistant/todos.md "Closed sessions
    *  archive themselves"): 0 is never, at most 3650; unset from a hub before it. */
   archive_closed_days?: number;
@@ -195,8 +216,6 @@ const reminderWords = (m: number) =>
 const MEETING_ROLES = ["off", "listener", "participant"] as const;
 /** `delivery_gate`'s values, in the picker's order. */
 const DELIVERY_GATES = ["off", "merged", "live"] as const;
-/** `orchestration_policy`'s values, in the picker's order. */
-const ORCHESTRATION_POLICIES = ["guided", "model_led"] as const;
 /** `auto_supervision_mode`'s values, in the picker's order; a hub that has only the older switch offers the first and last. */
 const SUPERVISION_MODES = ["all", "outcomes", "off"] as const;
 const LEGACY_SUPERVISION_MODES = ["all", "off"] as const;
@@ -261,6 +280,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const hasInboxSources = useInboxSourcesShown() === true;
   const machines = useStore((s) => s.machines);
   const [info, setInfo] = useState<AssistantState | null>(null);
+  const workspaceSettingsInModule = info?.tasks_kernel === true && moduleOn("task-workspace");
   const [dictationBusy, setDictationBusy] = useState(false);
   const [speechServices, setSpeechServices] = useState<HubExtension[]>([]);
   useEffect(() => {
@@ -341,6 +361,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [readonlyBusy, setReadonlyBusy] = useState(false);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
+  const [workspaceRetentionBusy, setWorkspaceRetentionBusy] = useState(false);
   const setWorkspacePreference = async (value: "prefer-existing" | "prefer-new") => {
     setWorkspaceBusy(true);
     try {
@@ -350,6 +371,27 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setWorkspaceBusy(false); }
+  };
+  const setWorkspaceCleanupRetention = async (value: string) => {
+    if (!info || info.manager !== manager || workspaceRetentionBusy) return;
+    if (value === resolveWorkspaceCleanupRetention(info.workspace_cleanup_retention)) return;
+    const previous = info.workspace_cleanup_retention;
+    setWorkspaceRetentionBusy(true);
+    setInfo((i) => i ? { ...i, workspace_cleanup_retention: value } : i);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { workspace_cleanup_retention: value } });
+      if (!mountedRef.current) return;
+      if (r.manager !== manager || r.workspace_cleanup_retention !== value) {
+        throw new Error(t("settings-assistantsettings.workspace_cleanup_retention_unconfirmed"));
+      }
+      setInfo((i) => i ? { ...i, workspace_cleanup_retention: r.workspace_cleanup_retention } : i);
+    } catch (e) {
+      if (!mountedRef.current) return;
+      setInfo((i) => i ? { ...i, workspace_cleanup_retention: previous } : i);
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      if (mountedRef.current) setWorkspaceRetentionBusy(false);
+    }
   };
   const setPermission = async (mode: string) => {
     setPermissionBusy(true);
@@ -384,15 +426,91 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   };
 
   const [orchestrationBusy, setOrchestrationBusy] = useState(false);
-  const setOrchestrationPolicy = async (policy: string) => {
+  const [bundlePreview, setBundlePreview] = useState<ModelLedBundlePreview | null>(null);
+  const [bundleOpen, setBundleOpen] = useState(false);
+  const [bundleLoading, setBundleLoading] = useState(false);
+  const [autonomousConfirmOpen, setAutonomousConfirmOpen] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const saveOrchestrationPolicyDirectly = async (policy: string, confirmAutonomous?: boolean) => {
+    const payload = confirmAutonomous
+      ? { orchestration_policy: policy, confirm_autonomous: true }
+      : { orchestration_policy: policy };
+    const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: payload });
+    if (!mountedRef.current) return;
+    if (r.manager !== manager || r.orchestration_policy !== policy) throw new Error(t("settings-assistantsettings.orchestration_policy_unconfirmed"));
+    setInfo((i) => i ? { ...i, orchestration_policy: r.orchestration_policy } : i);
+  };
+  const setOrchestrationPolicy = async (policy: OrchestrationPolicy) => {
+    if (orchestrationBusy || policy === info?.orchestration_policy) return;
+    if (policy === "autonomous") {
+      setAutonomousConfirmOpen(true);
+      return;
+    }
     setOrchestrationBusy(true);
     try {
-      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { orchestration_policy: policy } });
-      if (r.manager !== manager || r.orchestration_policy !== policy) throw new Error(t("settings-assistantsettings.orchestration_policy_unconfirmed"));
-      setInfo((i) => i ? { ...i, orchestration_policy: r.orchestration_policy } : i);
+      if (policy === "model_led" && info?.orchestration_policy !== "model_led" && info?.orchestration_policy !== "autonomous") {
+        const preview = await fetchModelLedBundlePreview(manager);
+        if (!mountedRef.current) return;
+        if (preview && preview.manager === manager && hasPendingBundleItems(preview)) {
+          setBundlePreview(preview);
+          setBundleOpen(true);
+          return;
+        }
+      }
+      await saveOrchestrationPolicyDirectly(policy);
     } catch (e) {
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
-    } finally { setOrchestrationBusy(false); }
+      if (mountedRef.current) toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { if (mountedRef.current) setOrchestrationBusy(false); }
+  };
+  const confirmAutonomousPolicy = async () => {
+    if (orchestrationBusy) return;
+    setOrchestrationBusy(true);
+    try {
+      await saveOrchestrationPolicyDirectly("autonomous", true);
+    } catch (e) {
+      if (mountedRef.current) toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally {
+      if (mountedRef.current) {
+        setOrchestrationBusy(false);
+        setAutonomousConfirmOpen(false);
+      }
+    }
+  };
+  const openModelLedBundle = async () => {
+    if (bundleLoading || orchestrationBusy || info?.manager !== manager) return;
+    setBundleLoading(true);
+    try {
+      const preview = await fetchModelLedBundlePreview(manager);
+      if (!mountedRef.current) return;
+      if (!preview || preview.manager !== manager || !hasPendingBundleItems(preview)) {
+        toast(t("settings-assistantsettings.model_led_bundle_all_met_toast"), "info");
+        return;
+      }
+      setBundlePreview(preview);
+      setBundleOpen(true);
+    } catch (e) {
+      if (mountedRef.current) toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { if (mountedRef.current) setBundleLoading(false); }
+  };
+  const applyBundleResult = (result: ModelLedBundleApplyResult) => {
+    setInfo((i) => i ? {
+      ...i,
+      orchestration_policy: result.orchestration_policy,
+      agent_card_supervision: result.agent_card_supervision,
+      agent_cards_to_owner: result.agent_card_supervision === "off",
+      task_lessons: result.task_lessons,
+      auto_supervision_mode: result.auto_supervision_mode,
+      auto_supervision_messages: result.auto_supervision_mode !== "off",
+      autopull_idle_directions: result.autopull_idle_directions,
+      supervision_batch_minutes: result.supervision_batch_minutes,
+    } : i);
+    if (result.added_trust_keys && result.added_trust_keys.length > 0) {
+      emitTaskTrust(taskTrustLedger(captureTaskTrustScope(manager)), true);
+    }
   };
 
   const [agentCardSupervisionBusy, setAgentCardSupervisionBusy] = useState(false);
@@ -443,6 +561,28 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setSupervisionTriageBusy(false); }
+  };
+
+  const [digestBusy, setDigestBusy] = useState(false);
+  const supportsDigest = typeof info?.supervision_digest_enabled === "boolean" &&
+    typeof info.supervision_batch_minutes === "number" &&
+    typeof info.supervision_todo_interval_minutes === "number" &&
+    typeof info.supervision_dedup_window_minutes === "number";
+  const saveDigest = async (patch: { supervision_digest_enabled?: boolean; supervision_batch_minutes?: number; supervision_todo_interval_minutes?: number; supervision_dedup_window_minutes?: number }) => {
+    if (!info) return;
+    const previous = info;
+    setInfo((i) => i ? { ...i, ...patch } : i);
+    setDigestBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+      if (r.manager !== manager || Object.entries(patch).some(([key, value]) => r[key as keyof AssistantState] !== value)) {
+        throw new Error(t("settings-assistantsettings.supervision_digest_unconfirmed"));
+      }
+      setInfo((i) => i ? { ...i, ...r } : i);
+    } catch (e) {
+      setInfo(previous);
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setDigestBusy(false); }
   };
 
   const [guardBusy, setGuardBusy] = useState(false);
@@ -833,11 +973,11 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     (typeof info?.cache_keepalive_max === "number" && info.cache_keepalive_max !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max);
   const workGuideCustomized = info?.work_guide === false;
   const hasAdvancedAutomation = typeof info?.main_supervises_own_tasks === "boolean" || supervisionMode !== undefined ||
-    typeof info?.supervision_triage === "boolean" || typeof info?.delivery_gate === "string" ||
+    typeof info?.supervision_triage === "boolean" || typeof info?.supervision_digest_enabled === "boolean" || typeof info?.delivery_gate === "string" ||
     typeof info?.orchestration_policy === "string" || typeof info?.claude_interactive === "boolean" ||
     cacheKeepaliveCustomized || workGuideCustomized;
   const advancedAutomationCustomized = info?.main_supervises_own_tasks === true ||
-    (supervisionMode !== undefined && supervisionMode !== "all") || info?.supervision_triage === true ||
+    (supervisionMode !== undefined && supervisionMode !== "all") || info?.supervision_triage === true || info?.supervision_digest_enabled === true ||
     (typeof info?.delivery_gate === "string" && info.delivery_gate !== "merged") ||
     (typeof info?.orchestration_policy === "string" && info.orchestration_policy !== "guided") || info?.claude_interactive === true ||
     cacheKeepaliveCustomized || workGuideCustomized;
@@ -992,10 +1132,28 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
             <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
           </select>
         </Row>
+        <WorkspaceCleanupRetentionRow
+          value={info?.workspace_cleanup_retention}
+          disabled={!info || info.manager !== manager || workspaceRetentionBusy}
+          onChange={(val) => void setWorkspaceCleanupRetention(val)}
+        />
         <TaskTrust manager={manager} machineName={(id) => machines.find((machine) => machine.id === id)?.name || id} />
       </Group>
 
-      {info?.tasks_kernel === true && moduleOn("task-workspace") ? (
+      {info?.manager === manager && info.workspace_naming_version === WORKSPACE_NAMING_VERSION && (
+        <PageBoundary page="workspace-naming">
+          <Suspense fallback={<Group anchor="workspace-naming"><Loading /></Group>}>
+            <WorkspaceNaming
+              manager={manager}
+              owner={owner}
+              version={info.workspace_naming_version}
+              anchor="workspace-naming"
+            />
+          </Suspense>
+        </PageBoundary>
+      )}
+
+      {workspaceSettingsInModule && (
         <Group anchor="task-workspace-settings" title={t("settings-assistantsettings.task_workspace_moved_title")}>
           <a
             data-settings-row="task-workspace-moved"
@@ -1015,14 +1173,6 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
             <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
           </a>
         </Group>
-      ) : info?.manager === manager && info.workspace_naming_version && (
-        <div data-settings-group="workspace-naming">
-          <PageBoundary page="workspace-naming">
-            <Suspense fallback={<Loading />}>
-              <WorkspaceNaming manager={manager} owner={owner} version={info.workspace_naming_version} />
-            </Suspense>
-          </PageBoundary>
-        </div>
       )}
 
       {/* Everyday Agent follow-up and retention. Internal supervision and orchestration controls live below in Advanced automation. */}
@@ -1130,6 +1280,30 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
                   <Switch on={info.supervision_triage} onChange={(on) => void setSupervisionTriage(on)} disabled={info.manager !== manager || supervisionTriageBusy} label={t("settings-assistantsettings.supervision_triage")} />
                 </Row>
               )}
+              {supportsDigest && (
+                <Row label={t("settings-assistantsettings.supervision_digest")} hint={t("settings-assistantsettings.supervision_digest_hint")} wrapHint wrapLabel stackOnNarrow anchor="supervision-digest">
+                  <Switch on={info.supervision_digest_enabled === true} onChange={(on) => void saveDigest({ supervision_digest_enabled: on })}
+                    disabled={info.manager !== manager || digestBusy} label={t("settings-assistantsettings.supervision_digest")} />
+                </Row>
+              )}
+              {supportsDigest && info.supervision_digest_enabled && (
+                <>
+                  {([
+                    ["supervision_batch_minutes", "supervision_digest_batch"],
+                    ["supervision_todo_interval_minutes", "supervision_digest_todo_interval"],
+                    ["supervision_dedup_window_minutes", "supervision_digest_dedup_window"],
+                  ] as const).map(([field, labelKey]) => {
+                    const label = t(`settings-assistantsettings.${labelKey}`);
+                    return (
+                      <Row key={field} label={label} hint={t(`settings-assistantsettings.${labelKey}_hint`)} wrapHint wrapLabel stackOnNarrow anchor={field.replaceAll("_", "-")}>
+                        <IntegerSettingField value={info[field] ?? 0} min={0} max={1440} disabled={info.manager !== manager || digestBusy}
+                          label={label} largeTarget onCommit={(minutes) => void saveDigest({ [field]: minutes })} />
+                        <span className="whitespace-nowrap">{t("settings-assistantsettings.supervision_digest_minutes")}</span>
+                      </Row>
+                    );
+                  })}
+                </>
+              )}
               {typeof info.delivery_gate === "string" && (
                 <Row label={t("settings-assistantsettings.delivery_gate")} hint={t("settings-assistantsettings.delivery_gate_hint")} wrapHint stackOnNarrow anchor="delivery-gate">
                   <select aria-label={t("settings-assistantsettings.delivery_gate")} value={info.delivery_gate}
@@ -1142,16 +1316,18 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
                 </Row>
               )}
               {typeof info.orchestration_policy === "string" && (
-                <Row label={t("settings-assistantsettings.orchestration_policy")} hint={t("settings-assistantsettings.orchestration_policy_hint")} wrapHint stackOnNarrow anchor="orchestration-policy">
-                  <select aria-label={t("settings-assistantsettings.orchestration_policy")} value={info.orchestration_policy}
-                    disabled={info.manager !== manager || orchestrationBusy}
-                    className={settingsFieldClass}
-                    onChange={(e) => void setOrchestrationPolicy(e.target.value)}>
-                    {!(ORCHESTRATION_POLICIES as readonly string[]).includes(info.orchestration_policy) && <option value={info.orchestration_policy} disabled>{info.orchestration_policy}</option>}
-                    {ORCHESTRATION_POLICIES.map((policy) => <option key={policy} value={policy}>{t(`settings-assistantsettings.orchestration_policy_${policy}`)}</option>)}
-                  </select>
-                </Row>
+                <OrchestrationPolicyRow
+                  value={info.orchestration_policy}
+                  disabled={info.manager !== manager || orchestrationBusy}
+                  onSelect={(policy) => void setOrchestrationPolicy(policy)}
+                />
               )}
+              <ModelLedBundleEntryRow
+                info={info}
+                busy={bundleLoading}
+                disabled={info.manager !== manager || orchestrationBusy}
+                onOpen={() => void openModelLedBundle()}
+              />
               {typeof info.claude_interactive === "boolean" && (
                 <Row anchor="claude-interactive" label={t("settings-assistantsettings.claude_interactive")} hint={t("settings-assistantsettings.claude_interactive_footer")} wrapHint stackOnNarrow>
                   <Switch on={info.claude_interactive} onChange={(on) => void setInteractive(on)} disabled={interactiveBusy} label={t("settings-assistantsettings.claude_interactive")} />
@@ -1253,7 +1429,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
       )}
 
       <PageBoundary page="standing-authorizations">
-        <Suspense fallback={<Group anchor="standing-authorizations" title={t("settings-standing.title")}><Loading /></Group>}>
+        <Suspense fallback={<Group title={t("settings-standing.title")}><Loading /></Group>}>
           <StandingAuthorizations key={outboundRevision} manager={manager} />
         </Suspense>
       </PageBoundary>
@@ -1375,6 +1551,8 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
               label={t("settings-assistantsettings.memory_dreaming")}
             />
           </Row>
+          <MemoryDreams manager={manager} owner={owner} saving={dreamingBusy} readOnly={info.manager !== manager}
+            onMemoryChanged={() => void loadMemory()} />
         </Group>
       )}
 
@@ -1393,7 +1571,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         </Group>
       )}
 
-      {!(info?.tasks_kernel === true && moduleOn("task-workspace")) && (
+      {!workspaceSettingsInModule && (
         <DirectionNotes deps={directionNotes} onOpenPermissions={() => {
           const select = document.querySelector<HTMLSelectElement>('[data-settings-row="default-permissions"] select');
           select?.scrollIntoView?.({ block: "center" });
@@ -1411,34 +1589,39 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         </Group>
       )}
 
-      {!(info?.tasks_kernel === true && moduleOn("task-workspace")) && (
-        <>
-          <PageBoundary page="repositories">
-            <Suspense fallback={<Group title={t("settings-repositories.title")}><Loading /></Group>}>
-              <Repositories manager={manager} owner={owner} defaultExpanded={settingsHash === "repositories"} />
-            </Suspense>
-          </PageBoundary>
-          {typeof info?.tasks_kernel === "boolean" && (
-            <Group anchor="task-workspace-enable">
-              <a
-                data-task-workspace-enable-cta=""
-                href={`${BASE}${settingsHref("labs", null, false)}#configuration-assistant-tasks-kernel-tasks_kernel`}
-                onClick={(e) => {
-                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-                  e.preventDefault();
-                  navigate(`${settingsHref("labs", null, false)}#configuration-assistant-tasks-kernel-tasks_kernel`);
-                }}
-                className="flex items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-meta text-ink">{t("settings-assistantsettings.task_workspace_enable_label")}</div>
-                  <div className="mt-0.5 text-submeta leading-snug text-ink-3">{t("settings-assistantsettings.task_workspace_enable_hint")}</div>
-                </div>
-                <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
-              </a>
-            </Group>
-          )}
-        </>
+      <PageBoundary page="repositories">
+        <Suspense fallback={<Group title={t("settings-repositories.title")}><Loading /></Group>}>
+          <Repositories
+            manager={manager}
+            owner={owner}
+            defaultExpanded={
+              settingsHash === "repositories" ||
+              settingsHash === "repository-mirror-defaults" ||
+              revealAnchor === "repositories" ||
+              revealAnchor === "repository-mirror-defaults"
+            }
+          />
+        </Suspense>
+      </PageBoundary>
+      {!workspaceSettingsInModule && typeof info?.tasks_kernel === "boolean" && (
+        <Group anchor="task-workspace-enable">
+          <a
+            data-task-workspace-enable-cta=""
+            href={`${BASE}${settingsHref("labs", null, false)}#configuration-assistant-tasks-kernel-tasks_kernel`}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              navigate(`${settingsHref("labs", null, false)}#configuration-assistant-tasks-kernel-tasks_kernel`);
+            }}
+            className="flex items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-meta text-ink">{t("settings-assistantsettings.task_workspace_enable_label")}</div>
+              <div className="mt-0.5 text-submeta leading-snug text-ink-3">{t("settings-assistantsettings.task_workspace_enable_hint")}</div>
+            </div>
+            <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
+          </a>
+        </Group>
       )}
 
 
@@ -1478,6 +1661,23 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
           onClose={() => setOpen(null)}
           onChanged={() => void loadMemory()}
         />
+      )}
+      <AutonomousConfirmDialog
+        open={autonomousConfirmOpen}
+        busy={orchestrationBusy}
+        onCancel={() => setAutonomousConfirmOpen(false)}
+        onConfirm={() => void confirmAutonomousPolicy()}
+      />
+      {bundleOpen && bundlePreview && (
+        <Suspense fallback={null}>
+          <ModelLedBundleDialog
+            open={bundleOpen}
+            manager={manager}
+            preview={bundlePreview}
+            onClose={() => setBundleOpen(false)}
+            onApplied={applyBundleResult}
+          />
+        </Suspense>
       )}
     </>
   );

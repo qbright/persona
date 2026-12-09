@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -306,14 +307,31 @@ type agyHookReport struct {
 // agyReportBytes bounds one report's input; the fields are a few hundred bytes.
 const agyReportBytes = 8 << 10
 
-// pathUnder says path is inside dir (both made real where they exist, as macOS /var and /private/var differ).
+// pathUnder says path is inside dir (both made real via their deepest existing ancestor, so macOS /var vs /private/var
+// or a symlinked data directory still matches when path's leaf file does not exist yet).
 func pathUnder(dir, path string) bool {
+	if dir == "" || path == "" {
+		return false
+	}
 	real := func(p string) string {
 		p = filepath.Clean(p)
 		if r, err := filepath.EvalSymlinks(p); err == nil {
 			return r
 		}
-		return p
+		cur := p
+		var tail []string
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return p
+			}
+			tail = append(tail, filepath.Base(cur))
+			cur = parent
+			if r, err := filepath.EvalSymlinks(cur); err == nil {
+				slices.Reverse(tail)
+				return filepath.Join(append([]string{r}, tail...)...)
+			}
+		}
 	}
 	d, p := real(dir), real(path)
 	rel, err := filepath.Rel(d, p)
@@ -328,10 +346,40 @@ func (n *Node) agyHookKind(req sockRequest) map[string]any {
 		return map[string]any{"ok": false}
 	}
 	identity, ok := nodeclient.ParseAgyReport(rep.Event, agyReportInput(rep))
-	if !ok || identity.TranscriptPath != "" && !pathUnder(n.agyDataRoot(), identity.TranscriptPath) {
+	if !ok || !n.agyValidTranscriptPath(req.Pane, identity.TranscriptPath) {
 		return map[string]any{"ok": false}
 	}
 	n.mu.Lock()
+	var checked map[string]bool
+	for {
+		if n.agyIsClearedLocked(req.Pane, identity.Conversation) {
+			n.mu.Unlock()
+			return map[string]any{"ok": true}
+		}
+		var unchecked map[string]bool
+		for parent := range n.agyCleared[req.Pane] {
+			if !checked[parent] {
+				if unchecked == nil {
+					unchecked = map[string]bool{}
+				}
+				unchecked[parent] = true
+			}
+		}
+		if len(unchecked) == 0 {
+			break
+		}
+		n.mu.Unlock()
+		if n.agyIsSubagentOfCleared(identity.Conversation, unchecked) {
+			return map[string]any{"ok": true}
+		}
+		if checked == nil {
+			checked = map[string]bool{}
+		}
+		for parent := range unchecked {
+			checked[parent] = true
+		}
+		n.mu.Lock()
+	}
 	if n.agyReports == nil {
 		n.agyReports = map[string]agyHookReport{}
 	}

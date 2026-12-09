@@ -94,6 +94,10 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 					// A client without the queued receipt would close the card on any 2xx.
 					apierr.WriteCode(w, http.StatusConflict, "answer_queued", i18n.Err("assistant-codex_delivery.queued"))
 				}
+			case errors.Is(err, errCodexTerminalReview), errors.Is(err, errCodexTerminalOnly):
+				apierr.WriteCode(w, http.StatusConflict, "terminal_only", err)
+			case errors.Is(err, errNativeQuestionUnavailable):
+				apierr.WriteCode(w, http.StatusConflict, "question_source_unavailable", i18n.Err("assistant-codex_delivery.unavailable_source"))
 			case errors.Is(err, errCodexAnswerUnconfirmed):
 				apierr.WriteCode(w, http.StatusConflict, proto.AnswerUnconfirmed, err)
 			case errors.Is(err, errInvalidCodexQuestionAnswer):
@@ -109,7 +113,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			case errors.Is(err, errNotPending):
 				s.writeEnded(r.Context(), w, id, res, err, r.Header.Get(RoleHeader) == roleExtension)
 			case errors.Is(err, errInvalidElicitation), errors.Is(err, errInvalidQuestionCancel), errors.Is(err, errInvalidEditedAnswer),
-				errors.Is(err, errInvalidSenderSelection), errors.Is(err, errMissingAllow), errors.Is(err, errMissingApprove):
+				errors.Is(err, errInvalidSenderSelection), errors.Is(err, errMissingAllow), errors.Is(err, errMissingApprove), errors.Is(err, errMissingInteractionField):
 				apierr.Write(w, http.StatusBadRequest, err)
 			default:
 				var refusal *commandInputRefusal
@@ -172,7 +176,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			return
 		}
 		s.markSeen(r.Context(), m.ID, r.PathValue("sid"))
-		apierr.WriteJSON(w, map[string]any{"ok": true})
+		apierr.WriteJSON(w, map[string]any{"ok": true, "recorded": true})
 	})
 	mux.Handle("/", next)
 	return mux
@@ -305,6 +309,7 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 				sess, ok = proto.Session{}, false
 			}
 			if ok {
+				clearStoppedAgentFromAssistant(&sess)
 				s.applyAssistantRewindSwitch(ctx, &sess)
 			}
 		}
@@ -325,7 +330,7 @@ func (s *Service) fleetSessionRow(ctx context.Context, m fleetMachine, id string
 		return proto.Session{}, false
 	}
 	if !sess.LogicalPlaceholder {
-		sess.Assistant = m.isAssistant(sess)
+		sess.Assistant = m.isAssistant(sess) || s.isStartedAssistant(ctx, m.ID, m, &sess)
 	}
 	if sess.Assistant && sess.Space == "" {
 		if sess.LogicalPlaceholder {

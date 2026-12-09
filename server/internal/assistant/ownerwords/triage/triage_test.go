@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -30,7 +32,9 @@ type fakeModel struct {
 	mu      sync.Mutex
 	answer  func(in prompts.OwnerWordsTriageInput) string
 	failing bool
-	shown   []shown
+	// failNext: the next failNext calls fail as failing does.
+	failNext int
+	shown    []shown
 }
 
 // shown is one call: its system prompt, and the batch as the model read it (raw: the user message as sent).
@@ -65,7 +69,10 @@ func newModel(t *testing.T, answer func(prompts.OwnerWordsTriageInput) string) (
 		}
 		m.mu.Lock()
 		m.shown = append(m.shown, shown{system: req.System, raw: req.Messages[0].Content, in: in})
-		failing := m.failing
+		failing := m.failing || m.failNext > 0
+		if m.failNext > 0 {
+			m.failNext--
+		}
 		m.mu.Unlock()
 		if failing {
 			http.Error(w, `{"error":{"message":"overloaded"}}`, http.StatusInternalServerError)
@@ -85,8 +92,31 @@ func (m *fakeModel) calls() []shown {
 	return append([]shown(nil), m.shown...)
 }
 
-// rows is an answer of the given rows: {"lines":[…]}.
-func rows(lines ...string) string { return `{"lines":[` + strings.Join(lines, ",") + `]}` }
+// taskShown is the id the batch shows the model for its open task titled title ("" for none): a short one of the
+// batch's own, not the task's (#24292).
+func taskShown(in prompts.OwnerWordsTriageInput, title string) string {
+	for _, t := range in.Tasks {
+		if t.Title == title {
+			return t.ID
+		}
+	}
+	return ""
+}
+
+// rows is an answer of the given rows, each written {"id":"m1",…}: {"lines":{"m1":{…},…}}, the rows in order and each
+// keyed by its id.
+func rows(lines ...string) string {
+	keyed := make([]string, len(lines))
+	for i, l := range lines {
+		rest, ok := strings.CutPrefix(l, `{"id":"`)
+		id, fields, cut := strings.Cut(rest, `",`)
+		if !ok || !cut {
+			panic("a row that does not start with its id: " + l)
+		}
+		keyed[i] = strconv.Quote(id) + `:{` + fields
+	}
+	return `{"lines":{` + strings.Join(keyed, ",") + `}}`
+}
 
 // world is a manager with a queue and its triage, its loop running (as the Task Workspace's job runs it).
 type world struct {
@@ -147,16 +177,16 @@ const (
 	input = "owner_input"
 )
 
-// A round sorts each line as the model says when its answer holds: attached to an open task, a new task created
-// through the host's create path (with an id of the line's, and its lane), a line joining that new task, not a task;
+// A round sorts each line as the model says when its answer holds: attached to an open task, a new task suggested (for
+// the owner to confirm), a line joining that suggestion, not a task;
 // each with the model's reason, the model's name and the prompt's version; and the Task Workspace's links.
 func TestARoundSortsEachLineIntoTheWorkspace(t *testing.T) {
 	w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
 		return rows(
-			`{"id":"`+in.Lines[0].ID+`","outcome":"attach","task":"todo_login","reason":"The login fix again."}`,
-			`{"id":"`+in.Lines[1].ID+`","outcome":"new","title":"Write the release notes","project":"web","lane":"`+in.Lines[1].Lane+`","reason":"New work."}`,
-			`{"id":"`+in.Lines[2].ID+`","outcome":"attach","task":"new:`+in.Lines[1].ID+`","reason":"More of the notes."}`,
-			`{"id":"`+in.Lines[3].ID+`","outcome":"not_task","reason":"Thanks only."}`)
+			`{"id":"`+in.Lines[0].ID+`","decision":"attach","task":"`+taskShown(in, "Fix the login page")+`","reason":"The login fix again."}`,
+			`{"id":"`+in.Lines[1].ID+`","decision":"new","title":"Write the release notes","project":"web","lane":"`+in.Lines[1].Lane+`","reason":"New work."}`,
+			`{"id":"`+in.Lines[2].ID+`","decision":"attach","task":"new:`+in.Lines[1].ID+`","reason":"More of the notes."}`,
+			`{"id":"`+in.Lines[3].ID+`","decision":"not_task","reason":"Thanks only."}`)
 	})
 	w.st.Tasks = []db.TriageTask{{ID: "todo_login", Title: "Fix the login page", Project: "web", UpdatedAt: time.Now()}}
 	w.run(t)
@@ -171,13 +201,12 @@ func TestARoundSortsEachLineIntoTheWorkspace(t *testing.T) {
 	if want := (modapi.OwnerUtteranceTriageReport{Attached: 2, Opened: 1, NotTask: 1}); report != want {
 		t.Errorf("report = %+v, want %+v", report, want)
 	}
-	created := w.host.Created()
-	if len(created) != 1 || created[0].Title != "Write the release notes" || created[0].Project != "web" ||
-		created[0].Notes != "Please write the release notes for 2.4." || !strings.HasPrefix(created[0].ID, "todo_") {
-		t.Fatalf("created %+v, want the release notes task with the owner's words", created)
+	// The new task is a suggestion the owner confirms on the progress card (#25296): nothing is created, the line keeps
+	// its title and the line about the same matter joins it; neither is on any task yet.
+	if created := w.host.Created(); len(created) != 0 {
+		t.Fatalf("a round created tasks: %+v", created)
 	}
-	opened := created[0].ID
-	for id, want := range map[int64]string{a: "task:todo_login", b: "new:" + opened, c: "task:" + opened, d: "not_task"} {
+	for id, want := range map[int64]string{a: "task:todo_login", b: "suggest:Write the release notes", c: "joins:" + strconv.FormatInt(b, 10), d: "not_task"} {
 		r := w.row(id)
 		if r.TriageState != db.UtteranceStateSorted || r.Triage != want || r.TriageModel != "fake-model" ||
 			r.TriagePromptVersion != triage.PromptVersion || r.TriageReason == "" {
@@ -185,22 +214,19 @@ func TestARoundSortsEachLineIntoTheWorkspace(t *testing.T) {
 				r.TriagePromptVersion, r.TriageReason, want)
 		}
 	}
-	links := w.st.Links()
-	if links[a].TaskID != "todo_login" || links[b].TaskID != opened || !links[b].Opened || links[c].TaskID != opened ||
-		links[c].Opened || len(links) != 3 {
-		t.Errorf("links = %+v", links)
+	if links := w.st.Links(); links[a].TaskID != "todo_login" || len(links) != 1 {
+		t.Errorf("links = %+v, want only the line on the login task", links)
 	}
-	if seen, ok := w.st.Opened()[opened]; !ok || seen {
-		t.Errorf("the opened task is not new: %v", w.st.Opened())
-	}
-	if m, s := w.st.OpenedLane(opened); m != "mac-1" || s != "agent-1" {
-		t.Errorf("lane = %s/%s, want the line's own Agent session", m, s)
+	if opened := w.st.Opened(); len(opened) != 0 {
+		t.Errorf("the triage opened tasks: %v", opened)
 	}
 }
 
 // Whatever of the model's answer does not hold makes its line not sure, with a reason in the owner's language, never
-// dropped: a row with a field it should not have, an unknown outcome, a task not offered, a line the answer forgets;
-// and an answer that is not the expected object at all makes every line of the batch not sure.
+// dropped: a row with a field it should not have, an unknown outcome, a task not offered, a line the answer forgets, a
+// line answered twice, an attach with no reason and words where the task's id goes (what a model without the answer's
+// schema wrote for 10 to 18 lines a run in v6); and an answer that is not the expected object at all (the list v6
+// asked for among them) makes every line of the batch not sure.
 func TestAnAnswerThatDoesNotHoldMakesItsLinesNotSure(t *testing.T) {
 	doubt := func(key string) string { return i18n.T(i18n.En, "assistant-owner_words.doubt_"+key) }
 	for _, tc := range []struct {
@@ -210,10 +236,18 @@ func TestAnAnswerThatDoesNotHoldMakesItsLinesNotSure(t *testing.T) {
 	}{
 		{"rows that do not hold", func(in prompts.OwnerWordsTriageInput) string {
 			return rows(
-				`{"id":"`+in.Lines[0].ID+`","outcome":"not_task","reason":"x","confidence":0.9}`,
-				`{"id":"`+in.Lines[1].ID+`","outcome":"maybe","reason":"x"}`,
-				`{"id":"`+in.Lines[2].ID+`","outcome":"attach","task":"todo_gone","reason":"x"}`)
+				`{"id":"`+in.Lines[0].ID+`","decision":"not_task","reason":"x","confidence":0.9}`,
+				`{"id":"`+in.Lines[1].ID+`","decision":"maybe","reason":"x"}`,
+				`{"id":"`+in.Lines[2].ID+`","decision":"attach","task":"todo_gone","reason":"x"}`)
 		}, []string{doubt("invalid"), doubt("invalid"), doubt("task_not_offered"), doubt("missing")}},
+		{"a line twice, words for a task", func(in prompts.OwnerWordsTriageInput) string {
+			return `{"lines":{"` + in.Lines[0].ID + `":{"reason":"x","decision":"not_task"},"` + in.Lines[0].ID +
+				`":{"reason":"y","decision":"not_task"},"` + in.Lines[1].ID + `":{"decision":"attach","task":"the login fix again"},"` +
+				in.Lines[2].ID + `":{"reason":"x","decision":"attach","task":"the login fix again"}}}`
+		}, []string{doubt("repeated"), doubt("invalid"), doubt("task_not_offered"), doubt("missing")}},
+		{"the list v6 asked for", func(in prompts.OwnerWordsTriageInput) string {
+			return `{"lines":[{"id":"` + in.Lines[0].ID + `","decision":"not_task","reason":"x"}]}`
+		}, []string{doubt("invalid"), doubt("invalid"), doubt("invalid"), doubt("invalid")}},
 		{"no JSON", func(prompts.OwnerWordsTriageInput) string { return "I would put these into a few tasks." },
 			[]string{doubt("invalid"), doubt("invalid"), doubt("invalid"), doubt("invalid")}},
 		{"another object", func(prompts.OwnerWordsTriageInput) string { return `{"answers":[]}` },
@@ -255,6 +289,50 @@ func TestAFailedCallLeavesTheLinesPending(t *testing.T) {
 	}
 }
 
+// A call that fails as the same call may not (a dropped stream, an upstream's 5xx) is made again, three times at most
+// (#24292): one such failure no longer leaves a round's lines, or a window run, unsorted.
+func TestACallThatMaySucceedIsTriedAgain(t *testing.T) {
+	w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
+		return rows(`{"id":"` + in.Lines[0].ID + `","decision":"not_task","reason":"Thanks."}`)
+	})
+	w.run(t)
+	w.model.mu.Lock()
+	w.model.failNext = 2
+	w.model.mu.Unlock()
+	id := w.put(time.Minute, "s", "Thanks.", chat)
+	if report, err := w.t.Now(t.Context()); err != nil || report.NotTask != 1 {
+		t.Fatalf("report %+v, err %v: want the line sorted on the third call", report, err)
+	}
+	if n := len(w.model.calls()); n != 3 {
+		t.Errorf("%d calls, want 3", n)
+	}
+	w.model.mu.Lock()
+	w.model.failNext = 5
+	w.model.mu.Unlock()
+	other := w.put(30*time.Second, "s", "Thanks again.", chat)
+	if _, err := w.t.Now(t.Context()); err == nil {
+		t.Fatal("a call that kept failing sorted the line")
+	}
+	if n := len(w.model.calls()); n != 6 {
+		t.Errorf("%d calls after a call that kept failing, want 6 (three more)", n)
+	}
+	if r := w.row(other); r.TriageState != db.UtteranceStatePending || w.row(id).TriageState != db.UtteranceStateSorted {
+		t.Errorf("states %s and %s", w.row(id).TriageState, r.TriageState)
+	}
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{fmt.Errorf("ai: read stream: %w", io.ErrUnexpectedEOF), true},
+		{fmt.Errorf("ai: %w", context.DeadlineExceeded), false},
+		{errors.New("ai: the reply does not decode"), false},
+	} {
+		if got := triage.Retryable(c.err); got != c.want {
+			t.Errorf("Retryable(%v) = %v, want %v", c.err, got, c.want)
+		}
+	}
+}
+
 // Nothing is read, sent or written while no module runs the triage, while the Task Kernel experiment is off, or while
 // another round holds the lease; a second loop is refused.
 func TestNothingRunsWithoutTheModuleOrTheExperiment(t *testing.T) {
@@ -285,7 +363,7 @@ func TestTriageRequiresOptIn(t *testing.T) {
 	for name, saved := range map[string]string{"unset": "", "false": "false", "null": "null", "invalid": `"true"`} {
 		t.Run(name, func(t *testing.T) {
 			w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
-				return rows(fmt.Sprintf(`{"id":%q,"outcome":"new","title":"Plan the trip","reason":"New request."}`, in.Lines[0].ID))
+				return rows(fmt.Sprintf(`{"id":%q,"decision":"new","title":"Plan the trip","reason":"New request."}`, in.Lines[0].ID))
 			})
 			w.run(t)
 			w.host.SetTriageSetting(saved)
@@ -310,7 +388,7 @@ func TestTriageRequiresOptIn(t *testing.T) {
 				t.Fatal("the pending line is not due after enabling triage")
 			}
 			if got, err := w.t.Now(ctx); err != nil || got.Opened != 1 || len(w.model.calls()) != 1 ||
-				len(w.host.Created()) != 1 || w.row(id).TriageState != db.UtteranceStateSorted {
+				len(w.host.Created()) != 0 || w.row(id).TriageState != db.UtteranceStateSorted {
 				t.Fatalf("Now after enabling triage = %+v, %v", got, err)
 			}
 		})
@@ -323,7 +401,7 @@ func TestTheLoopSortsTheBacklogNewestFirstWithinItsBound(t *testing.T) {
 	w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
 		var out []string
 		for _, l := range in.Lines {
-			out = append(out, `{"id":"`+l.ID+`","outcome":"not_task","reason":"Chat."}`)
+			out = append(out, `{"id":"`+l.ID+`","decision":"not_task","reason":"Chat."}`)
 		}
 		return rows(out...)
 	})
@@ -370,39 +448,6 @@ func (w *world) pending() int {
 	return n
 }
 
-// A new task is created once: a round that stopped after creating it finds it by the line's id; one whose creation
-// failed leaves the line pending, and the lines that join it.
-func TestANewTaskIsCreatedOnce(t *testing.T) {
-	answer := func(in prompts.OwnerWordsTriageInput) string {
-		return rows(`{"id":"`+in.Lines[0].ID+`","outcome":"new","title":"Plan the trip","reason":"New."}`,
-			`{"id":"`+in.Lines[1].ID+`","outcome":"attach","task":"new:`+in.Lines[0].ID+`","reason":"Same trip."}`)
-	}
-	w := newWorld(t, answer)
-	w.run(t)
-	a, b := w.put(2*time.Minute, "s", "Plan a trip to the coast.", chat), w.put(time.Minute, "s", "Book the hotel too.", chat)
-	w.host.CreateErr = errors.New("the task store is down")
-	if _, err := w.t.Now(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if w.row(a).TriageState != db.UtteranceStatePending || w.row(b).TriageState != db.UtteranceStatePending {
-		t.Fatal("a line whose task was not created, or one joining it, was sorted")
-	}
-	w.host.CreateErr, w.st.FailSorts = nil, 2 // the task is created, then both writes fail
-	if _, err := w.t.Now(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.t.Now(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if created := w.host.Created(); len(created) != 1 {
-		t.Fatalf("created %d tasks, want one", len(created))
-	}
-	opened := w.host.Created()[0].ID
-	if w.row(a).Triage != "new:"+opened || w.row(b).Triage != "task:"+opened {
-		t.Errorf("lines %q and %q, want the task opened and joined", w.row(a).Triage, w.row(b).Triage)
-	}
-}
-
 // The model reads the batch as data: the lines oldest first with their place, the turns around a conversation's line,
 // the lane of a line sent to an Agent, where the session's recent lines went; the open tasks with their latest lines
 // and sessions; the projects; the owner's latest corrections as examples, which a triage never overwrites.
@@ -410,7 +455,7 @@ func TestTheModelReadsTheBatchAsData(t *testing.T) {
 	w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
 		var out []string
 		for _, l := range in.Lines {
-			out = append(out, `{"id":"`+l.ID+`","outcome":"attach","task":"todo_login","reason":"Same matter."}`)
+			out = append(out, `{"id":"`+l.ID+`","decision":"attach","task":"`+taskShown(in, "Fix the login page")+`","reason":"Same matter."}`)
 		}
 		return rows(out...)
 	})
@@ -428,8 +473,13 @@ func TestTheModelReadsTheBatchAsData(t *testing.T) {
 	}
 	later := w.put(2*time.Minute, "agent-1", "Does it work now?", input)
 	chatLine := w.put(time.Minute, "chat-1", "And the signup page?", chat)
+	// Its reply as the index keeps it: the assistant's items before the owner's next message (its answer last), then
+	// that message (#24292). The answer is shown whole up to 800 characters, the owner's next message up to 300.
+	answer := "Signup works: " + strings.Repeat("checked ", 70)
+	next := "Then " + strings.Repeat("more ", 80)
 	w.st.Turns = map[string][2][]db.SearchItemRow{w.row(chatLine).ItemID: {
-		{{Role: "assistant", Body: "The login page is fixed."}}, {{Role: "assistant", Body: "I will check signup."}}}}
+		{{Role: "assistant", Body: "The login page is fixed."}},
+		{{Role: "assistant", Body: "I will check signup."}, {Role: "assistant", Body: answer}, {Role: "user", Body: next}}}}
 	if _, err := w.t.Now(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -448,14 +498,15 @@ func TestTheModelReadsTheBatchAsData(t *testing.T) {
 	if agentLine.Lane == "" || len(in.Lanes) != 1 || in.Lanes[0].ID != agentLine.Lane || in.Lanes[0].Directory != "/work/agent-1" {
 		t.Errorf("the Agent's line and lanes: %+v %+v", agentLine, in.Lanes)
 	}
-	if agentLine.SessionHint == nil || agentLine.SessionHint.Task != "todo_login" || agentLine.SessionHint.Lines != 1 {
+	if agentLine.SessionHint == nil || agentLine.SessionHint.Task != taskShown(in, "Fix the login page") || agentLine.SessionHint.Lines != 1 {
 		t.Errorf("the hint = %+v, want todo_login after one line", agentLine.SessionHint)
 	}
 	if convLine.Lane != "" || len(convLine.Before) != 1 || convLine.Before[0].Text != "The login page is fixed." ||
-		len(convLine.After) != 1 || convLine.After[0].Text != "I will check signup." {
+		len(convLine.After) != 3 || convLine.After[0].Text != "I will check signup." || convLine.After[1].Text != strings.TrimSpace(answer) ||
+		convLine.After[2].Role != "user" || len([]rune(convLine.After[2].Text)) > 301 {
 		t.Errorf("the conversation's line = %+v", convLine)
 	}
-	if len(in.Tasks) != 1 || in.Tasks[0].Project != "web" || len(in.Tasks[0].Latest) != 1 ||
+	if len(in.Tasks) != 1 || in.Tasks[0].ID != "t1" || in.Tasks[0].Project != "web" || len(in.Tasks[0].Latest) != 1 ||
 		in.Tasks[0].Latest[0] != "Look at the login redirect." || in.Tasks[0].Sessions[0].Directory != "/work/web" {
 		t.Errorf("tasks = %+v", in.Tasks)
 	}
@@ -477,7 +528,7 @@ func TestARoundRenewsItsLeaseWhileItRuns(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Error("the lease was not renewed during the round")
 		}
-		return rows(`{"id":"` + in.Lines[0].ID + `","outcome":"not_task","reason":"Thanks only."}`)
+		return rows(`{"id":"` + in.Lines[0].ID + `","decision":"not_task","reason":"Thanks only."}`)
 	})
 	w.st.OnRenew = func() error {
 		select {
@@ -503,7 +554,7 @@ func TestARoundEndsWhenItsLeaseIsLost(t *testing.T) {
 	answered := make(chan struct{})
 	w := newWorld(t, func(in prompts.OwnerWordsTriageInput) string {
 		<-answered // the model has not answered when the lease is lost
-		return rows(`{"id":"` + in.Lines[0].ID + `","outcome":"new","title":"Never opened","reason":"New work."}`)
+		return rows(`{"id":"` + in.Lines[0].ID + `","decision":"new","title":"Never opened","reason":"New work."}`)
 	})
 	t.Cleanup(func() { close(answered) })
 	w.st.OnRenew = func() error { return db.ErrConversationLeaseLost }

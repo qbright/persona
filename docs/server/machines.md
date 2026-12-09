@@ -259,6 +259,10 @@ reports **machine problems**: what keeps the computer from running Agents now.
   problem would break it: processes or open files at their limit, or a full disk holding Persona's data, the home directory or the start's
   own directory. A full disk holding only another Agent's directory or the temporary directory does not refuse. The admission gate has
   the same line ([launcher-health.md](launcher-health.md) "Execution-agent admission gate"), so a plan task waits or moves instead.
+- **Free space**: the same read also lists each writable disk it looked at with its free and total bytes (`disks` in the sample,
+  `proto.DiskSpace`; read-only filesystems are left out, as above). It costs no read of its own, is not stored (the latest sample only)
+  and is what the admission gate's optional free-disk line compares (`min_free_disk_bytes`,
+  [launcher-health.md](launcher-health.md) "Execution-agent admission gate"). Older nodes send none.
 - **Code**: thresholds and readers `server/internal/sysmon/health*.go`; the node's reading, refusal and log `server/internal/node/machine_health.go`;
   the words `server/internal/apierr/machine_problem.go`.
 
@@ -587,7 +591,7 @@ The retired native Mac app showed this section through the shared iOS view and r
   `global-permission-hooks` (user's synchronous PermissionRequest hooks) is not a feature; displayed as an informational line below features, read-only, when not ok. Hooks of extensions installed on that computer alone are ok, so they show no line (#11973).
   `launchd-process-type` (Mac) and `path-access` (#5944) are in no feature either: when not fine they show under **Other checks** with the node's hint. Their state is empty, so **Fix** doesn't offer them: reloading the LaunchAgent from inside the node would stop it, and only `personad node doctor --fix` on that Mac does it.
   `session-routes` (#12604, `server/internal/node/session_routes.go`) appears with status `ok` (and empty `state`, never offered to **Fix**) only when at least one session on the computer has more than one Persona-side route (connected runtimes, Codex app-server instances, or terminal hosts), listing each session and its candidate routes in `items`. When `node.doctor` runs through the devices manager and a write lease is active (`server/internal/devices/route_leases.go`), the manager appends `[holder=<kind>:<id> epoch=<epoch>]` (and `pin_unavailable=<kind>:<id>` when an owner pin is unavailable) to each leased session's item; epochs are scoped to the manager's process start and fenced on nodes announcing `session_route_fencing_v1`. Computers with single-route sessions omit it.
-  `execution-channels` (`server/internal/devices/doctor.go`, `server/internal/assistant/execution_doctor.go`) is appended by the manager on `node.doctor` and `node.doctor.fix` (skipped on internal `preflight: false` readiness probes) with empty `state` (never offered as a file-regeneration fix). It compares the computer's selectable non-external picker launchers against the execution catalog: `ok` when every selectable launcher has a ready channel (shared managed gateways whose runtime CLI is not installed on that computer are allowed), and `warn` (shown under **Other checks** with the affected launcher names, blocking reasons, and an actionable hint to refresh launchers or check sync/sign-in) when any picker launcher lacks a ready execution channel. On `node.doctor.fix`, the manager refreshes that computer's launcher snapshot before running the check so stale-snapshot gaps clear automatically.
+  `execution-channels` (`server/internal/devices/doctor.go`, `server/internal/assistant/models/execution_doctor.go`) is appended by the manager on `node.doctor` and `node.doctor.fix` (skipped on internal `preflight: false` readiness probes) with empty `state` (never offered as a file-regeneration fix). It compares the computer's selectable non-external picker launchers against the execution catalog: `ok` when every selectable launcher has a ready channel (shared managed gateways whose runtime CLI is not installed on that computer are allowed), and `warn` (shown under **Other checks** with the affected launcher names, blocking reasons, and an actionable hint to refresh launchers or check sync/sign-in) when any picker launcher lacks a ready execution channel. On `node.doctor.fix`, the manager refreshes that computer's launcher snapshot before running the check so stale-snapshot gaps clear automatically.
 - **UI**: **Everything works** or **N feature(s) need attention** at top (Moshi wording), then **Not set up: …**; **View all checks (N)** expands individual state, name, finding, remedy and differing files; **Check again**;
   **Fix** appears for generated files marked `stale` / `missing`, with confirmation listing files to rewrite and stating that user Claude Code settings won't change. Check once on opening, no polling.
 - **Old node**: unsupported RPC returns `unknown method`; card says **This computer's node is too old. Update it to run checks here**, beside the existing deployment button (same `POST …/deploy`, same `can_deploy`). Old hub route 404 and non-`full` device 403 each have specific explanations. Offline computers make no request.
@@ -669,6 +673,50 @@ Agents' and Persona's data, app-managed folders and the like are never trashed);
 rules alone, for the extension manager to ask before an offload. An extension can offer to move items elsewhere through
 the generic `disk_offload` extension point. The whole contract (the tree, the rules, the routes, the extension point
 and what the apps draw) is [machine-usage-map.md](machine-usage-map.md).
+
+## Managed Git storage
+
+Machine Storage can show what a task checked out and what its computer keeps for Git. The Node reads its protected
+workspace receipts, Git registrations and mirror status. The machine's Manager joins the task title and close time,
+operation state and mirror settings. The Hub relays both routes for full devices. An offline computer can still show its
+saved mirror settings. Its live inventory is unavailable and supplies no confirmations.
+
+The inventory lists `managed_worktrees`, `workspace_object_stores` and `repo_mirrors`. Members of a multi-repository
+checkout share an operation ID and workspace path. Checkout sizes exclude the separate Git object stores. Each physical
+common directory appears once, including shared stores and private stores left after an older checkout was removed.
+`active_worktrees` counts present linked checkouts in Git's registrations. Each mirror has its own registration count,
+so tasks using the same repository through a local work store do not hold the mirror open. `retained_refs`,
+`retained_objects` and `mirror_presence` report `present` or `absent` when the Node can observe them.
+
+Sizes are estimates of apparent file bytes. Each section lists at most 96 items and each size walk has a time and entry
+budget. `partial` means the report could not enumerate or size everything. `size_partial` identifies individual size
+estimates that are lower bounds. An unowned checkout discovered through Git registration is visible without a confirmation.
+
+1. `POST …/storage/reclaim` with `dry_run:true` returns the inventory with a `preview_token` for each eligible item.
+   Preview mirrors with `mirror_action:"cache_deleted"` to remove the cache and allow it to be rebuilt, or with
+   `mirror_action:"disabled"` to remove it and persist a disabled setting. The default is cache removal.
+2. Send `confirm:true` and up to 24 `selections`, each with its `resource_id` and opaque `preview_token`. The token
+   expires after ten minutes or a Manager restart. It binds the machine, action, Node identity, size estimate and
+   relevant Git or task version. A changed or invalid token returns 409 `storage_preview_changed`.
+3. Each outcome reports `removed`, the preview's `estimated_bytes` and `size_partial` flag, an optional `skip_reason`
+   and `freed_bytes`. A checkout outcome reports `object_store_presence` as `present` when its common directory was
+   retained. The measured increase in free space includes other filesystem changes during the removal. The result
+   is zero when free space does not increase and null when it cannot be measured. A hard link can keep the file's blocks
+   in use after a removal. When the last checkout also releases its empty workspace container, that removal and its measurement
+   are reported separately.
+
+A selected checkout must belong to the same task closure and workspace revision. It must meet the configured grace
+period when automatic cleanup is enabled. Turning automatic cleanup off still allows explicit cleanup of a closed
+task. In the existing workspace locks the Node checks the checkout identity, Git checkout and HEAD, delivery evidence,
+and whether Git, an Agent, terminal or process is using it. Files outside the registered checkouts block reclaim for
+that workspace. The Node preserves branches and records each removed member before proceeding. A later refusal can
+leave other members available for a fresh preview. Empty, owned object stores are eligible after Git reports no linked
+registrations, refs or objects and the directory contains only Git's
+administrative files. Mirror removal uses the repository's existing removal lock and configuration service.
+
+These routes coexist with the normal hotspot and cache cleanup routes. The legacy `git-worktrees-prune` action still
+runs Git's metadata prune. Each new destructive Node method has its own name, so an older Node cannot ignore a
+confirmation field and fall back to wider removal.
 
 ## Cloud host operations
 

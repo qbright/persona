@@ -1,14 +1,15 @@
 import { ConnectorPicture } from "./ConnectorPicture";
+import "./inbox-row-focus.css";
 // The inbox list (docs/assistant/inbox.md"App"): the section bar on top (Needs you, In progress, FYI, Done or All;
 // "Section bar", #9053), filters by source and kind, search, then the section chosen; under All every section stacked,
 // Needs you (agents waiting on you first), In progress, FYI, Collapsed and Done, each opening / closing from its title.
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
-import { agentDraft, conversationRoute, interactionAsk, interactionTitle, isDone, isLark, itemKey, itemRoute, muteItem, sameItem, matches, reloadInbox, sections, sendReply, setAllDone, setDone, TIERS, useInbox, waitingAgents, type InboxItem, type InboxMute, type SectionKey, doneWithHistory, loadOlderDone, loadDoneDays, loadDoneGroup } from "../../lib/inbox";
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { agentDraft, conversationRoute, interactionAsk, interactionTitle, inboxSourceLabelFilter, isDone, isLark, itemKey, itemRoute, muteItem, sameItem, matches, reloadInbox, sections, sendReply, setAllDone, setDone, TIERS, useInbox, waitingAgents, type InboxItem, type InboxMute, type SectionKey, doneWithHistory, loadOlderDone, loadDoneDays, loadDoneGroup } from "../../lib/inbox";
 import { lineSummary, markdownInSummary, withoutMarks } from "../../lib/inbox-markdown";
 import { canAddInboxTodo, canLinkInboxTask, readPersonalTodoSections, singleManagerOf, useInboxWorkScope } from "../../lib/inbox-work";
 import { agentWorking, connectorSources, KIND_FILTERS, labelIsUrgent, mailAccounts, repeatsSummary, interactionAgentTitle, listInboxMutes, muteLine, muteShortName, muteTitle, policyMenuTitle, unmuteInbox, BULK_CONFIRM_AT, bulkScope, bulkScopeName, mailShort } from "../../lib/inbox-page";
 import { nowText, rowMeta } from "../../lib/inbox-now";
-import { dayGroupCounts, doneGroups, groupByChannel, groupBySource, groupByTime, openAtFirst, sortTimeKeys, timeRange, timeTitle, type Grouping, type InboxGroup } from "../../lib/inbox-groups";
+import { chatStacks, dayGroupCounts, doneGroups, groupByChannel, groupBySource, groupByTime, openAtFirst, sortTimeKeys, timeRange, timeTitle, type Grouping, type InboxChatStack, type InboxGroup } from "../../lib/inbox-groups";
 import { chooseScope, scopeWaiting, useInboxScopeRows, useInboxScopes } from "../../lib/inbox-scopes";
 import { barLanding, barRows, barSectionOf, barStep, inboxBar, searching, type BarChoice } from "../../lib/inbox-bar";
 import { useMailAccounts } from "../../lib/mail";
@@ -17,7 +18,7 @@ import { machineWithHub } from "../../lib/mesh";
 import { href, navigate, onLinkClick } from "../../lib/router";
 import { openedInInbox, openedItemState } from "../../lib/inbox-nav";
 import { restoreListScroll, useInboxListScroll, useInboxView } from "../../lib/inbox-view-memory";
-import { useInboxSources } from "../../lib/inbox-sources";
+import { useInboxSourceOptions, useInboxSources } from "../../lib/inbox-sources";
 import { integrationHref } from "../../lib/settings-href";
 import { subscriptionsHref, useInboxSourcesShown, useSubscriptionsShown } from "../../lib/subscriptions";
 import { type Manager } from "../../lib/managers";
@@ -47,8 +48,8 @@ import { DraftDialog } from "./InboxDialogs";
 import { TriageBanner } from "./TriageBanner";
 import { UnreadNotice } from "./UnreadNotice";
 import { ScopeNotice } from "./InboxScopes";
-import { EventMark } from "./InboxEvent";
-import { todoForwardLabel } from "./InboxTaskLinks";
+import { EventMark, showsWaitingOnTask, terminalThreadState, ThreadStateBadge } from "./InboxEvent";
+import { primaryConfirmedTaskProgress, TaskProgressIcon, taskProgressTone, todoForwardLabel } from "./InboxTaskLinks";
 import { canMerge, mergeItems } from "../../lib/inbox-actions";
 import { dueMenu, openTodoDialog } from "./InboxTodoDialog";
 import { openCreateTaskDialog, openLinkTaskDialog, preloadInboxTaskDialogs, taskActionMenu } from "./InboxTaskDialogsHost";
@@ -118,9 +119,9 @@ const alwaysBeside = () => true;
 export function InboxList({ selected, routed, picked = null, onPicked, listBeside = alwaysBeside }: { selected?: { id: string; manager?: string }; routed?: InboxItem; picked?: Picked; onPicked?: Dispatch<SetStateAction<Picked>>; listBeside?: () => boolean }) {
   const view = useInboxView();
   // with several assistants the list is the current one's (docs/assistant/managers.md "Clients"); one: every item
-  const mine = useScope();
+  const mine = useScope("installed");
   const workScope = useInboxWorkScope();
-  const all = useScoped(useInbox((s) => s.items));
+  const all = useScoped(useInbox((s) => s.items), "installed");
   // an Inbox scope picked in the header (lib/inbox-scopes.ts, #21259): the rows it names, out of the same list; the
   // folders, the sources to filter by and the whole Inbox's own states still go by every row
   const items = useInboxScopeRows(all);
@@ -200,7 +201,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // machines push that leaves them as they were keeps the same array (useStore compares it item by item) and the list,
   // with every row in it, does not render again. Under a scope, only the cards of the Agent session it stands for (none
   // for a scope that stands for none): they are the apps' own rows, which the hub's filter never sees.
-  const waitingAll = useScoped(useStore((st) => waitingAgents(directoryVisibleCards(st.interactions), st.sessions, st.mutes, { source, kind, query, folder })));
+  const waitingAll = useScoped(useStore((st) => waitingAgents(directoryVisibleCards(st.interactions), st.sessions, st.mutes, { source, kind, query, folder })), "installed");
   const agents = useMemo(() => scopeWaiting(waitingAll, narrowedTo), [waitingAll, narrowedTo]);
   // the sections opened or closed by hand, by "<manager group>:<section>" (each manager's group keeps its own; one
   // manager: the group ""), the others as they are at first
@@ -240,7 +241,28 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // the hub's list of mail accounts is the default assistant's: with several, the Source menu's accounts are the ones the
   // current one's items name
   const chips = mailAccounts(mine.several ? [] : accounts, all);
-  const connectors = useMemo(() => connectorSources(all), [all]);
+  const sourceOptions = useInboxSourceOptions(mine.manager?.id);
+  const connectors = useMemo(() => {
+    const choices = connectorSources(all);
+    const seen = new Set(choices.map((choice) => choice.id));
+    for (const option of sourceOptions) {
+      if (option.source_label || ["lark", "larkcli", "feishu", "mail"].includes(option.source) || seen.has(option.source)) continue;
+      choices.push({ id: option.source, name: option.name || option.source });
+      seen.add(option.source);
+    }
+    return choices;
+  }, [all, sourceOptions]);
+  const sourceLabels = useMemo(() => {
+    const labels = new Map<string, string>();
+    for (const it of all) {
+      if (it.source_label) labels.set(it.source_label, it.source_label_name || it.source_label);
+    }
+    for (const option of sourceOptions) {
+      if (option.source_label) labels.set(option.source_label, option.name || option.source_label);
+    }
+    return labels;
+  }, [all, sourceOptions]);
+  const sourceLabel = inboxSourceLabelFilter(source);
   // By channel is offered once some item names its connector's channel
   const channels = useMemo(() => all.some((it) => it.connector?.channel), [all]);
   const failed = Boolean(error) && !all.length;
@@ -262,7 +284,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // moves to the first filter's menu button (a button: no phone keyboard comes up for it).
   const filtersRow = useRef<HTMLDivElement>(null);
   // the sources to choose from: Lark, each mail account, each connector (the source groups' order)
-  const hasSources = sourceVisibility.lark || chips.length > 0 || connectors.length > 0;
+  const hasSources = sourceVisibility.lark || chips.length > 0 || connectors.length > 0 || sourceLabels.size > 0;
   // The Mail kind follows the same offered/retained rule as the Mail source entry (#17814).
   const kindFilters = visibleInboxKinds(KIND_FILTERS, sourceVisibility);
   const clearFilters = () => {
@@ -275,7 +297,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // Clean up all: the open items the list shows (its filters and search); the agents waiting are not items.
   const openInView = kind === "agent" ? [] : [...s.tiers.action, ...s.tiers.working, ...s.tiers.fyi, ...s.tiers.noise];
   const filterNames = [
-    source === "feishu" ? t("inbox-inboxlist.source_lark") : connectors.find((c) => c.id === source)?.name ?? mailShort(chips.find((a) => a.id === source)?.email ?? ""),
+    sourceLabel ? sourceLabels.get(sourceLabel) ?? sourceLabel : source === "feishu" ? t("inbox-inboxlist.source_lark") : connectors.find((c) => c.id === source)?.name ?? mailShort(chips.find((a) => a.id === source)?.email ?? ""),
     KIND_FILTERS.find((k) => k.key === kind)?.label ?? "",
     folder === UNFILED ? t("inbox-folders.unfiled") : folderCrumbs(folder).at(-1)?.name ?? "",
   ];
@@ -291,6 +313,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // Selecting (#2059): the open items in sight can be picked (in the sections shown open; In progress is always open); the
   // agents waiting and the done items cannot. What is picked counts and is acted on only while the list shows it.
   const picking = picked !== null;
+  const cleanAllDisabled = picking || bulkHeld || !openInView.length;
   // What each manager's sections show (#2059): their groups, titled when there are two or more (or agents above the
   // items), and Done with the hub's history, by when it was done.
   const now = useMemo(() => Date.now(), [items, history]);
@@ -334,8 +357,12 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
     const tiers = TIERS.map((tier) => {
       const list = sec.tiers[tier.key];
       const waiting = tier.key === "action" ? ags : [];
-      const groups: InboxGroup[] = tier.key === "working" ? [] : grouping === "time" ? groupByTime(list, now, (it) => it.updated_at) : grouping === "channel" ? groupByChannel(list, order, mailName) : groupBySource(list, order, mailName);
-      return { tier, list, waiting, groups, titled: tier.key !== "working" && (groups.length > 1 || (waiting.length > 0 && list.length > 0)) };
+      const stacks = tier.key === "action" || tier.key === "fyi" ? chatStacks(list) : undefined;
+      const rows = stacks?.size ? list.filter((it) => (stacks.get(it)?.items[0] ?? it) === it) : list;
+      const grouped = tier.key === "working" ? [] : grouping === "time" ? groupByTime(rows, now, (it) => it.updated_at) : grouping === "channel" ? groupByChannel(rows, order, mailName) : groupBySource(rows, order, mailName);
+      // A stack belongs to its latest item's group. Actions and counts in that group cover all of its items.
+      const groups = grouped.map((g) => ({ ...g, rows: g.items, items: stacks?.size ? g.items.flatMap((it) => stacks.get(it)?.items ?? [it]) : g.items }));
+      return { tier, list, waiting, groups, rows, stacks, titled: tier.key !== "working" && (groups.length > 1 || (waiting.length > 0 && list.length > 0)) };
     });
     const group = manager?.id ?? "";
     const { groups: dg, next } = doneGroupsOf(group, doneRows);
@@ -397,7 +424,9 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
       if (!doneDays[group] || !sectionOpen(group, "done")) continue;
       for (const g of dg) {
         const id = `${group}|${g.key}`;
-        if (!g.more || !groupOpen(group, "done", g.key) || autoLoaded.current.has(id)) continue;
+        if (!g.more || autoLoaded.current.has(id)) continue;
+        // A sole group has no fold control; opening Done already opens it.
+        if (dg.length > 1 && !groupOpen(group, "done", g.key)) continue;
         autoLoaded.current.add(id);
         void loadDoneGroup(manager?.id, g.key, g.range);
       }
@@ -445,7 +474,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   const clearSelection = () => onPicked?.(null);
   // Clean up all files them as Dismiss (dismiss): the user set them aside, they did not handle them.
   const runBulk = () => {
-    if (!openInView.length || bulkHeld) return;
+    if (cleanAllDisabled) return;
     if (openInView.length >= BULK_CONFIRM_AT) setConfirm({ items: openInView, scope: bulkScopeName(bulkNames, query) });
     else void setAllDone(openInView, "dismiss");
   };
@@ -562,6 +591,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
     ...(sourceVisibility.lark ? [choiceOf("feishu", t("inbox-inboxlist.source_lark"), source === "feishu", () => pickSource("feishu"))] : []),
     ...chips.map((a) => choiceOf(`mail:${a.id}`, mailShort(a.email), source === a.id, () => pickSource(a.id), { tip: a.email })),
     ...connectors.map((c) => choiceOf(`c:${c.id}`, c.name, source === c.id, () => pickSource(c.id))),
+    ...[...sourceLabels].map(([label, name]) => choiceOf(`label:${label}`, name, sourceLabel === label, () => pickSource(`label:${label}`))),
   ].map((entry, i) => (i === 1 ? { ...entry, divider: true } : entry));
   const kindItems: MenuItem[] = [
     choiceOf("all", t("inbox-inboxlist.all_kinds"), !kind, () => pickKind("")),
@@ -606,7 +636,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         </div>
         <button
           type="button"
-          disabled={!openInView.length || picking || bulkHeld}
+          disabled={cleanAllDisabled}
           title={scope ? t("inbox-inboxlist.clean_all_scope", { scope }) : undefined}
           onClick={runBulk}
           data-clean-all
@@ -621,7 +651,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
         {more.anchor && (
           <Menu anchor={more.anchor} onClose={more.close} align="right" width={240}
             items={[
-              { key: "clean-all", label: t("inbox-inboxlist.clean_all"), hint: scope || undefined, icon: "check", disabled: !openInView.length || bulkHeld, onSelect: runBulk },
+              { key: "clean-all", label: t("inbox-inboxlist.clean_all"), hint: scope || undefined, icon: "check", disabled: cleanAllDisabled, onSelect: runBulk },
               { key: "muted", label: t("inbox-inboxlist.muted_list"), icon: "bellOff", divider: true, onSelect: () => setMutesOpen(true) },
               { key: "rules", label: t("inbox-inboxlist.rules_list"), icon: "target", onSelect: () => setRulesOpen(true) },
               { key: "folders", label: t("inbox-folders.settings_menu"), icon: "folder", onSelect: () => setFoldersOpen(true) },
@@ -717,22 +747,37 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
           };
           const openRow = (it: InboxItem) => row(it);
           const doneRow = (it: InboxItem) => row(it, true);
+          const selectionOf = (items: InboxItem[]): GroupPick | undefined => {
+            if (!picked || fullPending) return undefined;
+            const n = items.filter((it) => picked.has(itemKey(it))).length;
+            return { state: n === 0 ? "none" : n === items.length ? "all" : "some", picked: n, run: () => pickGroup(items) };
+          };
           const groupOf = (section: string, g: { key: string; title: string; items: InboxItem[] }, body: React.ReactNode, opts: { more?: boolean; pickable?: boolean; count?: number; clear?: GroupClear } = {}) => {
             const id = `${group}|${section}|${g.key}`;
-            const n = picking && opts.pickable ? g.items.filter((it) => picked.has(itemKey(it))).length : 0;
             return (
               <Group key={id} id={id} title={g.title} count={opts.count ?? g.items.length} more={opts.more} open={groupOpen(group, section, g.key)} onToggle={(open) => putGroupFold(id, open)}
-                pick={picking && opts.pickable && !fullPending ? { state: n === 0 ? "none" : n === g.items.length ? "all" : "some", picked: n, run: () => pickGroup(g.items) } : undefined} clear={picking || bulkHeld ? undefined : opts.clear}>
+                pick={opts.pickable ? selectionOf(g.items) : undefined} clear={picking || bulkHeld ? undefined : opts.clear}>
                 {body}
               </Group>
             );
           };
           return (
             <Fragment key={group}>
-              {ready && tiers.map(({ tier, list, waiting, groups, titled }) => {
+              {ready && tiers.map(({ tier, list, waiting, groups, rows, stacks, titled }) => {
                 if (!sectionBar.shown.includes(tier.key)) return null;
                 const clear = tier.key === "fyi" ? t("inbox-inboxlist.clear_fyi") : tier.key === "noise" ? t("inbox-inboxlist.clear_noise") : undefined;
                 const agentRows = waiting.map((ix) => <AgentRow key={ix.id} ix={ix} off={picking} />);
+                const keep = (it: InboxItem) => stacks?.get(it)?.items.some(isSelected) ?? isSelected(it);
+                const renderRow = (it: InboxItem) => {
+                  const stack = stacks?.get(it);
+                  if (!stack) return openRow(it);
+                  const member = stack.items.find(isSelected);
+                  return (
+                    <ChatStackRow key={stack.key} stack={stack} selected={member ? itemKey(member) : ""} pick={selectionOf(stack.items)}>
+                      <Rows items={stack.items} row={openRow} keep={isSelected} all={view.restored} />
+                    </ChatStackRow>
+                  );
+                };
                 // under a choice its title stays as a heading that doesn't fold, as In progress's always is
                 const folds = choice === "all" && tier.key !== "working";
                 return (
@@ -741,12 +786,12 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
                     {titled ? (
                       <>
                         {waiting.length > 0 && groupOf(tier.key, { key: "agents", title: t("lib-inbox-groups.group_agents"), items: [] }, agentRows, { count: waiting.length })}
-                        {groups.map((g) => groupOf(tier.key, g, <Rows items={g.items} row={openRow} keep={isSelected} all={view.restored} />, { pickable: true, clear: groupClear(tier.key, tier.title, g, list, narrowed ? bulkScopeName(bulkNames, query) : undefined) }))}
+                        {groups.map((g) => groupOf(tier.key, g, <Rows items={g.rows} row={renderRow} keep={keep} all={view.restored} />, { pickable: true, clear: groupClear(tier.key, tier.title, g, list, narrowed ? bulkScopeName(bulkNames, query) : undefined) }))}
                       </>
                     ) : (
                       <>
                         {agentRows}
-                        <Rows items={list} row={openRow} keep={isSelected} all={view.restored} />
+                        <Rows items={rows} row={renderRow} keep={keep} all={view.restored} />
                       </>
                     )}
                   </Section>
@@ -759,15 +804,16 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
                     { key: "fold-all", label: t("inbox-inboxlist.fold_all"), divider: true, onSelect: () => dg.forEach((g) => putGroupFold(`${group}|done|${g.key}`, false)) },
                     { key: "unfold-all", label: t("inbox-inboxlist.unfold_all"), onSelect: () => dg.forEach((g) => putFold(`${group}|done|${g.key}`, true)) },
                   ] : undefined}>
-                  {dg.length > 1 ? dg.map((g) => {
+                  {dg.map((g) => {
                     const id = `${group}|${g.key}`;
-                    return groupOf("done", g, (
+                    const body = (
                       <>
                         <Rows items={g.items} row={doneRow} keep={isSelected} all={view.restored} />
                         {exact && g.more && !filtered && <OlderButton busy={groupLoading.includes(id)} error={moreError} run={() => void loadDoneGroup(manager?.id, g.key, g.range)} />}
                       </>
-                    ), { more: g.plus, count: g.count });
-                  }) : <Rows items={done} row={doneRow} keep={isSelected} all={view.restored} />}
+                    );
+                    return dg.length === 1 ? <Fragment key={id}>{body}</Fragment> : groupOf("done", g, body, { more: g.plus, count: g.count });
+                  })}
                   {!exact && more && history.length > 0 && <OlderButton busy={historyLoading} error={moreError} run={() => void loadOlderDone(historyManagers)} />}
                   {nextGroup && <OlderButton busy={groupLoading.includes(`${group}|${nextGroup.key}`)} error={moreError} run={() => void loadDoneGroup(manager?.id, nextGroup.key, nextGroup.range)} />}
                   {narrowing && <p className="px-1 pt-1 text-submeta text-ink-3" data-inbox-scope-done-hint>{t("inbox-scopes.done_hint")}</p>}
@@ -957,8 +1003,10 @@ function OlderButton({ busy, error, run }: { busy: boolean; error: string; run: 
   );
 }
 
+type GroupPick = { state: "none" | "some" | "all"; picked: number; run: () => void };
+
 /** A group's tick while selecting: none, some ("–") or all of it picked. */
-function GroupTick({ state }: { state: "none" | "some" | "all" }) {
+function GroupTick({ state }: { state: GroupPick["state"] }) {
   return (
     <span aria-hidden className={cx("flex size-4 shrink-0 items-center justify-center rounded-chip text-white transition-colors duration-150", state === "none" ? "shadow-[inset_0_0_0_1.5px_var(--line-strong)]" : "bg-accent")}>
       {state === "all" && <Icon name="check" size={10} stroke={3} />}
@@ -967,11 +1015,50 @@ function GroupTick({ state }: { state: "none" | "some" | "all" }) {
   );
 }
 
+/** A chat's newest activity and open item count. Opening a member directly reveals its row in the stack. */
+function ChatStackRow({ stack, selected, pick, children }: { stack: InboxChatStack; selected: string; pick?: GroupPick; children: React.ReactNode }) {
+  const region = useId();
+  const [fold, setFold] = useState({ open: Boolean(selected), selected });
+  if (fold.selected !== selected) setFold({ open: fold.open || Boolean(selected), selected });
+  const { open } = fold;
+  const latest = stack.items[0];
+  const name = latest.connector?.channel?.name || latest.where || latest.title;
+  const translated = hubTranslation(latest, useTranslatePrefs());
+  const preview = lineSummary(latest) || translated?.preview || latest.preview || latest.title;
+  const count = stack.items.length;
+  const label = t("inbox-inboxlist.chat_open_count", { count });
+  return (
+    <div data-inbox-chat-stack className="mb-1 min-w-0 rounded-control border border-line bg-inset">
+      <div className="flex min-w-0 items-center">
+        {pick && (
+          <button type="button" role="checkbox" aria-checked={pick.state === "some" ? "mixed" : pick.state === "all"} aria-label={t("inbox-inboxlist.pick_group", { name })} onClick={pick.run} className="flex size-11 shrink-0 items-center justify-center rounded-control">
+            <GroupTick state={pick.state} />
+          </button>
+        )}
+        <button type="button" data-inbox-chat-toggle data-contains-selection={Boolean(selected) || undefined} aria-expanded={open} aria-controls={region}
+          onClick={() => setFold({ ...fold, open: !open })}
+          className="flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-control p-2.5 text-left hover:bg-hover focus-visible:outline-offset-[-2px]">
+          <span className="shrink-0"><ItemAvatar it={latest} size={28} /></span>
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-meta font-semibold text-ink">{name}</span>
+            <span className="mt-0.5 block truncate text-tree-row text-ink-2">{preview}</span>
+          </span>
+          <span title={label} className="shrink-0 rounded-full bg-hover px-1.5 text-submeta font-medium text-ink-2 tabular-nums">
+            <span aria-hidden>{count}</span><span className="sr-only">{label}</span>
+          </span>
+          <Icon name="chevronRight" size={12} stroke={2.4} className={cx("shrink-0 text-ink-3 motion-safe:transition-transform", open && "rotate-90")} />
+        </button>
+      </div>
+      <div id={region} hidden={!open} className="mr-1 mb-1 ml-2 border-l border-line pl-1">{open && children}</div>
+    </div>
+  );
+}
+
 /**
  * A group inside a section (#2059): its title sticks to the top while its rows scroll by, and folds it to the title and
  * count. Selecting, its tick picks or unpicks all of it, folded or not; "n selected" says what is picked in it.
  */
-function Group({ id, title, count, more, open, onToggle, pick, clear, children }: { id: string; title: string; count: number; more?: boolean; open: boolean; onToggle: (open: boolean) => void; pick?: { state: "none" | "some" | "all"; picked: number; run: () => void }; /** FYI's / Collapsed's pull-down for the group or the whole section (#10422). */ clear?: GroupClear; children: React.ReactNode }) {
+function Group({ id, title, count, more, open, onToggle, pick, clear, children }: { id: string; title: string; count: number; more?: boolean; open: boolean; onToggle: (open: boolean) => void; pick?: GroupPick; /** FYI's / Collapsed's pull-down for the group or the whole section (#10422). */ clear?: GroupClear; children: React.ReactNode }) {
   return (
     <div data-group={id}>
       <div className="sticky top-0 z-10 -mx-1 flex items-center gap-1.5 bg-page/95 px-2 pt-2 pb-0.5 backdrop-blur-sm">
@@ -1074,7 +1161,16 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
   // (a reply to confirm, the AI on it, a failure) gets a line
   const needsYou = !done && barSectionOf(it) === "action";
   const plain = needsYou && it.now === "needs_you";
-  const mark = !plain && (nowText(it) !== undefined || (done ? it.done_by === "manager" : Boolean(it.suggestion || it.handling))) ? <EventMark it={it} /> : null;
+  const staleWaiting = done && it.now === "waiting";
+  const now = staleWaiting ? undefined : nowText(it);
+  const threadState = terminalThreadState(it);
+  const supersededDone = done && now === undefined && it.done_by === "superseded";
+  const mark = !plain && (now !== undefined || (done ? (it.done_by === "manager" || supersededDone || Boolean(threadState)) : Boolean(it.suggestion || it.handling || threadState))) ? <EventMark it={it} /> : null;
+  const standaloneThreadState = !mark && threadState ? threadState : undefined;
+  const waitingOnTask = Boolean(mark && showsWaitingOnTask(it, now));
+  const confirmedProgress = !done && !waitingOnTask ? primaryConfirmedTaskProgress(it) : undefined;
+  const renderedNow = mark ? now : undefined;
+  const taskProgress = confirmedProgress && confirmedProgress.statusLine !== renderedNow ? confirmedProgress : undefined;
   const forward = it.todo_forward;
   const rows = !done ? it.doc?.rows ?? [] : [];
   const first = rows[0];
@@ -1082,7 +1178,8 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
   const meta = rowMeta(it, translated?.preview);
   const from = markdownInSummary(it) ? withoutMarks(meta) : meta; // an older assistant row's line is its Markdown (#9041)
   // a connector's own label ("review requested") was the row's tag: it leads the line, the mark says the kind
-  const said = it.connector?.label ? `${it.connector.label} · ${from}` : from;
+  const tag = it.connector?.label || (it.source === "assistant" ? it.account_name || it.source : "");
+  const said = tag ? [tag, from].filter(Boolean).join(" · ") : from;
   const unread = !done && !it.read;
   // a right click: "Done" / "Move back", then what it can be muted by (iOS: the row's long press)
   // (the menu key / Shift+F10 open it next to the row, see ui/context-menu.ts)
@@ -1135,7 +1232,9 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
             </span>
           )}
           {it.merged_from && it.merged_from.length > 0 && <span className="mt-px block truncate text-submeta text-ink-3" data-merged>{t("inbox-inboxlist.merged_from", { count: it.merged_from.length + 1 })}</span>}
-          {showAccount && !isLark(it) && !it.connector && <span className="mt-px block truncate text-submeta text-ink-3">{it.account_name}</span>}
+          {it.source_label
+            ? <span className="mt-px block truncate text-submeta text-ink-3" data-inbox-source-label>{it.source_label_name || it.source_label}</span>
+            : showAccount && !isLark(it) && !it.connector && <span className="mt-px block truncate text-submeta text-ink-3">{it.account_name || it.source}</span>}
           {folder !== undefined && <FolderLine it={it} folder={folder} />}
         </span>
     </>
@@ -1144,7 +1243,7 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
   return (
     // selecting: a click anywhere on the row picks it (its draft and the rest under it are inert, so clicks there land here)
     <div data-item={it.id} data-manager={it.manager} data-picked={picked || undefined} data-filled={filled || undefined} onClick={pick ? () => pick(it) : undefined} {...(picking ? (pickMenu ? contextMenuProps((at) => pickMenu(it, at)) : {}) : contextMenuProps((at) => setMenu(at)))}
-      className={cx(ROW, "group scroll-my-3 transition-[background-color,box-shadow,opacity] duration-150 has-[a:focus-visible]:shadow-[0_0_0_1.5px_var(--accent)]", pick && "after:left-[74px]", off && "opacity-45",
+      className={cx(ROW, "inbox-item-row group scroll-my-3 transition-[background-color,box-shadow,opacity] duration-150", pick && "after:left-[74px]", off && "opacity-45",
         filled ? "bg-accent/10 after:hidden" : !off && "hover:bg-hover")}>
       {pick ? (
         <button type="button" role="checkbox" aria-checked={picked} className={cx(lines, "w-full text-left outline-offset-[-2px]")}>{head}</button>
@@ -1156,7 +1255,7 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
       {!pick && !off && it.connector?.preview_media?.map((media, index) => <div key={media.ref || index} className="ml-12"><ConnectorPicture id={it.source} media={media} manager={it.manager} compact /></div>)}
       {/* what goes on under the row, in its text column: a document's row, the AI twin's draft, an Agent at work, a state of
           its own (a reply to confirm, the assistant on it, a failure) and where a to-do it became went */}
-      {(first || draft || working || mark || forward) && (
+      {(first || draft || working || mark || standaloneThreadState || taskProgress || forward) && (
         <div inert={picking} className="-mt-1 flex gap-2.5 px-2.5 pb-2">
           {pick && <span className="w-4 shrink-0" />}
           <span className="w-7 shrink-0" />
@@ -1172,6 +1271,22 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
             {draft && <DraftCard it={it} onEdit={() => onEdit(it)} onSend={(text, changes) => { if (!readOnly) void sendReply(it, text, changes); }} />}
             {working && <AgentWorking it={it} />}
             {mark}
+            {standaloneThreadState && (
+              <p className="flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap text-ink-3" data-event-mark="thread-state">
+                <ThreadStateBadge state={standaloneThreadState} />
+              </p>
+            )}
+            {taskProgress && (
+              <p
+                className={cx("flex min-w-0 items-center gap-1.5 text-submeta whitespace-nowrap", taskProgressTone(taskProgress.task.progress_state))}
+                data-inbox-task-status={taskProgress.task.progress_state || "plain"}
+                data-inbox-task-status-id={taskProgress.task.id}
+                title={taskProgress.statusLine}
+              >
+                <TaskProgressIcon state={taskProgress.task.progress_state} />
+                <span className="min-w-0 truncate">{taskProgress.statusLine}</span>
+              </p>
+            )}
             {forward && (
               <p className={cx("flex min-w-0 items-center gap-1.5 text-submeta", forward.status === "failed" ? "text-red" : "text-ink-2")} data-inbox-forward-badge={forward.status}>
                 <Icon name="todo" size={12} className="shrink-0" />
@@ -1293,7 +1408,7 @@ async function mutesByManager(managers: Manager[]): Promise<MuteGroup[]> {
  *  with "Unmute". Only what comes in later comes back. With several assistants, the current one's. */
 function MutesDialog({ onClose }: { onClose: () => void }) {
   // several assistants: the current one's mutes, asked of it by name
-  const mine = useScope().manager;
+  const mine = useScope("installed").manager;
   const managers = useMemo(() => (mine ? [mine] : null), [mine]);
   const [list, setList] = useState<InboxMute[] | null>(null);
   const [groups, setGroups] = useState<MuteGroup[] | null>(null);

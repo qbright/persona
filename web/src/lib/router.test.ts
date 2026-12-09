@@ -149,6 +149,17 @@ describe("an address that is no page (web usability audit item 42)", () => {
     expect(parse("/", "", "#/authorize-browser")).toEqual({ name: "authorize-browser" });
     expect(routePath({ name: "authorize-browser", request: "req-1" })).toBe("/authorize-browser?request=req-1");
   });
+
+  it("parses /artifacts/sign-in with return_to", () => {
+    expect(parse("/artifacts/sign-in", "?return_to=%2Fs%2Ftok_1%2Fsub%3Fa%3D1")).toEqual({
+      name: "artifact-sign-in",
+      returnTo: "/s/tok_1/sub?a=1",
+    });
+    expect(parse("/artifacts/sign-in")).toEqual({ name: "artifact-sign-in" });
+    expect(routePath({ name: "artifact-sign-in", returnTo: "/s/tok_1/" })).toBe("/artifacts/sign-in?return_to=%2Fs%2Ftok_1%2F");
+    expect(routePath({ name: "artifact-sign-in" })).toBe("/artifacts/sign-in");
+    expect(parse("/artifacts/other").name).toBe("not-found");
+  });
 });
 
 describe("the core's addresses (core/module-host.ts CORE_PATHS)", () => {
@@ -173,5 +184,17 @@ describe("the core's addresses (core/module-host.ts CORE_PATHS)", () => {
     // UI, static files). The live screen's /screen is the screen-share module's page of its own (standalonePages).
     const beside = new Set(["persona", "j", "api", "login", "share", "admin", "assets"]);
     expect([...CORE_PATHS].filter((x) => !segments.has(x) && !beside.has(x))).toEqual([]);
+  });
+});
+
+describe("the Terminal page's address (/shell)", () => {
+  it("names a computer and one of its shells, or neither, and spells it back the same way", () => {
+    expect(parse("/shell")).toEqual({ name: "shell" });
+    expect(parse("/shell/mac")).toEqual({ name: "shell", mid: "mac" });
+    expect(parse("/shell/mac/pane%3Aw9%3Ap1")).toEqual({ name: "shell", mid: "mac", id: "pane:w9:p1" });
+    for (const path of ["/shell", "/shell/mac", "/shell/mac/pane%3Aw9%3Ap1"]) expect(routePath(parse(path))).toBe(path);
+    expect(routePath({ name: "shell", mid: "my mac", id: "pane:w9:p1" })).toBe("/shell/my%20mac/pane%3Aw9%3Ap1");
+    // a shell without its computer names nothing: the page itself
+    expect(routePath({ name: "shell", id: "pane:w9:p1" })).toBe("/shell");
   });
 });

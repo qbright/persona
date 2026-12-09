@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,11 +44,11 @@ func TestStandingAuthorizationConfiguredModelAndFallback(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": reply}}})
 			}))
 			defer srv.Close()
-			key, err := e.s.sealKey("synthetic-test-key")
+			key, err := e.s.models().SealKey("synthetic-test-key")
 			if err != nil {
 				t.Fatal(err)
 			}
-			putLaunchers(t, e.s, storedLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "task-judge", Kind: "api", API: "messages", BaseURL: srv.URL, Model: "provider-default"}, KeySealed: key})
+			putLaunchers(t, e.s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "task-judge", Kind: "api", API: "messages", BaseURL: srv.URL, Model: "provider-default"}, KeySealed: key})
 			setModel(t, e.s, "agent.delegate", ModelBinding{Provider: "launcher.task-judge", Model: "configured-task-judge"})
 			ix := proto.Interaction{ID: "configured-judge-card", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPlan,
 				ToolName: "ExitPlanMode", Plan: "Merge the pull request, then run local tests.", CreatedAt: decisionNow(), ExpiresAt: time.Now().Add(time.Hour)}
@@ -131,6 +132,7 @@ func (m *standingTimeoutModel) JSON(ctx context.Context, _, _ string, _ any) err
 func TestStandingAuthorizationSlowJudgeReturnsManualCard(t *testing.T) {
 	database := taskRecoveryDatabase(t)
 	e := newRouteEnv(t, database, false)
+	e.s.fleet.judgeWait = time.Second // not the 5 s: what counts is that the card goes on once the route's time is up
 	t.Cleanup(func() { settleService(t, e.s) })
 	saveDispatchAuthorizations(t, database, routeStandingGrant())
 	m := &standingTimeoutModel{}
@@ -143,7 +145,7 @@ func TestStandingAuthorizationSlowJudgeReturnsManualCard(t *testing.T) {
 	start := time.Now()
 	e.s.announce(ix)
 	elapsed := time.Since(start)
-	if m.calls != 1 || elapsed > 8*time.Second {
+	if m.calls != 1 || elapsed > e.s.fleet.judgeWait+3*time.Second {
 		t.Fatalf("slow judge blocked manual routing: calls=%d elapsed=%s", m.calls, elapsed)
 	}
 	t.Logf("Slow judge returned to manual routing after %s", elapsed)

@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,9 +9,10 @@ import { t } from "../../i18n";
 import { SIDEBAR_DEFAULT } from "../../lib/layout";
 import { MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
-import { reset } from "../../lib/store";
+import { applyCompleteSessions, reset } from "../../lib/store";
 import { RESIZE_STEP } from "../../ui/ResizeHandle";
 import {
+  resetTasksRailCollapsedForTest,
   TASKS_SPLIT_DEFAULT,
   TASKS_SPLIT_MAX,
   TASKS_SPLIT_MIN,
@@ -208,6 +211,7 @@ beforeEach(() => {
   resetManagerChoice();
   resetRoster();
   reset();
+  resetTasksRailCollapsedForTest();
   mockObservers.length = 0;
   vi.stubGlobal(
     "IntersectionObserver",
@@ -247,10 +251,83 @@ afterEach(() => {
   resetManagerChoice();
   resetRoster();
   reset();
+  resetTasksRailCollapsedForTest();
   vi.unstubAllGlobals();
 });
 
 describe("TasksBasicPage", () => {
+  // Round 2 review finding 5: a three-digit Needs-you count must not clip the label or overflow the
+  // track at the narrow pane widths (about 260 px) and 390 px. jsdom performs no layout, so this
+  // component/DOM assertion pins the rendered content and the CSS grid contract that guarantees fit;
+  // real-browser scrollWidth/clientWidth measurements are captured by the round-2 Playwright probe.
+  it.each([260, 390])(
+    "renders the 123 Needs-you count whole with the non-shrinking filter track at %spx",
+    async (width) => {
+      setRoster({
+        default: "assistant",
+        managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: string) => {
+          const url = String(input);
+          if (url === "/api/v1/managers") {
+            return json({
+              default: "assistant",
+              managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+            });
+          }
+          if (url.includes("/api/v1/tasks")) {
+            return json({
+              tasks: [
+                {
+                  id: "todo_123",
+                  manager: "assistant",
+                  title: "Awaiting your decision on the rollout",
+                  phase: "needs_you",
+                  updated_at: "2026-12-01T10:00:00Z",
+                },
+              ],
+              counts: { open: 3, needs_you: 123, closed: 5 },
+            });
+          }
+          return json({});
+        }),
+      );
+
+      host.style.width = `${width}px`;
+      act(() => root.render(<TasksBasicPage />));
+      await flush();
+
+      const track = host.querySelector<HTMLElement>(".tasks-core-filter-track[role='radiogroup']");
+      expect(track).not.toBeNull();
+      expect(track?.getAttribute("aria-label")).toBe(t("tasks-core.filter_label"));
+
+      const needsButton = [...track!.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) =>
+        b.textContent?.includes(t("tasks-core.filter_needs_you")),
+      )!;
+      expect(needsButton).toBeTruthy();
+
+      const label = needsButton.querySelector<HTMLElement>(".tasks-core-filter-label")!;
+      const count = needsButton.querySelectorAll("span")[1]!;
+      expect(label.textContent?.trim()).toBe(t("tasks-core.filter_needs_you"));
+      expect(count.textContent?.trim()).toBe("123");
+      // The label keeps its nowrap class and never gets an ellipsis/truncation treatment.
+      expect(label.className).toContain("tasks-core-filter-label");
+      expect(label.className).not.toMatch(/truncate|ellipsis|text-overflow/);
+
+      // The stylesheet contract: columns are at least max-content (the old equal thirds with min-w-0
+      // and truncate forced "Needs you" to ellipsize), and labels never wrap.
+      const css = readFileSync(join(__dirname, "tasks-core.css"), "utf8");
+      expect(css).toMatch(
+        /\.tasks-core-filter-track\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(max-content,\s*1fr\)\)/s,
+      );
+      expect(css).toMatch(/\.tasks-core-filter-label\s*\{\s*white-space:\s*nowrap;\s*\}/);
+      // The narrow breakpoint tightens button padding/gap so the 260 px pane still fits.
+      expect(css).toMatch(/@media\s*\(max-width:\s*420px\)[\s\S]*?\.tasks-core-filter-track button/);
+    },
+  );
+
   it.each([
     { scope: "a single assistant", target: null },
     { scope: "the default assistant on a mixed-capability hub", target: "assistant" },
@@ -370,7 +447,7 @@ describe("TasksBasicPage", () => {
     expect(requestedUrls.some((u) => u.includes("filter=active") && u.includes("cursor=page2"))).toBe(true);
 
     // Switch filter to Done -> passes filter=closed and isolates cache per (manager, filter).
-    const doneTab = [...host.querySelectorAll('[role="tab"]')].find((el) => el.textContent?.includes(t("tasks-core.filter_done"))) as HTMLElement;
+    const doneTab = [...host.querySelectorAll('[role="radio"]')].find((el) => el.textContent?.includes(t("tasks-core.filter_done"))) as HTMLElement;
     act(() => doneTab.click());
     await flush();
     expect(requestedUrls.some((u) => u.includes("filter=closed"))).toBe(true);
@@ -399,6 +476,90 @@ describe("TasksBasicPage", () => {
     await flush();
     expect(location.pathname).toBe("/tasks/todo_created");
     expect(new Set(taskManagers)).toEqual(new Set([target]));
+  });
+
+  // The search (#25604): on the managers with `q` once typing pauses where the roster says they search; on the loaded
+  // titles, saying so, on an older hub or when the hub refuses it, until the words are cleared.
+  it.each([
+    { name: "searches on the managers", search: true, refuse: false },
+    { name: "searches the loaded titles on an older hub", search: false, refuse: false },
+    { name: "falls back to the loaded titles when the hub refuses the search", search: true, refuse: true },
+  ])("$name", async ({ search, refuse }) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const roster = {
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true, tasks_search_v1: search }],
+    };
+    setRoster(roster);
+    const queries: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url === "/api/v1/managers") return json(roster);
+        if (!url.startsWith("/api/v1/tasks")) return json({});
+        const q = new URL(url, "http://hub").searchParams.get("q") ?? "";
+        queries.push(q);
+        if (q && refuse) return json({ code: "task_search_unavailable", error: "can't search" }, 409);
+        if (q === "release") {
+          return json({ tasks: [{ id: "todo_notes", manager: "assistant", title: "Tidy up", phase: "idle", updated_at: "2026-12-01T10:00:00Z" }], counts: { open: 2, closed: 0, needs_you: 0 } });
+        }
+        if (q) return json({ tasks: [], counts: { open: 2, closed: 0, needs_you: 0 } });
+        return json({
+          tasks: [
+            { id: "todo_release", manager: "assistant", title: "Release checklist", phase: "idle", updated_at: "2026-12-01T11:00:00Z" },
+            { id: "todo_other", manager: "assistant", title: "Other work", phase: "idle", updated_at: "2026-12-01T09:00:00Z" },
+          ],
+          counts: { open: 2, closed: 0, needs_you: 0 },
+        });
+      }),
+    );
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    const input = host.querySelector<HTMLInputElement>(`input[placeholder="${t("tasks-core.search_placeholder")}"]`)!;
+    const type = (value: string) =>
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    type("release");
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+    });
+    await flush();
+    const rows = () => [...host.querySelectorAll("[data-task-row]")].map((el) => el.getAttribute("data-task-row"));
+    const loadedOnly = () => host.querySelector('[data-testid="tasks-search-loaded-only"]');
+    if (search && !refuse) {
+      // The managers' answer: a notes match the loaded titles could not find; the counts stay whole.
+      expect(queries).toEqual(["", "release"]);
+      expect(rows()).toEqual(["todo_notes"]);
+      expect(loadedOnly()).toBeNull();
+    } else {
+      // A refused search reads the whole list again (a revalidation of the page shown), as the iPhone does.
+      expect(queries).toEqual(search ? ["", "release", ""] : [""]);
+      expect(rows()).toEqual(["todo_release"]);
+      expect(loadedOnly()?.textContent).toBe(t("tasks-core.search_loaded_only", { count: 2 }));
+    }
+    type("kyoto");
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+    });
+    await flush();
+    const empty = host.querySelector('[data-testid="tasks-list-empty"]')!;
+    expect(empty.textContent).toContain(t("tasks-core.search_none_title", { query: "kyoto" }));
+    const filterLabel = t("tasks-core.filter_active");
+    expect(empty.textContent).toContain(
+      search && !refuse
+        ? t("tasks-core.search_none_hub", { filter: filterLabel })
+        : t("tasks-core.search_none_loaded", { filter: filterLabel, count: 2 }),
+    );
+    // A refused search stays on the loaded rows: no second request with q.
+    if (refuse) expect(queries.filter(Boolean)).toEqual(["release"]);
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tasks-search-clear"]')!.click());
+    await flush();
+    expect(input.value).toBe("");
+    expect(rows()).toEqual(["todo_release", "todo_other"]);
+    vi.useRealTimers();
   });
 
   it("shows calm kernel-off state when backend returns 409 tasks_contracts_unavailable", async () => {
@@ -635,8 +796,8 @@ describe("TasksBasicPage", () => {
     act(() => root.render(<TasksBasicPage />));
     await flush();
 
-    const doneTab = [...host.querySelectorAll('[role="tab"]')].find((el) => el.textContent?.includes(t("tasks-core.filter_done"))) as HTMLElement;
-    const activeTab = [...host.querySelectorAll('[role="tab"]')].find((el) => el.textContent?.includes(t("tasks-core.filter_active"))) as HTMLElement;
+    const doneTab = [...host.querySelectorAll('[role="radio"]')].find((el) => el.textContent?.includes(t("tasks-core.filter_done"))) as HTMLElement;
+    const activeTab = [...host.querySelectorAll('[role="radio"]')].find((el) => el.textContent?.includes(t("tasks-core.filter_active"))) as HTMLElement;
 
     act(() => doneTab.click());
     await flush();
@@ -688,7 +849,7 @@ describe("TasksBasicPage", () => {
     await flush();
     expect(host.textContent).toContain(review.title);
 
-    const needsTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((el) =>
+    const needsTab = [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((el) =>
       el.textContent?.includes(t("tasks-core.filter_needs_you")),
     )!;
     act(() => needsTab.click());
@@ -757,7 +918,7 @@ describe("TasksBasicPage", () => {
 
     // Switch to Needs you where every page is empty with a fresh cursor: stops cleanly after the safety cap (8).
     requestedCursors.length = 0;
-    const needsTab = [...host.querySelectorAll('[role="tab"]')].find((el) =>
+    const needsTab = [...host.querySelectorAll('[role="radio"]')].find((el) =>
       el.textContent?.includes(t("tasks-core.filter_needs_you")),
     ) as HTMLElement;
     act(() => needsTab.click());
@@ -829,6 +990,158 @@ describe("TasksBasicPage", () => {
     expect(host.textContent).toContain("Capture quick task");
     // Does not force navigation away from the list so rapid capture stays uninterrupted.
     expect(location.pathname).toBe("/tasks");
+  });
+
+  it("supports desktop left-rail collapse/expand in List empty placeholder and TaskDetailView (loading, error, loaded) without duplicate sidebar controls or narrow/drawer leaks (#24130 P4-23)", async () => {
+    let resolveDetail: ((res: Response) => void) | null = null;
+    let detailMode: "pending" | "error" | "ok" = "pending";
+    const onToggleSidebar = vi.fn();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/tasks") {
+          return json({
+            tasks: [
+              {
+                id: "todo_r1",
+                manager: "team-mgr",
+                title: "Verify unified rail toggle",
+                phase: "working",
+                updated_at: "2026-12-06T08:00:00Z",
+              },
+            ],
+            counts: { open: 1, closed: 0, needs_you: 0 },
+          });
+        }
+        if (url.pathname === "/api/v1/tasks/todo_r1") {
+          if (detailMode === "pending") {
+            return new Promise<Response>((resolve) => {
+              resolveDetail = resolve;
+            });
+          }
+          if (detailMode === "error") {
+            return json({ error: "temporary_failure" }, 503);
+          }
+          return json(makeRichDetail({ id: "todo_r1", title: "Verify unified rail toggle" }));
+        }
+        if (url.pathname === "/api/v1/tasks/todo_r1/timeline") {
+          return json({ events: [] });
+        }
+        return json({});
+      }),
+    );
+
+    // 1. Desktop List view empty placeholder has matching rail toggle and collapses .tasks-core-list-pane smoothly.
+    act(() => root.render(<TasksBasicPage onToggleSidebar={onToggleSidebar} />));
+    await flush();
+
+    const listPane = host.querySelector<HTMLElement>(".tasks-core-list-pane")!;
+    const placeholderBar = host.querySelector<HTMLElement>('[data-testid="tasks-placeholder-bar"]')!;
+    const placeholderToggle = placeholderBar.querySelector<HTMLButtonElement>('[data-testid="tasks-toggle-rail"]')!;
+    expect(placeholderToggle).not.toBeNull();
+    expect(placeholderToggle.getAttribute("aria-pressed")).toBe("false");
+    expect(placeholderToggle.getAttribute("aria-label")).toBe(t("tasks-core.collapse_sidebar"));
+    expect(listPane.getAttribute("data-collapsed")).toBe("false");
+    expect(host.querySelector('[role="separator"]')).not.toBeNull();
+
+    act(() => placeholderToggle.click());
+    await flush();
+    expect(listPane.getAttribute("data-collapsed")).toBe("true");
+    expect(listPane.getAttribute("data-rail-animating")).toBe("true");
+    expect(listPane.getAttribute("aria-hidden")).toBe("true");
+    expect(listPane.hasAttribute("inert")).toBe(true);
+    expect(host.querySelector('[role="separator"]')).toBeNull();
+    expect(placeholderToggle.getAttribute("aria-pressed")).toBe("true");
+    expect(placeholderToggle.getAttribute("aria-label")).toBe(t("tasks-core.expand_sidebar"));
+
+    // 2. Opening a task while collapsed keeps the rail collapsed during loading and exposes the toggle in fallbackHeaderBar (not lg:hidden).
+    act(() => root.render(<TasksBasicPage selectedId="todo_r1" manager="team-mgr" onToggleSidebar={onToggleSidebar} />));
+    await flush();
+    expect(host.querySelector('[data-testid="task-detail-loading"]')).not.toBeNull();
+    const loadingBar = host.querySelector<HTMLElement>('[data-testid="task-detail-fallback-bar"]')!;
+    expect(loadingBar.className).not.toContain("lg:hidden");
+    const loadingToggle = loadingBar.querySelector<HTMLButtonElement>('[data-testid="tasks-toggle-rail"]')!;
+    expect(loadingToggle).not.toBeNull();
+    expect(loadingToggle.getAttribute("aria-pressed")).toBe("true");
+    // No duplicate app-sidebar button beside the rail toggle in TaskDetailView.
+    expect(loadingBar.querySelector(`[aria-label="${t("app.sidebar")}"]`)).toBeNull();
+
+    // 3. Error fallback header also allows expanding the collapsed left rail.
+    detailMode = "error";
+    act(() => {
+      resolveDetail?.(new Response(JSON.stringify({ error: "temporary_failure" }), { status: 503, headers: { "Content-Type": "application/json" } }));
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="task-detail-error"]')).not.toBeNull();
+    const errorBar = host.querySelector<HTMLElement>('[data-testid="task-detail-fallback-bar"]')!;
+    expect(errorBar.className).not.toContain("lg:hidden");
+    const errorToggle = errorBar.querySelector<HTMLButtonElement>('[data-testid="tasks-toggle-rail"]')!;
+    expect(errorToggle.getAttribute("aria-pressed")).toBe("true");
+    act(() => errorToggle.click());
+    await flush();
+    expect(host.querySelector<HTMLElement>(".tasks-core-list-pane")?.getAttribute("data-collapsed")).toBe("false");
+    expect(errorToggle.getAttribute("aria-pressed")).toBe("false");
+
+    // 4. Loaded TaskDetailView sticky bar shows a single rail toggle (no duplicate app-sidebar button) and toggles the left rail.
+    detailMode = "ok";
+    const retryBtn = host.querySelector<HTMLButtonElement>('[data-testid="task-detail-error"] button:not([data-testid="tasks-toggle-rail"])')!;
+    act(() => retryBtn.click());
+    await flush();
+    const stickyBar = host.querySelector<HTMLElement>('[data-testid="task-detail-sticky-bar"]')!;
+    expect(stickyBar).not.toBeNull();
+    expect(stickyBar.querySelector(`[aria-label="${t("app.sidebar")}"]`)).toBeNull();
+    const detailToggle = stickyBar.querySelector<HTMLButtonElement>('[data-testid="tasks-toggle-rail"]')!;
+    expect(detailToggle).not.toBeNull();
+    expect(detailToggle.getAttribute("aria-pressed")).toBe("false");
+    act(() => detailToggle.click());
+    await flush();
+    expect(detailToggle.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector<HTMLElement>(".tasks-core-list-pane")?.getAttribute("data-collapsed")).toBe("true");
+
+    // 5. Standalone TaskDetailView (e.g. quick-peek drawer without onToggleRail) does NOT render the rail toggle.
+    act(() =>
+      root.render(
+        <TaskDetailView
+          taskId="todo_r1"
+          manager="team-mgr"
+          onOpenTask={vi.fn()}
+        />,
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="task-detail-view"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tasks-toggle-rail"]')).toBeNull();
+
+    // 6. Narrow single-pane viewport hides desktop rail toggle and keeps rail uncollapsed cleanly.
+    const origMatchMedia = window.matchMedia;
+    const narrowMatchMedia = ((query: string) => ({
+      matches: query === "(max-width: 767px)",
+      media: query,
+      onchange: null,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    vi.stubGlobal("matchMedia", narrowMatchMedia);
+    // Reset viewport cached MediaQueryLists by rendering with ONE_PANE already matched in TaskDetailView with onBack.
+    act(() =>
+      root.render(
+        <TaskDetailView
+          taskId="todo_r1"
+          manager="team-mgr"
+          onBack={vi.fn()}
+          onToggleSidebar={onToggleSidebar}
+        />,
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tasks-toggle-rail"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-sticky-bar"]')?.textContent).toContain(t("tasks-core.back_to_list"));
+    vi.stubGlobal("matchMedia", origMatchMedia);
   });
 });
 
@@ -930,7 +1243,12 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
 
     // Loop 3: Ask card, start retry, and recorded decisions
     expect(host.querySelector('[data-testid="task-ask-card"]')?.textContent).toContain("Approve the flat /tasks release scope?");
-    expect(host.querySelector('[data-testid="task-start-error"]')?.textContent).toContain("Agent launcher timed out");
+    // the plain cause first (#24265); the hub's words only under its Original fold, closed
+    const startError = host.querySelector<HTMLElement>('[data-testid="task-start-error"]')!;
+    expect(startError.querySelector('[data-testid="task-start-error-line"]')?.textContent).toBe(t("assistant-tasks.start_failed", { error: t("assistant-tasks.start_cause_timed_out") }));
+    expect(startError.textContent).not.toContain("Agent launcher timed out");
+    act(() => startError.querySelector<HTMLElement>("button[aria-expanded]")!.click());
+    expect(startError.querySelector("pre")?.textContent).toBe("Agent launcher timed out");
     expect(host.querySelector('[data-testid="task-decisions-section"]')?.textContent).toContain("Target icon");
 
     // Loop 4: Gates, 3 link roles (delivery/reference/context), timeline with cause_ref, images
@@ -2306,5 +2624,105 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
     const doneBar = host.querySelector<HTMLElement>('[data-testid="task-detail-stage-bar"]')!;
     expect(doneBar.querySelector('li[data-stage="done"]')?.getAttribute("data-state")).toBe("done");
+  });
+
+  it("folds finished unreleased sessions under past sessions with Ended pill instead of Active", async () => {
+    applyCompleteSessions([
+      {
+        manager: "team-mgr",
+        machine_id: "mac-studio",
+        session_id: "sess_running",
+        title: "Running worker",
+        cwd: "/repo",
+        status: "working",
+        state: "working",
+      },
+      {
+        manager: "team-mgr",
+        machine_id: "mac-studio",
+        session_id: "sess_asking",
+        title: "Asking worker",
+        cwd: "/repo",
+        status: "blocked",
+        state: "needs_you",
+      },
+      {
+        manager: "team-mgr",
+        machine_id: "mac-studio",
+        session_id: "sess_finished",
+        title: "Finished worker",
+        cwd: "/repo",
+        status: "done",
+        state: "idle",
+      },
+    ]);
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/timeline")) return json({ events: [] });
+      if (url.endsWith("/repositories") || url.includes("/external-bindings") || url.includes("/assistant")) {
+        return json({ repositories: [], bindings: [], communications: [] });
+      }
+      return json({
+        ...makeRichDetail({
+          id: "todo_agent_states",
+          title: "Check agent status split",
+          agents: [
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_running",
+              linked_at: "2026-12-01T09:00:00Z",
+              title: "Running worker",
+              agent: "claude",
+            },
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_asking",
+              linked_at: "2026-12-01T08:30:00Z",
+              title: "Asking worker",
+              agent: "claude",
+            },
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_finished",
+              linked_at: "2026-12-01T08:00:00Z",
+              title: "Finished worker",
+              agent: "claude",
+            },
+            {
+              machine_id: "mac-studio",
+              session_id: "sess_released",
+              linked_at: "2026-12-01T07:00:00Z",
+              released_at: "2026-12-01T07:30:00Z",
+              title: "Released worker",
+              agent: "codex",
+            },
+          ],
+        }),
+        links: [],
+        gates: [],
+      });
+    });
+
+    act(() => root.render(<TaskDetailView taskId="todo_agent_states" manager="team-mgr" />));
+    await flush();
+
+    const activeRows = [...host.querySelectorAll<HTMLElement>('[data-testid="task-agents-active-list"] [data-testid="task-agent-row"]')];
+    expect(activeRows).toHaveLength(2);
+    expect(activeRows[0].textContent).toContain("Running worker");
+    expect(activeRows[0].textContent).toContain(t("tasks-core.agent_active"));
+    expect(activeRows[1].textContent).toContain("Asking worker");
+    expect(activeRows[1].textContent).toContain(t("tasks-core.phase_needs_you"));
+
+    const toggle = host.querySelector<HTMLButtonElement>('[data-testid="task-agents-history-toggle"]')!;
+    expect(toggle.textContent).toContain("2");
+    act(() => toggle.click());
+    await flush();
+
+    const historyRows = [...host.querySelectorAll<HTMLElement>('[data-testid="task-agents-history-list"] [data-testid="task-agent-row"]')];
+    expect(historyRows).toHaveLength(2);
+    expect(historyRows[0].textContent).toContain("Finished worker");
+    expect(historyRows[0].textContent).toContain(t("tasks-core.agent_ended"));
+    expect(historyRows[1].textContent).toContain("Released worker");
+    expect(historyRows[1].textContent).toContain(t("tasks-core.agent_released"));
   });
 });

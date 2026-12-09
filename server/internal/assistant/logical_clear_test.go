@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/testkit"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -201,12 +203,12 @@ func TestDirectionClearFreezesDeliveriesAndFollowups(t *testing.T) {
 	s, d, devices := clearTestFixture(t, proto.StatusIdle, true)
 	now := time.Now().UTC()
 	const followup = "due-followup"
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = s.saveLocked(sc, []Task{{ID: followup, MachineID: "server", SessionID: "lead-chat", Title: "Check pending work", Prompt: "Continue the follow-up", Repeat: repeatOnce, Enabled: true, At: now}})
-	sc.mu.Unlock()
+	err = s.schedule().SaveLocked(sc, []schedule.Task{{ID: followup, MachineID: "server", SessionID: "lead-chat", Title: "Check pending work", Prompt: "Continue the follow-up", Repeat: schedule.RepeatOnce, Enabled: true, At: now}})
+	sc.Mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,15 +231,15 @@ func TestDirectionClearFreezesDeliveriesAndFollowups(t *testing.T) {
 	if err := s.call(ctx, "server", DeviceAssistantSend, p, &queued); err != nil || !queued.Queued {
 		t.Fatalf("input was not held: %+v %v", queued, err)
 	}
-	s.runDue(ctx, now.Add(time.Second))
-	sc.inflight.Wait()
-	sc, err = s.lockedSchedule(ctx)
+	s.schedule().RunDue(ctx, now.Add(time.Second))
+	sc.Inflight.Wait()
+	sc, err = s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	i := sc.indexLocked(followup)
-	stillDue := i >= 0 && sc.tasks[i].Enabled && sc.tasks[i].LastRun.IsZero()
-	sc.mu.Unlock()
+	i := sc.IndexLocked(followup)
+	stillDue := i >= 0 && sc.Tasks[i].Enabled && sc.Tasks[i].LastRun.IsZero()
+	sc.Mu.Unlock()
 	if !stillDue || len(devices.callsTo("server", DeviceAssistantSend)) != 0 {
 		t.Fatalf("follow-up was consumed or something sent before activation: due=%v sends=%s", stillDue, devices.callsTo("server", DeviceAssistantSend))
 	}
@@ -254,8 +256,8 @@ func TestDirectionClearFreezesDeliveriesAndFollowups(t *testing.T) {
 	if len(calls) != 1 || !strings.Contains(string(calls[0]), `"session_id":"empty-chat"`) || !strings.Contains(string(calls[0]), `"text":"message while clearing"`) {
 		t.Fatalf("held message did not reach the empty segment exactly once: %s", calls)
 	}
-	s.runDue(ctx, now.Add(2*time.Second))
-	sc.inflight.Wait()
+	s.schedule().RunDue(ctx, now.Add(2*time.Second))
+	sc.Inflight.Wait()
 	calls = devices.callsTo("server", DeviceAssistantSend)
 	if len(calls) != 2 || !strings.Contains(string(calls[1]), `"session_id":"empty-chat"`) || !strings.Contains(string(calls[1]), "Continue the follow-up") {
 		t.Fatalf("follow-up did not reach the new physical segment: %s", calls)
@@ -391,6 +393,7 @@ func TestDirectionClearPreservesConversationRelay(t *testing.T) {
 }
 
 func TestDirectionClearPreservesSupervisionReport(t *testing.T) {
+	testkit.Slow(t, "waits out the relay look gap (about 10 s)")
 	ctx := t.Context()
 	s, d, devices := clearTestFixture(t, proto.StatusIdle, true)
 	superviseTimed(t, s, superviseTimings{gather: 900 * time.Millisecond})
@@ -441,8 +444,7 @@ func TestDirectionClearPreservesSupervisionReport(t *testing.T) {
 	if status, body := clearTestPost(t, s, "lead-chat", ""); status != http.StatusAccepted {
 		t.Fatalf("clear did not wait for preparation: %d %v", status, body)
 	}
-	reply := s.mcpCall(ctx, "server", "worker-session", "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"The direction check finished successfully"}`), false)
-	if reply.IsError || len(reply.Content) == 0 || !strings.Contains(reply.Content[0].Text, "Sent to your supervisor") {
+	if reply := s.mcpCall(ctx, "server", "worker-session", "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"The direction check finished successfully"}`), false); reply.IsError {
 		t.Fatalf("worker report was refused: %+v", reply)
 	}
 	// Drive the ordinary supervision digest while the clear still has no target receipt.

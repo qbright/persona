@@ -29,11 +29,12 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
 import { readerLink } from '../platform/ReaderLink';
-import { relativeActivityDate } from '../core/PhoneDate';
+import { phoneWhenText } from '../core/PhoneDate';
 import { gitMarkBadgeLabel, summarizeUnifiedDiff } from '../core/WorkPresentation';
 import { FileInfoSheet } from './FileInfoSheet';
 import { FileEditSheet } from './FileEditSheet';
 import { RichFileContentView } from './RichFileContentView';
+import { ArchivePreviewView } from './ArchivePreviewView';
 import { PersonaEmptyState } from './PersonaEmptyState';
 import { defaultZipFileName, fileOperationProgressRatio } from '../core/RemoteFileEdit';
 import type {
@@ -1052,8 +1053,7 @@ export struct SessionTools {
   }
   private fileSubtitle(file:WorkspaceEntry):string {
     const language = this.model.language === 'default' ? i18n.getSystemLanguage() : this.model.language;
-    const modified = relativeActivityDate(new Date(file.mtime).getTime(), Date.now(), language,
-      tr('agent_time_just_now'), tr('kb_minutes_ago'), tr('kb_yesterday'));
+    const modified = phoneWhenText(new Date(file.mtime).getTime(), Date.now(), language);
     const link=file.symlink ? tr('symlink')+(file.linkTarget ? ' → '+file.linkTarget : '') : '';
     return [link,file.ignored ? tr('ignored') : '',file.directory ? '' : this.sizeText(file.size),modified].filter((v:string) => !!v).join('  ');
   }
@@ -1828,6 +1828,29 @@ export struct SessionTools {
 
   @Builder fileViewer() {
     Column({ space: Tokens.gap }) {
+      if (this.workspace.isSelectedFileArchive()) {
+        if (this.transferError) {
+          Text(this.transferError)
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact))
+            .fontColor(Colors.danger)
+            .width('100%')
+        }
+        ArchivePreviewView({
+          model: this.model,
+          machineId: this.workspace.currentMachineId(),
+          filePath: this.workspace.selectedFile,
+          fileName: this.workspace.selectedFileName || this.workspace.selectedFile.split('/').pop() || 'archive',
+          cwd: this.workspace.cwd,
+          active: this.fileOpen,
+          isCompact: this.isCompact,
+          downloadingWhole: this.pickerBusy,
+          onDownloadWhole: (): void => { void this.saveDownload(); },
+          onOpenLink: (address: string): void => this.onOpenLink(address)
+        })
+      } else {
       Row({ space: Tokens.gap }) {
         if (this.workspace.canWriteTextFiles() && this.workspace.fileEditEligibility().editable) {
           Button(tr('file_edit')).attributeModifier(ButtonStyles.secondary)
@@ -1939,6 +1962,7 @@ export struct SessionTools {
           },
           onOpenLink: (address: string): void => this.onOpenLink(address)
         })
+      }
       }
     }.padding(Tokens.page).width('100%').height('100%')
   }

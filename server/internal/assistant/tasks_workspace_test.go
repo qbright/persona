@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -33,6 +34,49 @@ func workspacePlan(t *testing.T, s *Service, choice string) *TaskPlan {
 		t.Fatal(err)
 	}
 	return readonlyFeedPlan(t, s, "workspace-chat")
+}
+
+func TestTaskWorkspaceShorthandAndExamples(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		mode  string
+	}{
+		{`"none"`, workspaceNone},
+		{`"scratch"`, workspaceScratch},
+		{`{"none":true}`, workspaceNone},
+		{`{"scratch":true}`, workspaceScratch},
+		{`{"new":{"branch":"task/example"}}`, workspaceNew},
+		{`{"existing":"/path/to/checkout","queue":false}`, workspaceExisting},
+		{`{"backend":{"operation_id":"op-example"}}`, workspaceBackend},
+		{`{"container":{"selected_repo_ids":["repo-example"]}}`, workspaceContainer},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			var ws TaskWorkspace
+			if err := json.Unmarshal([]byte(tc.input), &ws); err != nil || ws.Mode != tc.mode {
+				t.Fatalf("workspace = %+v, err = %v; want %s", ws, err, tc.mode)
+			}
+			if tc.mode == workspaceNone || tc.mode == workspaceScratch {
+				raw, err := json.Marshal(ws)
+				if err != nil || string(raw) != `"`+tc.mode+`"` {
+					t.Fatalf("canonical workspace = %s, err = %v", raw, err)
+				}
+			}
+		})
+	}
+	for _, input := range []string{
+		`{"none":false}`, `{"scratch":null}`, `{"none":"true"}`, `{"none":true,"scratch":true}`,
+		`{"none":true,"existing":"/path/to/checkout"}`, `{"none":true,"queue":false}`,
+		`{"none":false,"none":true}`, `{"scratch":true,"unknown":null}`, `"existing"`, `[]`,
+		`{"new":"main"}`, `{"backend":{}}`, `{"container":{}}`,
+	} {
+		t.Run(input, func(t *testing.T) {
+			var ws TaskWorkspace
+			err := json.Unmarshal([]byte(input), &ws)
+			if err == nil || !strings.Contains(err.Error(), `Examples: "none", "scratch", {"new":`) {
+				t.Fatalf("want an invalid workspace error with examples, got %v", err)
+			}
+		})
+	}
 }
 
 func TestTaskWorkspaceNewUsesEngineOnOlderNodeAndPersistsActualCwd(t *testing.T) {
@@ -113,18 +157,18 @@ func TestTaskWorkspaceOwnershipIsMachineLocalAndOnlyActiveLinks(t *testing.T) {
 	if err := s.linkTodoAgent(ctx, owner.ID, "box", "writer", "", "/code/app", ""); err != nil {
 		t.Fatal(err)
 	}
-	if s.taskWorkspaceOwner(ctx, "another-machine", "/code/app", "", false) != nil ||
-		s.taskWorkspaceOwner(ctx, "box", "/code/other", "", false) != nil ||
-		s.taskWorkspaceOwner(ctx, "box", "/code/app", owner.ID, false) != nil {
+	if s.taskWorkspaceOwner(ctx, "another-machine", "/code/app", "") != nil ||
+		s.taskWorkspaceOwner(ctx, "box", "/code/other", "") != nil ||
+		s.taskWorkspaceOwner(ctx, "box", "/code/app", owner.ID) != nil {
 		t.Fatal("ownership leaked across machine, path, or the same task")
 	}
-	if s.taskWorkspaceOwner(ctx, "box", "/code/app/", "", false) == nil {
+	if s.taskWorkspaceOwner(ctx, "box", "/code/app/", "") == nil {
 		t.Fatal("active canonical path was not occupied")
 	}
 	s.todos.mu.Lock()
 	s.todos.todos[owner.ID].Agents[0].ReleasedAt = &owner.CreatedAt
 	s.todos.mu.Unlock()
-	if s.taskWorkspaceOwner(ctx, "box", "/code/app", "", false) != nil {
+	if s.taskWorkspaceOwner(ctx, "box", "/code/app", "") != nil {
 		t.Fatal("released task still occupies the checkout")
 	}
 }
@@ -901,7 +945,8 @@ func TestTaskWorkspaceExplicitBranchReusesIdleCheckout(t *testing.T) {
 			t.Fatalf("clean branch checkout was not reused: creates=%d starts=%v task=%+v", creates, f.starts, saved.Tasks[0])
 		}
 		task := saved.Tasks[0]
-		if !task.WorkspaceResolved.Reused || task.WorkspaceResolved.Created || task.MachinePolicy != machineFixed {
+		if !task.WorkspaceResolved.Reused || task.WorkspaceResolved.Created || task.MachinePolicy != machineFixed ||
+			task.WorkspaceResolved.Origin != repositorywire.WorkspaceOriginBorrowedLocal || task.WorkspaceResolved.OperationID != "" {
 			t.Fatalf("reused checkout was not saved truthfully and machine-local: %+v", task.WorkspaceResolved)
 		}
 		f.nodes[DeviceWorktreePrepare] = func(string, json.RawMessage) (any, error) {
@@ -996,7 +1041,9 @@ func TestTaskWorkspaceExplicitBranchOlderNodeStillCreates(t *testing.T) {
 	})
 }
 
-func TestTaskCheckoutOwnershipIncludesOnlyDescendants(t *testing.T) {
+// Occupancy is folder overlap (#22426): a claim inside a folder occupies it, and a claim on a folder occupies the
+// folders inside it; a prefix look-alike sibling does neither.
+func TestTaskCheckoutOwnershipOverlapsNestedClaims(t *testing.T) {
 	for _, tc := range []struct {
 		root, dir string
 		owned     bool
@@ -1021,11 +1068,11 @@ func TestTaskCheckoutOwnershipIncludesOnlyDescendants(t *testing.T) {
 				"box\x00" + proto.NodeKey(tc.root): self.ID,
 				"box\x00" + proto.NodeKey(tc.dir):  owner.ID,
 			}
-			if got := s.taskWorkspaceOwner(ctx, "box", tc.root, self.ID, true); (got != nil) != tc.owned {
+			if got := s.taskWorkspaceOwner(ctx, "box", tc.root, self.ID); (got != nil) != tc.owned {
 				t.Fatalf("checkout ownership at %s for %s = %+v; want owned=%v", tc.root, tc.dir, got, tc.owned)
 			}
-			if s.taskWorkspaceOwner(ctx, "box", tc.root, self.ID, false) != nil {
-				t.Fatal("ordinary existing-workspace ownership must retain exact-directory semantics")
+			if got := s.taskWorkspaceOwner(ctx, "box", tc.dir, owner.ID); (got != nil && got.ID == self.ID) != tc.owned {
+				t.Fatalf("ownership of %s from the claim on %s = %+v; want owned=%v", tc.dir, tc.root, got, tc.owned)
 			}
 		})
 	}

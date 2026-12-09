@@ -303,6 +303,11 @@ reads, many hints, a few watched rows): that is what regressed, not any single r
 When adding a defaulted method to a transport interface, look for `object : X by delegate` fakes that override the old method: the
 new default runs on the delegate and bypasses the override.
 
+A projection change also changes what the cursor names (#25102). A failed transition must keep the former list and its cursor.
+An item absent from a smaller projection can still exist, so preserve its draft until a read can establish whether it changed.
+Budget nested JSON per row and the whole response separately. A long list of ordinary rows can exceed the structural limit
+of a single document even when every row fits comfortably.
+
 ## Installed extension details need their own dependency metadata (#1315)
 
 Decoding dependency and pack fields in an installation preview does not retain them in the installed detail's separate
@@ -823,6 +828,9 @@ When the APK download reuses the constrained paired connection, HTTP metadata an
 ## The floating capsule resident, reading and fast (#2124)
 
 - `PhoneToolsRuntime.setForeground(false)` controls phone tools, not the WebSocket; check the real PID, foreground service and socket heartbeats before concluding the app is offline in the background.
+- `register_phone` replaces the device's tool table on the hub: never shrink it because the app left the screen, the resident service stopped or the socket dropped. A tool missing from the table reaches the model as `Unknown folded tool`, which it reads as "switched off or not permitted"; keep it registered and refuse the call ("open Persona, then retry"), as iOS does (#26114).
+- The digital assistant overlay (`VoiceInteractionSession`) stops `MainActivity`, so `ProcessLifecycleOwner` says background while the user talks to Persona in it. Feed overlay visibility separately (`AssistOverlayPresence`, one token per session so an old session's late `onDestroy` cannot clear a new `onShow`); let it run foreground-only tools but not take confirmations in-app, since the overlay does not host the confirmation dialog (#26114).
+- A `distinctUntilChanged()` before a retried send remembers a value whose every attempt failed, and the same value never goes out again. Remember only what the far end accepted (#26114).
 - An attached capsule window is not the visible overlay Android 15 requires to start a foreground service from the background: after the first real draw check `windowVisibility`, attachment, `isShown` and the keyguard before publishing the start eligibility.
 - Reads from the capsule reuse the app's read path, which is foreground-gated in places: prove the reply is stably visible in the viewport, the snapshot verified and the captured version current, and have the callback say whether the receipt was confirmed.
 - The Feishu extension decodes a read's `position` as a string (the web sends it so); a JSON number fails to decode and every read comes back 400 "position is required". Messages at or before Feishu's `read_position` count as read, or loaded windows keep conversations unread after a restart.
@@ -937,6 +945,12 @@ With the Settings card open, a tablet window that went below 600dp and back to a
 
 Keep the round's physical display baseline separate from the emulator's original overrides (#23196). Restore size and
 density independently and read back both overrides during cleanup, including after a failed round.
+## Keep early exits outside nested Compose key groups (#25105)
+
+The Kotlin compiler can emit a call to a synthetic method with the illegal JVM name `<anonymous>` for an early
+`return@key` inside nested Compose content lambdas. Kotlin compilation alone succeeded, but Robolectric could not load
+the class. Check for missing input before entering the keyed block and exercise the actual screen in a Compose test.
+
 ## Compose test: state delegates need imports, and one rule takes one setContent (#6969)
 
 Two failures that only show at `compileDebugUnitTestKotlin` / first composition, both from writing a fresh Robolectric test:

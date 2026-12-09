@@ -155,8 +155,10 @@ type busConn struct {
 	helloed         chan struct{} // closed once a handshake went through
 	once            sync.Once
 	closing         sync.Once
+	tokenRevoked    atomic.Bool // the identity was removed while the socket may still be closing
 
-	lanesAllowed atomic.Bool // the accepted hello offered lanes
+	lanesAllowed   atomic.Bool          // the accepted hello offered lanes
+	fleetListEpoch atomic.Pointer[byte] // a distinct token for each accepted hello, with no reference to the connection
 
 	// mutesSettled: its first word after the handshake was heard, and the mutes went once more (fleet_link.go).
 	mutesSettled atomic.Bool
@@ -546,6 +548,7 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 	}
 	putEntry(&h.bus.current, c.ident.ID, c)
 	c.presence = p
+	c.fleetListEpoch.Store(new(byte))
 	if old != nil && old != c {
 		old.replaced = true
 	}
@@ -645,30 +648,44 @@ func (h *Hub) busRoster() []busPresence {
 	return out
 }
 
-// busManagers are the managers the hub has tokens for, and which of them are connected.
-func (h *Hub) busManagers(ctx context.Context) []busManagerBrief {
+// busManagersList returns the managers the hub has tokens for, and which of them are connected.
+// Store errors are returned rather than substituted with an empty roster.
+func (h *Hub) busManagersList(ctx context.Context) ([]busManagerBrief, error) {
 	out := []busManagerBrief{}
 	s := h.busStore()
 	if s == nil {
-		return out
+		return out, nil
 	}
 	list, err := h.busIdentities(ctx, s)
 	if err != nil {
 		h.logf("bus: identities: %v", err)
+		return nil, err
 	}
 	h.bus.mu.Lock()
 	defer h.bus.mu.Unlock()
 	for _, b := range list {
 		out = append(out, busManagerBrief{ID: b.ID, Name: b.Name, Role: b.Role, Online: h.bus.current[b.ID] != nil})
 	}
-	return out
+	return out, nil
+}
+
+// busManagers are the managers the hub has tokens for, and which of them are connected.
+func (h *Hub) busManagers(ctx context.Context) []busManagerBrief {
+	list, err := h.busManagersList(ctx)
+	if err != nil {
+		return []busManagerBrief{}
+	}
+	return list
 }
 
 // busRosterChanged publishes a numbered roster to every connection except the one receiving its hello.
 func (h *Hub) busRosterChanged(ctx context.Context, except *busConn) {
 	gen := h.bus.rosterGen.Add(1) // before the list: the list of a later change sees every change before it
 	h.forgetIdentities()          // and it is read afresh
-	list := h.busManagers(ctx)
+	list, err := h.busManagersList(ctx)
+	if err != nil {
+		return
+	}
 	h.bus.mu.Lock()
 	var to []*busConn
 	for _, c := range h.bus.current {
@@ -706,8 +723,11 @@ func (c *busConn) rosterSender() {
 		r.sent = r.want
 		list := r.list
 		r.mu.Unlock()
-		_ = c.peer.NotifyContext(ctx, "managers", map[string]any{"managers": list})
+		err := c.peer.NotifyContext(ctx, "managers", map[string]any{"managers": list})
 		r.mu.Lock()
+		if err != nil {
+			break
+		}
 	}
 	r.sending = false
 	r.mu.Unlock()
@@ -952,6 +972,10 @@ func (h *Hub) revokeBusToken(ctx context.Context, id string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if c := h.busConnOf(id); c != nil {
+		c.tokenRevoked.Store(true)
+	}
+	h.todoAnswers.forgetManager(id)
 	h.ownersChanged()      // the roster kept (ownership.go) no longer has it
 	h.extRoster.forget(id) // not in the roster any more, from now on (extensions_proof.go)
 	h.busHangUp(id, bus.CloseRevoked, "its token was revoked")

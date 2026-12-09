@@ -106,6 +106,7 @@ The hub is transport: it passes each manager's view on as the manager wrote it a
   while that manager is online and its hello named the capability. A client takes a manager as absent, and draws the
   surfaces whose scope holds it from its fallback, when the hello lacks the feature, the manager's entry is online
   without the flag, or it never kept a view of that manager; offline and `view: null` are not absence.
+  On the web, navigation badges use already loaded data while the roster or an online capable manager's first view is due.
 - **What a client keeps (D13).** The last view per hub and manager, persisted, through `view: null`, going offline and a
   hub restart; a new epoch replaces it whatever its rev, and a lower rev within an epoch loses. It is dropped when the
   roster no longer lists the manager, at sign-out and on D10's explicit absence. `spec/fixtures/counts/views.json`
@@ -205,8 +206,9 @@ for cards omitted from `keys`, and excluded cards have no `held` entries. A mana
 its line here. `surfaces.json` lists their rules until then. Until the Inbox has a
 core of its own, its count comes into the view as one more input of `Fleet.View`: the number package assistant works
 out today (the Inbox items' `status()` fold), never a record made for it, as the to-dos' did (`todos_needs_you`). Once
-the view's schema carries an id, its row in `surfaces.json` names its `producer`, and the guard fails until it does. The composer's Needs you is not a count id: it stays the `assistant_needs` payload of
-`docs/design/proposals/todos-redesign.md`.
+the view's schema carries an id, its row in `surfaces.json` names its `producer`, and the guard fails until it does. The composer's Needs you is not a count id: it is the conversation's tray
+([protocol.md](protocol.md), "Conversation tray"), which replaced the `assistant_needs` payload of
+`docs/design/proposals/todos-redesign.md` (`docs/design/DECISIONS.md`, 12-08).
 
 ## Changing a count
 

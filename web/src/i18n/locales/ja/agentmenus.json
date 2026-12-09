@@ -29,10 +29,12 @@
   "mark_all_seen_body_other": "未確認のセッション{count}件を確認済みにしますか？スマートフォンやほかのブラウザーでも確認済みになります。",
   "open_space": "スペースページを開く",
   "open_spatial_window": "空間ウィンドウで開く",
+  "open_in_split": "分割ステージで開く",
   "archive": "アーカイブ",
   "close": "閉じる…",
   "archive_busy": "処理中：終わってからアーカイブしてください",
   "close_busy": "処理中：作業中、待機中、ループやサーバーの実行中は閉じられません",
   "archived_agents": "アーカイブ済みセッション",
-  "worktree_source_unavailable": "このリポジトリをワークツリー対応のターミナルワークスペースで開いてください。"
+  "worktree_source_unavailable": "このリポジトリをワークツリー対応のターミナルワークスペースで開いてください。",
+  "developer": "開発者向け"
 }

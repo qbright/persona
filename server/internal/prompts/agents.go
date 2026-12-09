@@ -3,14 +3,18 @@ package prompts
 import (
 	"encoding/json"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 func RenderAgentSessionName() string { return render("agents/session_name", nil) }
 
-// AgentSessionNameInput contains only bounded dialogue, never machine paths or credentials.
+// AgentSessionNameInput contains only bounded dialogue, never machine paths or credentials. Language is a trusted
+// language name derived from the first user message (e.g. "Chinese"); empty lets the prompt match the request itself.
 type AgentSessionNameInput struct {
-	First  string
-	Recent string
+	First    string
+	Recent   string
+	Language string
 }
 
 func RenderAgentSessionNameInput(v AgentSessionNameInput) string {
@@ -280,6 +284,9 @@ type DispatchTask struct {
 	From        string // the calling agent's tab / title, "" when it is not known
 	FromMachine string // the calling agent's computer, by name
 	Prompt      string
+	// Autonomous: the owner chose the autonomous orchestration tier, so the agent finishes the task instead of
+	// stopping to ask before pushes, releases and messages; false keeps the original text.
+	Autonomous bool
 }
 
 func RenderDispatchTask(t DispatchTask) string { return render("agents/dispatch_task", t) }
@@ -317,14 +324,29 @@ type TaskLeader struct {
 // can hand direct workers to task_plan and how their reports reach it.
 func RenderTaskLeader(l TaskLeader) string { return render("agents/task_leader", l) }
 
-// RenderTaskWorker is what follows the prompt of a worker a task leader handed out (agents/task_worker).
-func RenderTaskWorker() string { return render("agents/task_worker", struct{}{}) }
+// RenderTaskWorker is what follows the prompt of a worker a task leader handed out (agents/task_worker). autonomous:
+// the owner chose the autonomous orchestration tier, so the worker reports blockers to its leader instead of stopping
+// to ask the user before pushes, releases and messages; false keeps the original text.
+func RenderTaskWorker(autonomous bool) string {
+	return render("agents/task_worker", struct{ Autonomous bool }{autonomous})
+}
 
 // RenderTaskFiles is the hand-over rule every task's prompt carries (agents/task_files, #10511): a file the user
 // should get is named by its absolute path, never pasted as text. It is always asked for, unlike the closeout form,
 // which depends on a switch. language is the user's language by its own name; empty keeps the original Chinese.
 func RenderTaskFiles(language string) string {
-	return render("agents/task_files", struct{ Language string }{language})
+	return renderTaskFiles(language, false)
+}
+
+func RenderSlimTaskFiles(language string) string {
+	return renderTaskFiles(language, true)
+}
+
+func renderTaskFiles(language string, slim bool) string {
+	return render("agents/task_files", struct {
+		Language string
+		Slim     bool
+	}{language, slim})
 }
 
 func RenderWorkspaceRepositories(rows, language string) string {
@@ -336,6 +358,7 @@ type TaskHandoff struct {
 	Language   string // the caller's reply language; empty keeps the existing default
 	MCP        bool   // the selected launcher has the existing scoped Persona MCP tools
 	Executable string // a verified node executable, encoded as a JSON string, never shell code
+	Readonly   bool   // omit PR delivery guidance for read-only work
 }
 
 // Terminal: the entry rendered is the terminal one (`personad tool` through the verified Executable), not the MCP
@@ -344,10 +367,31 @@ func (h TaskHandoff) Terminal() bool { return !h.MCP && h.Executable != "" }
 
 func RenderTaskHandoff(h TaskHandoff) string { return render("agents/task_handoff", h) }
 
+type SlimTaskHandoff struct {
+	TaskHandoff
+	HasTodo       bool
+	UnderLeader   bool
+	Continues     string
+	Investigation bool
+	PlanFirst     bool
+}
+
+func RenderSlimTaskHandoff(h SlimTaskHandoff) string { return render("agents/task_handoff_slim", h) }
+
 // RenderWorkerSupervise is the supervision message a task leader's agent gets about its workers (agents/worker_supervise,
 // assistant/task_leader.go): what each task of its own needs, from the same entries a conversation's message lists.
 func RenderWorkerSupervise(entries []SuperviseEntry) string {
 	return render("agents/worker_supervise", struct{ Entries []SuperviseEntry }{entries})
+}
+
+// workerSuperviseHeadRe is the first line of agents/worker_supervise, exactly as it renders.
+var workerSuperviseHeadRe = lazyre.New(`^Persona · supervision: [0-9]+ (?:of the worker tasks you handed out with task_plan need you|updates need your attention)\. This message is not from the user\.$`)
+
+// IsWorkerSupervise says whether text is a supervision message a task leader's agent got (RenderWorkerSupervise),
+// read by its first line: the manager types it into the leader's terminal with nothing else that marks it (#24235).
+func IsWorkerSupervise(text string) bool {
+	head, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	return workerSuperviseHeadRe.MatchString(head)
 }
 
 // AgentCloseoutRequired is what an agent is told when its stop is held for a missing closeout (#3612).

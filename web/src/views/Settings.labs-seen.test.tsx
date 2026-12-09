@@ -5,6 +5,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { initI18n, t } from "../i18n";
 import { setToken } from "../lib/api";
 import { readAssistantSnapshot } from "../lib/assistant-snapshot";
+import { TERMINAL_RENDERER_KEY } from "../lib/labs";
 import { LABS_CATALOG } from "../lib/labs-catalog";
 import { loadPages } from "../lib/lazy-page";
 import { MANAGER_HEADER, setRosterDefault } from "../lib/manager-choice";
@@ -109,6 +110,7 @@ const previewSwitch = () => host.querySelector<HTMLButtonElement>('[data-configu
 
 describe("the Labs read receipt", () => {
   it("keeps the primary sidebar free of Labs dots, clears the Settings indicator before the hub replies, and preserves the new card badges until leaving", async () => {
+    localStorage.setItem(TERMINAL_RENDERER_KEY, "0");
     let commit!: (result: Response) => void;
     put = () => new Promise((resolve) => { commit = resolve; });
     await render();
@@ -162,6 +164,7 @@ describe("the Labs read receipt", () => {
 
   it("keeps older-hub receipts in browser storage across reload without making a server write", async () => {
     view = { manager, machine_id: "example", conversations: [] };
+    localStorage.setItem(TERMINAL_RENDERER_KEY, "0");
     await render();
     await expectNoSettingsIndicator();
     await act(async () => labs().click());
@@ -182,6 +185,7 @@ describe("the Labs read receipt", () => {
   });
 
   it("can retry a failed receipt by revisiting Labs", async () => {
+    localStorage.setItem(TERMINAL_RENDERER_KEY, "0");
     put = async () => json({ error: "Unavailable" }, 503);
     await render();
     await expectNoSettingsIndicator();
@@ -195,11 +199,22 @@ describe("the Labs read receipt", () => {
     await vi.waitFor(() => expect(writes()).toHaveLength(2));
     await expectNoSettingsIndicator();
   });
+
+  it("keeps the terminal opt-out available without marking default WebGL as new", async () => {
+    view = { manager, machine_id: "example", conversations: [] };
+    await render();
+    expect(labs().getAttribute("aria-label")).toBeNull();
+    await act(async () => labs().click());
+    await vi.waitFor(() => expect(host.querySelector('[data-configuration="terminal"]')).not.toBeNull());
+    expect(newCards()).toEqual([]);
+    expect(writes()).toHaveLength(0);
+    expect(localStorage.getItem(TERMINAL_RENDERER_KEY)).toBeNull();
+  });
 });
 
-it("saves and reverses the Settings preview for the current assistant from the Labs deep link", async () => {
+it("opts out of default-on Settings v2 and restores it with Reset from the Labs deep link", async () => {
   history.replaceState(null, "", "/settings?tab=labs");
-  view = { ...view, labs_seen: [...LABS_CATALOG] };
+  view = { ...view, settings_v2: true, labs_seen: [...LABS_CATALOG] };
   put = async (init) => {
     expect(new Headers(init.headers).get(MANAGER_HEADER)).toBe(manager);
     const { settings_v2 } = JSON.parse(String(init.body));
@@ -207,16 +222,24 @@ it("saves and reverses the Settings preview for the current assistant from the L
     return json(view);
   };
   await render();
-  await vi.waitFor(() => expect(previewSwitch()?.getAttribute("aria-checked")).toBe("false"));
-
-  await act(async () => previewSwitch()!.click());
-  await act(async () => vi.dynamicImportSettled());
+  await act(() => vi.dynamicImportSettled());
   await vi.waitFor(() => expect(previewSwitch()?.getAttribute("aria-checked")).toBe("true"));
-  expect(getState().assistant?.settings_v2).toBe(true);
-  expect(location.search).toBe("?tab=labs");
+  const v2Labs = () => host.querySelector('[data-settings-v2-page="labs"]');
+  const resetPreview = () => [...host.querySelectorAll<HTMLButtonElement>('[data-configuration-field="settings_v2"] button')]
+    .find((button) => button.textContent === t("settings-configuration.reset"));
+  expect(v2Labs()).not.toBeNull();
+  expect(resetPreview()).toBeUndefined();
 
   await act(async () => previewSwitch()!.click());
   await vi.waitFor(() => expect(previewSwitch()?.getAttribute("aria-checked")).toBe("false"));
   expect(getState().assistant?.settings_v2).toBe(false);
-  expect(writes().map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ settings_v2: true }, { settings_v2: false }]);
+  expect(v2Labs()).toBeNull();
+  expect(location.search).toBe("?tab=labs");
+
+  await act(async () => resetPreview()!.click());
+  await vi.waitFor(() => expect(previewSwitch()?.getAttribute("aria-checked")).toBe("true"));
+  expect(getState().assistant?.settings_v2).toBe(true);
+  expect(v2Labs()).not.toBeNull();
+  expect(location.search).toBe("?tab=labs");
+  expect(writes().map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ settings_v2: false }, { settings_v2: true }]);
 });

@@ -364,8 +364,8 @@ func TestWorkerReportGoesToLeaderOnly(t *testing.T) {
 		t.Errorf("the leader's message does not say it is blocked:\n%s", m)
 	}
 	// A question that says it can wait is no briefing item either: it goes to the leader as any report does.
-	res = s.agentTool(ctx, "box", worker, "report_to_supervisor", json.RawMessage(`{"kind":"question","text":"用哪个分支？","urgent":false}`))
-	if res.IsError || strings.Contains(res.Content[0].Text, "Queued") {
+	if res := s.agentTool(ctx, "box", worker, "report_to_supervisor", json.RawMessage(`{"kind":"question","text":"用哪个分支？","urgent":false}`)); res.IsError ||
+		len(s.laterOpen(ctx, time.Now())) != 0 {
 		t.Fatalf("the worker's urgent:false question: %+v", res)
 	}
 	gotMessage(t, f, "用哪个分支？")
@@ -410,8 +410,7 @@ func TestWorkerReportAfterLeaderClosedIsRehomedNotLost(t *testing.T) {
 	if ok, err := s.autoDoneTodo(ctx, todo.ID, "done", time.Now().Add(-time.Minute)); err != nil || !ok {
 		t.Fatalf("closing the leader's task: %v %v", ok, err)
 	}
-	res := s.agentTool(ctx, "box", worker, "report_to_supervisor", json.RawMessage(`{"kind":"blocked","text":"leader 走了之后的汇报"}`))
-	if res.IsError || strings.Contains(res.Content[0].Text, "Nobody receives") {
+	if res := s.agentTool(ctx, "box", worker, "report_to_supervisor", json.RawMessage(`{"kind":"blocked","text":"leader 走了之后的汇报"}`)); res.IsError {
 		t.Fatalf("a worker of a closed leader task: %+v", res)
 	}
 	cur := todoNow(s, w.ID)
@@ -478,13 +477,12 @@ func TestWorkerWithNobodyAboveIsCancelled(t *testing.T) {
 func TestFailedWorkerStartIsTheLeadersToHear(t *testing.T) {
 	// An unanswered start now reconciles with the machine before it fails (#6540); keep that window short here, this
 	// test is about who hears the failure, not how long reconciliation is allowed to take. The fake fails the start at
-	// once, so the start keeps its budget (#14158).
+	// once, so the start keeps its budget (#14158); the session never shows up, so two of the polls do.
 	shortTaskStartAdopt(t)
+	shorten(t, &taskStartAdoptWait, 2*taskStartAdoptPoll)
 	s, f := newQuietService(t)
 	startTaskLeader(t, s, f)
-	f.mu.Lock()
-	f.failStart = context.DeadlineExceeded
-	f.mu.Unlock()
+	f.setFailStart(context.DeadlineExceeded)
 	res := s.mcpCall(context.Background(), "box", "s1", "task_plan", workerArgs(nil), false)
 	if res.IsError {
 		t.Fatalf("%+v", res)
@@ -644,7 +642,7 @@ func TestTaskLeaderMessages(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"handed to you by the leader", "report_to_supervisor", "cannot hand it on", "stop and ask the user"} {
-		if !strings.Contains(prompts.RenderTaskWorker(), want) {
+		if !strings.Contains(prompts.RenderTaskWorker(false), want) {
 			t.Errorf("the worker's brief lacks %q", want)
 		}
 	}

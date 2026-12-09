@@ -153,7 +153,7 @@ func TestOwnerWaitWriteFailureLeavesTurnRecoverable(t *testing.T) {
 	}
 	last := proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusDone, State: proto.StateUnread,
 		LastText: "Spec 已完成，下一步由你发起实现。", UpdatedAt: time.Now()}
-	s.turnAgain(context.Background(), todoNow(s, todo.ID), turn, last, last.LastText, work, true)
+	s.turnAgain(context.Background(), todoNow(s, todo.ID), turn, last, last.LastText, last.UpdatedAt, work, true)
 	ownerWaitHeldBySupervisor(t, s, f, todo.ID)
 }
 
@@ -205,7 +205,7 @@ func TestOwnerWaitSurvivesAnUnconfiguredJudge(t *testing.T) {
 	}
 	s.superviseTodo(ctx, todo.ID, "conv1", nil, 0)
 	todo = todoNow(s, todo.ID)
-	check, judgeErr := judgeTaskDoneWith(ctx, s.purposeModel("inbox.judge"), taskDoneInput{
+	check, judgeErr := judgeTaskDoneWith(ctx, s.models().PurposeModel("inbox.judge"), taskDoneInput{
 		Replies: []taskDoneReply{{TaskDoneReply: prompts.TaskDoneReply{Text: "Spec 已完成，下一步由你发起实现。"}}},
 	})
 	if !ai.IsNotConfigured(judgeErr) || check.Verdict != verdictNeedsUser {

@@ -38,8 +38,7 @@ func TestSupervisedAgentFinishIsNotPushed(t *testing.T) {
 			}
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := newSupervisedEnv(t, tc.background)
+		runSupervisedBubble(t, tc.name, tc.background, func(t *testing.T, e *supervisedEnv) {
 			tc.supervise(e)
 			if e.s.quietSession("mac", supAgent) {
 				t.Fatal("the Agent is quiet: the test would not show supervision keeps the push")
@@ -72,8 +71,7 @@ func TestUnsupervisedAgentFinishStillPushed(t *testing.T) {
 		{"no to-do", func(*supervisedEnv) {}},
 		{"the user's own to-do", func(e *supervisedEnv) { e.task("", "") }},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := newSupervisedEnv(t, true)
+		runSupervisedBubble(t, tc.name, true, func(t *testing.T, e *supervisedEnv) {
 			tc.setup(e)
 			driveAgentDone(e.fleetTest, supAgentSession())
 			waitFor(t, "the finished card", func() bool { return len(e.agentDoneCards()) == 1 })
@@ -92,8 +90,7 @@ func TestUnsupervisedAgentFinishStillPushed(t *testing.T) {
 func TestSupervisedTaskClosedWhileThePushWaits(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	for _, accepted := range []bool{true, false} {
-		t.Run(fmt.Sprintf("accepted=%v", accepted), func(t *testing.T) {
-			e := newSupervisedEnv(t, true)
+		runSupervisedBubble(t, fmt.Sprintf("accepted=%v", accepted), true, func(t *testing.T, e *supervisedEnv) {
 			e.holdDone() // the turn's push waits; the task is closed meanwhile, then the wait ends (finishNow)
 			todo := e.task("conv1", "conv1")
 			driveAgentDone(e.fleetTest, supAgentSession())
@@ -124,7 +121,7 @@ func TestSupervisedTaskClosedWhileThePushWaits(t *testing.T) {
 }
 
 // notify_user's Lark copy is not a finished turn's: the supervisor's notice reaches the phone and Lark as before while
-// its task's Agent finishes unpushed, and the copy that lands is logged as a push of that conversation.
+// its task's Agent finishes unpushed.
 func TestSupervisorNotifyUserStillCopiedToLark(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	e := newSupervisedEnv(t, true)
@@ -149,9 +146,6 @@ func TestSupervisorNotifyUserStillCopiedToLark(t *testing.T) {
 	if got := e.pushesOf(assistantwire.NotifyPush, 1, time.Second); len(got) != 1 || got[0].Title != "登录修好了" {
 		t.Fatalf("phone push: %+v", got)
 	}
-	waitFor(t, "the line saying it was sent", func() bool {
-		return len(e.logged("bots: card sent: kind=push machine=server session=conv1 message=om_done")) == 1
-	})
 	if got := e.agentDoneCards(); len(got) != 0 {
 		t.Fatalf("posted %d finished cards, want none: %+v", len(got), got)
 	}

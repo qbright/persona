@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -160,9 +161,9 @@ func TestPaseoNativeCodexIgnoresShellSignInHealth(t *testing.T) {
 	}}
 	// A real start would have moved to this healthy-looking destination before the fix.
 	f.zshrc["server"] = []proto.Launcher{{Name: "codex", Agent: "codex", Source: "zshrc"}}
-	s.recordHealth(ctx, "server", "codex", healthResult{agent: "codex", ok: true, source: healthSourceCheck})
-	s.recordHealth(ctx, "sbox", "codex", healthResult{
-		agent: "codex", notLoggedIn: true, err: "not logged in", source: healthSourceCheck,
+	s.models().RecordHealth(ctx, "server", "codex", models.HealthResult{Agent: "codex", Ok: true, Source: models.HealthSourceCheck})
+	s.models().RecordHealth(ctx, "sbox", "codex", models.HealthResult{
+		Agent: "codex", NotLoggedIn: true, Err: "not logged in", Source: models.HealthSourceCheck,
 	})
 
 	params, err := s.AgentStartParams(ctx, AgentStartParams{MachineID: "sbox", Lang: "en", Params: map[string]any{
@@ -180,7 +181,7 @@ func TestPaseoNativeCodexIgnoresShellSignInHealth(t *testing.T) {
 		}
 	}
 	taskParams := map[string]any{"cwd": "/home/me/code"}
-	if _, err := s.fitTaskLauncher(ctx, &PlanTask{Host: proto.EnginePaseo}, machine, startPick{launcher: "codex"}, taskParams); err != nil || taskParams["launcher"] != "codex" {
+	if _, err := s.fitTaskLauncher(ctx, &PlanTask{Host: proto.EnginePaseo}, machine, models.StartPick{Launcher: "codex"}, taskParams); err != nil || taskParams["launcher"] != "codex" {
 		t.Fatalf("Paseo Codex task start = %+v, %v", taskParams, err)
 	}
 
@@ -236,8 +237,8 @@ func TestNativeRuntimeHostCodexIsExact(t *testing.T) {
 		{name: "terminal host", resolved: assistantwire.ResolvedLaunchWire{Runtime: "codex", Channel: proto.NativeChannel("codex"), Host: proto.EngineOrca, LegacyLauncher: "codex"}, launcher: "codex", agent: "codex"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := nativeRuntimeHostCodex(tc.resolved, tc.launcher, tc.agent); got != tc.want {
-				t.Fatalf("nativeRuntimeHostCodex() = %v, want %v", got, tc.want)
+			if got := models.NativeRuntimeHostCodex(tc.resolved, tc.launcher, tc.agent); got != tc.want {
+				t.Fatalf("NativeRuntimeHostCodex() = %v, want %v", got, tc.want)
 			}
 		})
 	}

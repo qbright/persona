@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -347,6 +348,10 @@ func (s *Service) a2aObserveAnswer(ctx context.Context, st a2aStore, t *a2aTask)
 func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int, to, from a2aRef) (bool, error) {
 	e := &t.Events[i]
 	id := a2aDeliveryID(t.ID, e.Seq)
+	// Seq gate (C): defer a queued event while an earlier same-task event is queued/sending, keeping receipts ordered.
+	if e.Delivery == a2aQueued && a2aEarlierDeliveryPending(t, i) {
+		return false, nil
+	}
 	if e.Delivery != a2aQueued {
 		if items, err := s.a2aItems(ctx, to); err == nil && a2aTurn(items, id).echo {
 			return true, s.a2aReceipt(ctx, st, t.ID, e.Seq, a2aDelivered)
@@ -423,8 +428,10 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 		proceed, waitReason := s.a2aWakes.begin(to, senderKey, now)
 		if !proceed {
 			s.a2aHoldInTurn(ctx, t, i, to, from, sess) // it goes with the wake in flight's next one, or a tool call (M3)
-			if _, err := s.a2aSetWaitingReason(ctx, st, t, i, waitReason); err != nil {
-				return false, err
+			if waitReason != "" {
+				if _, err := s.a2aSetWaitingReason(ctx, st, t, i, waitReason); err != nil {
+					return false, err
+				}
 			}
 			return s.a2aExpireDelivery(ctx, st, t, i)
 		}
@@ -432,28 +439,34 @@ func (s *Service) a2aDeliver(ctx context.Context, st a2aStore, t *a2aTask, i int
 			"session_id": to.Session, "text": text, "client_msg_id": id, "message_source": a2aMessageSource(from),
 			"a2a_wake_on_send": true,
 		}
-		s.putConversationCategories(ctx, to.Session, params)
+		s.putConversationCategories(ctx, to.Machine, to.Session, params)
 		if err := s.a2aAssistantWakeModel(ctx, to.Machine, to.Session, params); err != nil {
-			s.a2aWakes.finish(to, senderKey, now, true)
-			if _, setErr := s.a2aSetWaitingReason(ctx, st, t, i, "The receiving assistant conversation's model configuration could not be loaded for wake; waiting for it to become live and idle."); setErr != nil {
+			s.a2aWakes.finish(to, senderKey, now, true, a2aWakeModelWaitingReason)
+			if _, setErr := s.a2aSetWaitingReason(ctx, st, t, i, a2aWakeModelWaitingReason); setErr != nil {
 				return false, setErr
 			}
 			return s.a2aExpireDelivery(ctx, st, t, i)
 		}
 		e.Delivery, e.Attempted, e.DeliveryReason = a2aSending, time.Now().UTC(), ""
 		if err := s.a2aSave(ctx, st, t); err != nil {
-			s.a2aWakes.finish(to, senderKey, now, true)
+			s.a2aWakes.abort(to, senderKey, now)
 			return false, err
 		}
-		if more := s.inTurnBlock(ctx, to.Session); more != "" {
+		more, wakeClaim := s.takeInTurnForWake(ctx, st, to.Session)
+		if more != "" {
 			params["text"] = text + "\n\n" + more // M3: what else is kept for it goes in this one wake
 		}
 		taskID, seq, wakeAt := t.ID, e.Seq, now
 		go func() {
 			wakeCtx, cancel := context.WithTimeout(s.runCtx(), agentStartTimeout)
 			defer cancel()
-			noDelivery, sendErr := s.a2aSendNodeWithOutcome(wakeCtx, st, taskID, seq, to, "session.a2a.send", params, true)
-			s.a2aWakes.finish(to, senderKey, wakeAt, noDelivery)
+			receipt, reason, noDelivery, sendErr := s.a2aSendNodeWithOutcome(wakeCtx, st, taskID, seq, to, "session.a2a.send", params, true)
+			if !wakeClaim.empty() {
+				keep, keepCancel := context.WithTimeout(context.WithoutCancel(wakeCtx), 3*time.Second)
+				s.finishWakeInTurn(keep, st, wakeClaim, receipt, reason, noDelivery)
+				keepCancel()
+			}
+			s.a2aWakes.finish(to, senderKey, wakeAt, noDelivery, reason)
 			if sendErr != nil {
 				s.logf("A2A wake assistant %s: %v", taskID, sendErr)
 			}
@@ -507,17 +520,17 @@ func a2aResumeAllowed(sess proto.Session, allowSubagent bool) bool {
 }
 
 func (s *Service) a2aSendNode(ctx context.Context, st a2aStore, taskID string, seq int, to a2aRef, method string, params map[string]any) error {
-	_, err := s.a2aSendNodeWithOutcome(ctx, st, taskID, seq, to, method, params, false)
+	_, _, _, err := s.a2aSendNodeWithOutcome(ctx, st, taskID, seq, to, method, params, false)
 	return err
 }
 
-func (s *Service) a2aSendNodeWithOutcome(ctx context.Context, st a2aStore, taskID string, seq int, to a2aRef, method string, params map[string]any, assistantWake bool) (noDelivery bool, err error) {
+func (s *Service) a2aSendNodeWithOutcome(ctx context.Context, st a2aStore, taskID string, seq int, to a2aRef, method string, params map[string]any, assistantWake bool) (receipt, reason string, noDelivery bool, err error) {
 	var out struct {
 		Queued  bool
 		Session proto.Session
 	}
 	callErr := s.call(ctx, to.Machine, method, params, &out)
-	receipt, reason := a2aDelivered, ""
+	receipt, reason = a2aDelivered, ""
 	switch {
 	case callErr != nil && a2aNoDelivery(callErr):
 		noDelivery = true
@@ -544,7 +557,7 @@ func (s *Service) a2aSendNodeWithOutcome(ctx context.Context, st a2aStore, taskI
 	}
 	keep, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	return noDelivery, s.a2aReceipt(keep, st, taskID, seq, receipt, reason)
+	return receipt, reason, noDelivery, s.a2aReceipt(keep, st, taskID, seq, receipt, reason)
 }
 
 func a2aMessageSource(from a2aRef) *proto.MessageSource {
@@ -602,7 +615,7 @@ func (s *Service) a2aSessionExecutable(ctx context.Context, machine string, sess
 // starts with its MCP tools) (#13893).
 func (s *Service) a2aLaunchExecutable(ctx context.Context, dev Device, params map[string]any) string {
 	asked, _ := params["host"].(string)
-	if agentStartHost(dev, asked) != "" {
+	if models.AgentStartHost(dev, asked) != "" {
 		return ""
 	}
 	launcher, _ := params["launcher"].(string)
@@ -610,14 +623,14 @@ func (s *Service) a2aLaunchExecutable(ctx context.Context, dev Device, params ma
 	if launcher == "" || launcher == "claude" || proto.IsExternalLauncher(launcher) {
 		return ""
 	}
-	if m, ok := s.managedNamed(ctx, launcher); ok {
+	if m, ok := s.models().ManagedNamed(ctx, launcher); ok {
 		if m.AgentType() == "claude" || m.AgentType() == "agy" {
 			return ""
 		}
 		return s.nodeExecutable(ctx, dev.ID)
 	}
 	if fit, ok := s.a2aLaunchAgent(ctx, dev.ID, launcher); ok {
-		if !isTerminalLauncherSource(fit.source, fit.agent) || fit.agent == "claude" {
+		if !models.IsTerminalLauncherSource(fit.Source, fit.Agent) || fit.Agent == "claude" {
 			return ""
 		}
 		return s.nodeExecutable(ctx, dev.ID)
@@ -628,39 +641,39 @@ func (s *Service) a2aLaunchExecutable(ctx context.Context, dev Device, params ma
 	return s.nodeExecutable(ctx, dev.ID)
 }
 
-func (s *Service) a2aLaunchAgent(ctx context.Context, machine, launcher string) (startAgent, bool) {
-	normalize := func(fit startAgent) startAgent {
-		if fit.snapshot == "" && fit.agent == "claude" && (proto.IsWorkAgentType(launcher) || proto.IsNoModeAgentType(launcher)) {
-			fit.agent = launcher
+func (s *Service) a2aLaunchAgent(ctx context.Context, machine, launcher string) (models.StartAgent, bool) {
+	normalize := func(fit models.StartAgent) models.StartAgent {
+		if fit.Snapshot == "" && fit.Agent == "claude" && (proto.IsWorkAgentType(launcher) || proto.IsNoModeAgentType(launcher)) {
+			fit.Agent = launcher
 		}
 		return fit
 	}
-	lctx, cancel := context.WithTimeout(withUnhidden(ctx, launcher), min(agentStartListTimeout, time.Second))
+	lctx, cancel := context.WithTimeout(models.WithUnhidden(ctx, launcher), min(agentStartListTimeout, time.Second))
 	defer cancel()
-	if list, known := s.launchersHere(lctx, machine); known {
+	if list, known := s.models().LaunchersHere(lctx, machine); known {
 		discovered := make([]ConfiguredLauncher, 0, len(list))
 		for _, l := range list {
 			discovered = append(discovered, ConfiguredLauncher{Launcher: l})
 		}
 		overrides := s.hello(ctx).Models.Launchers[machine]
-		if fit := configuredStartAgentLookup(discovered, overrides)(launcher); fit != (startAgent{}) {
+		if fit := models.ConfiguredStartAgentLookup(discovered, overrides)(launcher); fit != (models.StartAgent{}) {
 			return normalize(fit), true
 		}
 	}
-	if fit := s.lastSeenAgent(ctx, machine, launcher); fit != (startAgent{}) {
+	if fit := s.models().LastSeenAgent(ctx, machine, launcher); fit != (models.StartAgent{}) {
 		return normalize(fit), true
 	}
-	if l, ok := s.configuredLauncher(ctx, machine, launcher); ok && l.Source != proto.ExternalLauncherSource {
-		fit := launcherStartAgent(l)
-		if fit.agent == "" {
-			fit.agent = cmp.Or(l.Agent, "claude")
+	if l, ok := s.models().ConfiguredLauncher(ctx, machine, launcher); ok && l.Source != proto.ExternalLauncherSource {
+		fit := models.LauncherStartAgent(l)
+		if fit.Agent == "" {
+			fit.Agent = cmp.Or(l.Agent, "claude")
 			if l.Agent == "" && (launcher == "codex" || proto.IsWorkAgentType(launcher) || proto.IsNoModeAgentType(launcher)) {
-				fit.agent = launcher
+				fit.Agent = launcher
 			}
 		}
 		return fit, true
 	}
-	return startAgent{}, false
+	return models.StartAgent{}, false
 }
 
 func a2aKnownRuntimeLauncher(name string) bool {
@@ -722,7 +735,7 @@ func (s *Service) a2aLaunch(ctx context.Context, st a2aStore, t *a2aTask) error 
 		if launchCopy.Resolved != nil {
 			resolved = *launchCopy.Resolved
 		} else {
-			resolved, _, err = s.resolveLaunch(ctx, launchResolveReq{
+			resolved, _, err = s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
 				Draft: assistantwire.LaunchDraftInput{
 					Machine: mid, Workdir: launchCopy.CWD, Branch: launchCopy.Branch, Preset: launchCopy.Tier,
 					Runtime: launchCopy.Runtime, Channel: launchCopy.Channel, Launcher: launchCopy.Launcher, Model: launchCopy.Model,
@@ -736,7 +749,7 @@ func (s *Service) a2aLaunch(ctx context.Context, st a2aStore, t *a2aTask) error 
 		var started proto.Session
 		definite := err != nil
 		if err == nil {
-			s.applyResolvedToParams(ctx, resolved, request)
+			s.models().ApplyResolvedToParams(ctx, resolved, request)
 			request["prompt"] = a2aPrompt(&taskSnap, &first, from, lang, s.a2aLaunchExecutable(ctx, dev, request))
 			started, err = s.startResolved(context.WithValue(ctx, placementTaskKey{}, taskID), resolved, request, launchCustodyMeta{
 				ParentMachine: from.Machine,

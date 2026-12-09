@@ -9,24 +9,24 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -336,7 +336,7 @@ func (d *fleetDevs) UsageGatewayAccounts() proto.GatewayAccounts {
 }
 
 func (d *fleetDevs) UsageGatewaySourceForURL(baseURL string) (string, bool) {
-	want := normalGatewayEndpoint(baseURL)
+	want := models.NormalGatewayEndpoint(baseURL)
 	if want == "" {
 		return "", false
 	}
@@ -344,7 +344,7 @@ func (d *fleetDevs) UsageGatewaySourceForURL(baseURL string) (string, bool) {
 	defer d.mu.Unlock()
 	matched := ""
 	for src, raw := range d.gatewayURLs {
-		if normalGatewayEndpoint(raw) != want {
+		if models.NormalGatewayEndpoint(raw) != want {
 			continue
 		}
 		if matched != "" && matched != src {
@@ -855,6 +855,12 @@ type fleetTest struct {
 	cancel context.CancelFunc
 }
 
+func (s *Service) fleetTakeSnapshot(snap Snapshot) {
+	if finish := s.fleetKeepSnapshot(snap); finish != nil {
+		finish()
+	}
+}
+
 // newFleetTest is a manager carrying the machine "mac" (named "Mac") with a store, on a fake hub.
 func newFleetTest(t *testing.T, modulesOff ...string) *fleetTest {
 	t.Helper()
@@ -886,6 +892,12 @@ func (ft *fleetTest) event(machine, name string, params any) bool {
 func (ft *fleetTest) sessions(machine string, list ...proto.Session) {
 	ft.d.setSessions(machine, append([]proto.Session(nil), list...))
 	ft.event(machine, "sessions.changed", map[string]any{"sessions": list})
+}
+
+// listed lists machine's sessions on its node (sessions), then in the fake hub's copy, as the fixtures set both.
+func (ft *fleetTest) listed(machine string, list ...proto.Session) {
+	ft.sessions(machine, list...)
+	ft.f.setSessions(machine, list...)
 }
 
 // waitPending waits for n pending interactions.
@@ -947,6 +959,38 @@ func (ft *fleetTest) pushesOf(kind string, n int, wait time.Duration) []Notifica
 		}
 		time.Sleep(10 * time.Millisecond) // sleep-ok: poll interval of a deadline loop; moved unchanged from fleet_harness_test.go (#22546)
 	}
+}
+
+// endFleetQueue ends s's fleet queue (inOrder) when a synctest bubble's test ends, once the rest has settled: it lives
+// as long as the Service, and a bubble's goroutines must all end with its test.
+func endFleetQueue(t *testing.T, s *Service) {
+	t.Cleanup(func() {
+		synctest.Wait()
+		q := &s.fleet.q
+		q.once.Do(func() { q.ch = make(chan func()) }) // never started: none may start now
+		close(q.ch)
+	})
+}
+
+// fleetBubble runs fn on a newFleetTestNoStore in a synctest bubble, where the finished push's delay and the windows
+// pushesOf waits pass on the bubble's clock: a window that is to see no push ends only once nothing in the bubble can
+// run before its end, so a push decided or sent late still lands in it.
+func fleetBubble(t *testing.T, fn func(t *testing.T, ft *fleetTest)) {
+	synctest.Test(t, func(t *testing.T) {
+		ft := newFleetTestNoStore(t)
+		endFleetQueue(t, ft.s)
+		fn(t, ft)
+	})
+}
+
+// runFleetBubble is fleetBubble as t's subtest name.
+func runFleetBubble(t *testing.T, name string, fn func(t *testing.T, ft *fleetTest)) {
+	t.Run(name, func(t *testing.T) { fleetBubble(t, fn) })
+}
+
+// runBubble runs fn as t's subtest name in a synctest bubble of its own.
+func runBubble(t *testing.T, name string, fn func(t *testing.T)) {
+	t.Run(name, func(t *testing.T) { synctest.Test(t, fn) })
 }
 
 // ids are the pending interactions' ids, sorted.
@@ -1214,7 +1258,7 @@ func memA2AFixture(t *testing.T) (*Service, *a2aTestHub, *memA2AStore, a2aCaller
 	f.sessions[peer.Machine] = []proto.Session{{SessionID: peer.Session, Status: proto.StatusIdle, Agent: "pi",
 		SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}}}
 	s := New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.discoveredAllowAll = true
+	s.models().AllowAllDiscovered(true)
 	return s, h, st, a2aSessionCaller(from), peer
 }
 
@@ -1372,8 +1416,9 @@ func resumingNode(f *fakeHub) {
 	})
 }
 
-// startCalls are the session.start params the nodes were asked for.
-func startCalls(f *fakeHub) []map[string]any {
+// startCalls are the session.start params the nodes were asked for. A resume's or a task's own route id and source
+// (#26538) are left out unless routes is set.
+func startCalls(f *fakeHub, routes ...bool) []map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []map[string]any
@@ -1383,6 +1428,12 @@ func startCalls(f *fakeHub) []map[string]any {
 		}
 		var p map[string]any
 		_ = json.Unmarshal(c.Params, &p)
+		if id, _ := p["client_msg_id"].(string); len(routes) == 0 && (strings.HasPrefix(id, "agent-resume:") || strings.HasPrefix(id, "task-start:")) {
+			delete(p, "client_msg_id")
+		}
+		if src, ok := p["message_source"].(map[string]any); len(routes) == 0 && (p["message_source"] == nil || ok && src["title"] == nil) {
+			delete(p, "message_source")
+		}
 		out = append(out, p)
 	}
 	return out
@@ -1573,7 +1624,7 @@ func onBoxTask(t *testing.T, s *Service, sid, origin string, closed bool, doneWh
 
 // speedTier11141 adds speed through JSON, as the settings and MCP callers do. Keeping the construction on the wire
 // shape lets the acceptance test compile on a hub whose ModelTier does not have the field yet.
-func speedTier11141(t *testing.T, tier ModelTier, speed string) ModelTier {
+func speedTier11141(t *testing.T, tier models.ModelTier, speed string) models.ModelTier {
 	t.Helper()
 	raw, err := json.Marshal(tier)
 	if err != nil {
@@ -2456,7 +2507,7 @@ func (f *fakeHub) sentToAgents() []string {
 	defer f.mu.Unlock()
 	var out []string
 	for _, p := range f.agentSent {
-		out = append(out, p["session_id"].(string)+": "+p["text"].(string))
+		out = append(out, p["session_id"].(string)+": "+agentWords(p))
 	}
 	return out
 }
@@ -2578,11 +2629,11 @@ func failAgain(t *testing.T, s *Service, f *fakeHub, i int, errText string) {
 }
 
 func setGatewayHealth(s *Service, machine, launcher string) {
-	s.health.mu.Lock()
-	defer s.health.mu.Unlock()
-	s.healthLoadLocked(context.Background())
-	s.health.recs[healthKey(machine, launcher)] = &LauncherHealth{Machine: machine, Launcher: launcher,
-		State: healthFailing, Kind: errKindTimeout, CheckedAt: time.Now()}
+	s.models().HealthState().Mu.Lock()
+	defer s.models().HealthState().Mu.Unlock()
+	s.models().HealthLoadLocked(context.Background())
+	s.models().HealthState().Recs[models.HealthKey(machine, launcher)] = &models.LauncherHealth{Machine: machine, Launcher: launcher,
+		State: models.HealthFailing, Kind: models.ErrKindTimeout, CheckedAt: time.Now()}
 }
 
 const limitText = "You've hit your session limit · resets 4:20pm (UTC)"
@@ -2748,7 +2799,7 @@ const (
 )
 
 // cardNode is a node that shows a screen (session.screen) and takes Codex answers (codex.answer). Like a current
-// node it says the revision of the dialog on the screen it gives (dialog_rev), unless dialogRev says otherwise: ""
+// node it says the revision of the dialog on a card's read ("dialog": dialog_rev), unless dialogRev says otherwise: ""
 // is a node from before #5538 that says none, anything else the revision a node of another build parses.
 type cardNode struct {
 	mu        sync.Mutex
@@ -2756,7 +2807,9 @@ type cardNode struct {
 	err       error
 	screen    string
 	dialogRev *string
-	keysErr   error // what session.keys answers
+	owned     bool           // the node says the captured Codex approval belongs to its app-server
+	keysErr   error          // what session.keys answers
+	held      map[string]any // what session.screen says of a message the session holds (#25941)
 }
 
 func (c *cardNode) setScreen(s string) {
@@ -2785,12 +2838,12 @@ func newCardFleet(t *testing.T, store bool) (*fleetTest, *cardNode) {
 			if c.screen == "node-error" {
 				return nil, errNode
 			}
-			res := map[string]any{"text": c.screen}
+			res := map[string]any{"text": c.screen, "codex_approval_owned": c.owned, "held": c.held}
 			if c.dialogRev != nil {
 				if *c.dialogRev != "" {
 					res["dialog_rev"] = *c.dialogRev
 				}
-			} else if d := screen.ParseDialog(c.screen); d != nil && p["lines"] == float64(screen.DialogLines) {
+			} else if d := screen.ParseDialog(c.screen); d != nil && p["lines"] == float64(screen.DialogLines) && p["dialog"] == true {
 				res["dialog_rev"] = d.Rev
 			}
 			return res, nil
@@ -3094,6 +3147,16 @@ func (d *aliasDevs) Summary(id string) (devices.Summary, bool) {
 	return summaryIn(d.List(), d.Canonical(id))
 }
 
+// runSupervisedBubble is runFleetBubble on newSupervisedEnv(t, background). finishNow's wait for a push or card the
+// decision started passes on the bubble's clock, and ends only once every such push and card has landed.
+func runSupervisedBubble(t *testing.T, name string, background bool, fn func(t *testing.T, e *supervisedEnv)) {
+	runBubble(t, name, func(t *testing.T) {
+		e := newSupervisedEnv(t, background)
+		endFleetQueue(t, e.s)
+		fn(t, e)
+	})
+}
+
 // finishOnce drives one finished turn of sess (supAgent on mac) and decides it at once.
 func (e *supervisedEnv) finishOnce(sess proto.Session) {
 	e.t.Helper()
@@ -3164,12 +3227,10 @@ func newSupervisedEnvWith(t *testing.T, background bool, agentDirs *memAgentDirs
 		f.known[id] = true
 		convs = append(convs, proto.Session{SessionID: id, MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle})
 	}
-	e.sessions("server", convs...)
-	f.setSessions("server", convs...)
+	e.listed("server", convs...)
 	idle := supAgentSession()
 	idle.MachineID, idle.Status = "mac", proto.StatusIdle
-	e.sessions("mac", idle)
-	f.setSessions("mac", idle)
+	e.listed("mac", idle)
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MachineID, v.Leaders = "conv1", "server", []string{"lead1"}
 		off := false
@@ -3283,9 +3344,12 @@ next:
 }
 
 // fastDone shortens the finished push's delay for a test.
-func fastDone(ft *fleetTest) {
+func fastDone(ft *fleetTest) { doneDelay(ft, 50) }
+
+// doneDelay sets the finished push's delay to ms, with a minute for a long turn.
+func doneDelay(ft *fleetTest, ms int64) {
 	ft.f.mu.Lock()
-	ft.f.hello.Notify = assistantwire.NotifyTimings{DoneDelayMS: 50, LongTurnMS: 60_000}
+	ft.f.hello.Notify = assistantwire.NotifyTimings{DoneDelayMS: ms, LongTurnMS: 60_000}
 	ft.f.mu.Unlock()
 }
 
@@ -3304,9 +3368,11 @@ func fleetOf300(logf func(string, ...any)) *Service {
 	return s
 }
 
-// markStates is fillStateMarks with the machine's whole list.
-func (s *Service) markStates(machine string, list []proto.Session, now time.Time) {
-	s.fillStateMarks(machine, list, now, true)
+// clearReadStateTimes lets two independent reads be compared when an unpublished row gets each read's own time.
+func clearReadStateTimes(rows []proto.Session) {
+	for i := range rows {
+		rows[i].StateSince = time.Time{}
+	}
 }
 
 func listed(t *testing.T, s *Service, machine, sid string) proto.Session {
@@ -3705,18 +3771,11 @@ func (s *logicalRouteMemStore) routePending(id string) (bool, bool) {
 	return rec.pending, true
 }
 
+// openObservedTestDB opens a copy of the migrated template (newMigratedDatabase) with opts, strict about re-entrant
+// use, and an observer connection to it.
 func openObservedTestDB(t *testing.T, opts ...db.OpenOption) (*db.DB, *pgx.Conn, string) {
 	t.Helper()
-	base := os.Getenv("PERSONA_TEST_DATABASE_URL")
-	if base == "" {
-		t.Skip("PERSONA_TEST_DATABASE_URL not set")
-	}
-	ctx := t.Context()
-	url, cleanup, err := dbtest.Own(ctx, base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(cleanup)
+	ctx, url := t.Context(), newMigratedDatabase(t, db.ManagerSet)
 	allOpts := append([]db.OpenOption{db.WithStrictReentrant(), db.WithLogf(t.Logf)}, opts...)
 	database, err := db.Open(ctx, url, db.ManagerSet, allOpts...)
 	if err != nil {
@@ -4848,7 +4907,7 @@ func spaceA2AFixture(t *testing.T) (s *Service, h *a2aTestHub, st *spaceA2AStore
 	f.sessions["box"] = []proto.Session{{SessionID: peer.Session, Status: proto.StatusIdle, Agent: "pi",
 		SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}}}
 	s = New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	s.discoveredAllowAll = true
+	s.models().AllowAllDiscovered(true)
 	installTestTrackKinds(s)
 	setSettings(t, s, func(v *Settings) { v.MachineID = "mac" })
 	return s, h, st, space, other, main, peer
@@ -5112,4 +5171,84 @@ func checkReviewAdapterCalls(t *testing.T, calls []repositoryAdapterRPC, want ..
 	if !slices.Equal(got, want) {
 		t.Fatalf("adapter calls = %v, want %v", got, want)
 	}
+}
+
+// createdCard is ix as the manager registers it when its agent asks (waitRegisteredInteraction, the Codex sync):
+// stamped, and bound to the to-do its agent works on at that moment (#23886). Its answer counts for that to-do only,
+// whatever the agent works on by the time the owner answers; a card never bound (one an older manager made) counts
+// for none.
+func createdCard(s *Service, ix proto.Interaction) proto.Interaction {
+	if ix.CreatedAt.IsZero() {
+		ix.CreatedAt = time.Now().UTC()
+	}
+	return s.bindInteractionTodo(context.Background(), ix)
+}
+
+// Agent-send wake helpers shared with the untagged supervisor_follow_up_test.go and the fleet cluster tests.
+// They live in this untagged testkit file so every shard build can resolve them (TestAssistantShardRefs).
+func pendingAgentSendWakes(s *Service) []superviseSignal {
+	s.supervise.mu.Lock()
+	defer s.supervise.mu.Unlock()
+	var wakes []superviseSignal
+	for _, g := range s.supervise.pending {
+		if g.Kind == sigAgentSendReplies {
+			wakes = append(wakes, g)
+		}
+	}
+	return wakes
+}
+
+func expectAgentSendWake(t *testing.T, s *Service, self, todo string, details ...string) superviseSignal {
+	t.Helper()
+	wakes := pendingAgentSendWakes(s)
+	if len(wakes) != 1 || wakes[0].To != self || wakes[0].Todo != todo {
+		t.Fatalf("reply wakes = %+v, want one for %q on to-do %q", wakes, self, todo)
+	}
+	for _, detail := range details {
+		if !strings.Contains(wakes[0].Detail, detail) {
+			t.Errorf("wake detail %q does not contain %q", wakes[0].Detail, detail)
+		}
+	}
+	return wakes[0]
+}
+
+func agentSendWakeSession(id, title string) proto.Session {
+	return proto.Session{SessionID: id, Title: title, Cwd: "/code/app", Status: proto.StatusIdle, Rev: 1}
+}
+
+func itemReads(f *fakeHub) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.itemReads
+}
+
+// taskLedger is every todo as stored (the user's own included: todosOf leaves them out) and every item of these
+// conversations' feeds, for a before and after that a send must leave alone.
+func taskLedger(t *testing.T, s *Service, convs ...string) string {
+	t.Helper()
+	s.todos.mu.RLock()
+	todos := make([]Todo, 0, len(s.todos.todos))
+	for _, td := range s.todos.todos {
+		copy := copyTodoLocked(td)
+		if copy.Supervision != nil {
+			// These snapshots guard ownership and lifecycle; task_followup_test.go checks send receipts separately.
+			copy.Supervision.FollowedUpAt = nil
+		}
+		todos = append(todos, copy)
+	}
+	s.todos.mu.RUnlock()
+	slices.SortFunc(todos, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
+	feeds := map[string][]FeedItem{}
+	for _, c := range convs {
+		items, _, err := s.feed(t.Context(), c, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feeds[c] = items
+	}
+	b, err := json.Marshal(map[string]any{"todos": todos, "feeds": feeds})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

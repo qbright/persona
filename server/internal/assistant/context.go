@@ -10,7 +10,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -41,7 +44,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	background := s.isBackgroundSession(ctx, p.SessionID)
 	snapshot := ""
 	var revision int64
-	cleanRound := s.cleanRoundSession(p.SessionID)
+	cleanRound := s.schedule().CleanRoundSession(p.SessionID)
 	dedup := memrecall.NewTurnDedup()
 	if firstAfterClear {
 		snapshot = s.directionClearSnapshotWith(ctx, p.MachineID, p.SessionID, dedup)
@@ -54,6 +57,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 				text = s.spaceContext(ctx, track)
 				if text != "" {
 					text = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, text, dedup)
+					text = appendSnapshotSection(text, s.entityMemorySectionWith(ctx, p.MachineID, p.SessionID, p.Query, dedup))
 					text = appendSnapshotSection(text, s.conversationTopicsSection(ctx, p.MachineID, p.SessionID, track))
 				}
 			}
@@ -64,7 +68,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
 		snapshot = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
-		snapshot = appendSnapshotSection(snapshot, s.mainEntityMemorySectionWith(ctx, p.MachineID, p.SessionID, p.Query, dedup))
+		snapshot = appendSnapshotSection(snapshot, s.entityMemorySectionWith(ctx, p.MachineID, p.SessionID, p.Query, dedup))
 		snapshot = s.withLeaderMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
 		if !background && mainKnown {
 			snapshot = appendSnapshotSection(snapshot, s.conversationTopicsSection(ctx, p.MachineID, p.SessionID, ""))
@@ -72,7 +76,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	}
 	s.live.turnRecall.BeginTurn(p.SessionID, dedup)
 	modelLed := s.modelLedOrchestration(ctx)
-	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Snapshot: snapshot, Owner: s.owner(ctx),
+	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Autonomous: s.autonomousOrchestration(ctx), Snapshot: snapshot, Owner: s.owner(ctx),
 		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background}
 	switch {
 	case c.Main:
@@ -116,7 +120,7 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 	if s.isMain(ctx, session) {
 		s.addSourceSyncToSnapshot(ctx, &snapshot)
 	}
-	text := fitSnapshot(scopeSnapshot(snapshot, session))
+	text := fitSnapshotWithin(scopeSnapshot(snapshot, session), autonomy.SnapshotBudget(cfg.OrchestrationPolicy, snapshotBudget))
 	text = appendSnapshotSection(text, prompts.RenderDirectionNotes(s.directionPrompt(ctx, session)))
 	text = appendSnapshotSection(text, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
 	return appendSnapshotSection(text, s.leaderDecisionsSection(ctx, machine, session))
@@ -143,13 +147,13 @@ func (s *Service) contextResult(ctx context.Context, p ContextParams, text, back
 
 // contextState is the last snapshot taken for the live context.
 type contextState struct {
-	mu         sync.Mutex
-	snap       *prompts.Snapshot
-	at         time.Time
-	took       time.Duration // how long the read snap came from took
-	snapping   chan struct{} // closed when the snapshot being taken is in
-	rev        contextRevisions
-	turnRecall memrecall.TurnRecallLedger
+	mu                  sync.Mutex
+	snap                *prompts.Snapshot
+	at                  time.Time
+	took, wait, slowest time.Duration // took: how long the read snap came from took; wait, slowest: tests' snapshotWait, snapshotSlowest (0: the consts)
+	snapping            chan struct{} // closed when the snapshot being taken is in
+	rev                 contextRevisions
+	turnRecall          memrecall.TurnRecallLedger
 }
 
 // contextSnapshot is the live snapshot each message to the assistant starts with: the time, which machines are up,
@@ -177,7 +181,7 @@ func (s *Service) contextSnapshotWithSourceSync(ctx context.Context, scope strin
 func (s *Service) contextSnapshotRev(ctx context.Context, scope string, background, main, notified bool, lookup func() string) (string, int64) {
 	cs := &s.live
 	cs.mu.Lock()
-	snap, at, took := cs.snap, cs.at, cs.took
+	snap, at, took, most, slowest := cs.snap, cs.at, cs.took, cmp.Or(cs.wait, snapshotWait), cmp.Or(cs.slowest, snapshotSlowest)
 	var wait chan struct{}
 	if snap == nil || time.Since(at) >= snapshotFresh {
 		if wait = cs.snapping; wait == nil {
@@ -188,11 +192,11 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	}
 	cs.mu.Unlock()
 	if wait != nil {
-		limit := snapshotWait
+		limit := most
 		switch {
 		case snap == nil || time.Since(at) > snapshotStale:
-			limit = snapshotSlowest // nothing usable yet: wait for the sources' own deadlines
-		case took > snapshotWait:
+			limit = slowest // nothing usable yet: wait for the sources' own deadlines
+		case took > most:
 			limit = 0 // the last read came too late for a message: this one goes with the snapshot it read
 		}
 		if limit > 0 {
@@ -238,13 +242,13 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	if background {
 		out = backgroundSnapshot(out)
 	}
-	return fitSnapshot(out), rev
+	return fitSnapshotWithin(out, autonomy.SnapshotBudget(s.settings(ctx).OrchestrationPolicy, snapshotBudget)), rev
 }
 
 // defaultCodingAgentSummary describes the configured Coding (agent.new) default for the snapshot line using stored
 // bindings and managed metadata only (never RPCs), so main chat and orchestrators honor it instead of guessing.
 func (s *Service) defaultCodingAgentSummary(ctx context.Context) string {
-	b, err := s.resolveModel(ctx, "agent.new")
+	b, err := s.models().ResolveModel(ctx, "agent.new")
 	if err != nil || b.Provider == "" {
 		return ""
 	}
@@ -253,14 +257,14 @@ func (s *Service) defaultCodingAgentSummary(ctx context.Context) string {
 		return ""
 	}
 	label := name
-	if managed, ok := s.managedNamed(ctx, name); ok {
+	if managed, ok := s.models().ManagedNamed(ctx, name); ok {
 		display := cmp.Or(managed.DisplayName, name)
-		if agent := agentDisplayName(managed.AgentType()); agent != "" && !strings.EqualFold(display, agent) {
+		if agent := models.AgentDisplayName(managed.AgentType()); agent != "" && !strings.EqualFold(display, agent) {
 			label = display + " (" + agent + ")"
 		} else {
 			label = display
 		}
-	} else if agent := agentDisplayName(inferAgentFromLauncherName(name)); agent != "" {
+	} else if agent := models.AgentDisplayName(models.InferAgentFromLauncherName(name)); agent != "" {
 		if strings.EqualFold(name, agent) {
 			label = agent
 		} else {
@@ -326,12 +330,12 @@ func (s *Service) snapshotScope(ctx context.Context, id string) string {
 
 // runsScheduledTask: session is a scheduled task's own conversation (Task.RunSessionID).
 func (s *Service) runsScheduledTask(ctx context.Context, session string) bool {
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return false
 	}
-	defer sc.mu.Unlock()
-	for _, t := range sc.tasks {
+	defer sc.Mu.Unlock()
+	for _, t := range sc.Tasks {
 		if t.RunSessionID == session {
 			return true
 		}
@@ -423,31 +427,33 @@ var snapshotOmits = []func(*prompts.SnapshotOmit){
 	func(o *prompts.SnapshotOmit) { o.Approvals = true },
 }
 
-// fitSnapshot is s rendered within snapshotBudget: as it is when it fits, else with sections left out in
-// snapshotOmits' order until it does (each keeps its heading and count: prompts.SnapshotOmit), else cut short. It
-// changes nothing but s.Omit: s shares its lists with the cached snapshot other messages render at the same time,
-// and the free text in them was clipped where the snapshot was taken.
-func fitSnapshot(s prompts.Snapshot) string {
+func fitSnapshot(s prompts.Snapshot) string { return fitSnapshotWithin(s, snapshotBudget) }
+
+// fitSnapshotWithin is s rendered within budget (snapshotBudget; autonomy.SnapshotBudget): as it is
+// when it fits, else with sections left out in snapshotOmits' order until it does (each keeps its heading and count:
+// prompts.SnapshotOmit), else cut short. It changes nothing but s.Omit: s shares its lists with the cached snapshot
+// other messages render at the same time, and the free text in them was clipped where the snapshot was taken.
+func fitSnapshotWithin(s prompts.Snapshot, budget int) string {
 	text := prompts.RenderSnapshot(s)
 	for _, omit := range snapshotOmits {
-		if utf8.RuneCountInString(text) <= snapshotBudget {
+		if utf8.RuneCountInString(text) <= budget {
 			return text
 		}
 		omit(&s.Omit)
 		text = prompts.RenderSnapshot(s)
 	}
-	if utf8.RuneCountInString(text) <= snapshotBudget {
+	if utf8.RuneCountInString(text) <= budget {
 		return text
 	}
-	return cutSnapshot(text)
+	return cutSnapshot(text, budget)
 }
 
-// cutSnapshot is text cut short, with the line saying so, within snapshotBudget: for what no section can be left out
+// cutSnapshot is text cut short, with the line saying so, within budget: for what no section can be left out
 // of. The agents waiting for the user come first in the template, so they are what stays; the cut is at a line break
 // unless that would lose more than half the block (one agent list is one line).
-func cutSnapshot(text string) string {
+func cutSnapshot(text string, budget int) string {
 	tail := "\n" + prompts.SnapshotCut()
-	head := textfmt.Cut(text, snapshotBudget-utf8.RuneCountInString(tail))
+	head := textfmt.Cut(text, budget-utf8.RuneCountInString(tail))
 	if i := strings.LastIndexByte(head, '\n'); i > len(head)/2 {
 		head = head[:i]
 	}
@@ -456,7 +462,7 @@ func cutSnapshot(text string) string {
 
 // takeSnapshot reads the sources and keeps the result for contextSnapshot; done is closed when it is in.
 func (s *Service) takeSnapshot(done chan struct{}) {
-	ctx, cancel := context.WithTimeout(context.Background(), snapshotSlowest)
+	ctx, cancel := context.WithTimeout(context.Background(), cmp.Or(s.live.slowest, snapshotSlowest))
 	defer cancel()
 	start := time.Now()
 	loc := s.location(ctx)
@@ -495,11 +501,11 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	snap.Followups, snap.FollowupsTotal, snap.Routines, snap.RoutinesTotal, snap.Missed, snap.MissedTotal = s.snapshotSchedule(ctx, loc, now)
 	wg.Wait()
 	took := time.Since(start)
-	if took > snapshotWait {
+	if most := cmp.Or(s.live.wait, snapshotWait); took > most {
 		// Messages go with the snapshot before this one meanwhile (contextSnapshot); the connectors' share says
 		// whether a connector's live state is what is slow.
 		s.logf("assistant: live snapshot: the read took %s (connectors %s), longer than a message waits (%s): messages go with the last one",
-			took.Round(time.Millisecond), connectors.Round(time.Millisecond), snapshotWait)
+			took.Round(time.Millisecond), connectors.Round(time.Millisecond), most)
 	}
 
 	cs := &s.live
@@ -530,16 +536,22 @@ func (s *Service) snapshotOld() {
 
 // ProfileChanged makes the next message take a new snapshot (the time zone changed), and the settings be read again
 // (the hub's defaults for them changed, or someone changed them behind the assistant's back).
-func (s *Service) ProfileChanged(context.Context) {
-	s.mcpChanges.Notify() // language/settings changes invalidate the model's tool descriptions too
+func (s *Service) ProfileChanged(ctx context.Context) {
 	cs := &s.live
 	cs.mu.Lock()
 	cs.snap, cs.at = nil, time.Time{}
 	cs.mu.Unlock()
 	s.prefs.mu.Lock()
 	s.prefs.at = time.Time{}
+	language := s.toolLanguage(ctx)
+	languageChanged := s.prefs.mcpLanguage != language
+	s.prefs.mcpLanguage = language
 	s.prefs.mu.Unlock()
-	s.invalidateLauncherListCache("")
+	if languageChanged {
+		s.mcpChanges.Notify()
+	}
+	s.models().InvalidateLauncherListCache("")
+	s.resumeSetupRelays(ctx, "", "", false)
 	// A manager.json pin may have changed the supervision interval even though the saved settings did not.
 	s.rescheduleSupervision()
 }
@@ -653,7 +665,7 @@ func runningWorkflows(c proto.Session, now time.Time) []prompts.SnapshotWorkflow
 		sw := prompts.SnapshotWorkflow{Name: cmp.Or(w.Name, w.Summary, w.TaskID.String()), Phase: w.Phase.String(), PhaseIndex: w.PhaseIndex,
 			Phases: len(w.Phases), Done: w.AgentsDone, Started: w.AgentsStarted}
 		if d := now.Sub(w.StartedAt); !w.StartedAt.IsZero() && d >= time.Minute {
-			sw.For = humanDuration(d)
+			sw.For = schedule.HumanDuration(d)
 		}
 		out = append(out, sw)
 	}
@@ -793,22 +805,22 @@ func (s *Service) snapshotFollowing(ctx context.Context, loc *time.Location) ([]
 // for a status are the template's (prompts/assistant/snapshot.md).
 func (s *Service) snapshotSchedule(ctx context.Context, loc *time.Location, now time.Time) (follow []prompts.SnapshotFollowup,
 	followTotal int, routines []prompts.SnapshotRoutine, routinesTotal int, misses []prompts.SnapshotMiss, missed int) {
-	sc, err := s.lockedSchedule(ctx)
+	sc, err := s.schedule().LockedSchedule(ctx)
 	if err != nil {
 		return nil, 0, nil, 0, nil, 0
 	}
-	defer sc.mu.Unlock()
-	for _, t := range sc.tasks {
+	defer sc.Mu.Unlock()
+	for _, t := range sc.Tasks {
 		if !t.Enabled {
 			continue
 		}
-		if t.calendar() {
+		if t.Calendar() {
 			routinesTotal++
 			if len(routines) < 8 {
-				r := prompts.SnapshotRoutine{Label: clip(t.label(), 30), Rule: ruleText(t, loc)}
-				if at := t.lastShown(); !at.IsZero() { // the outcome's own run, not one still starting (#10182)
+				r := prompts.SnapshotRoutine{Label: clip(t.Label(), 30), Rule: schedule.RuleText(t, loc)}
+				if at := t.LastShown(); !at.IsZero() { // the outcome's own run, not one still starting (#10182)
 					r.LastAt, r.LastStatus = at.In(loc), t.LastStatus
-					if t.LastStatus == runFailed || t.LastStatus == runSkipped {
+					if t.LastStatus == schedule.RunFailed || t.LastStatus == schedule.RunSkipped {
 						r.LastWhy = clip(oneLine(t.LastError), 60)
 					}
 				}
@@ -816,9 +828,9 @@ func (s *Service) snapshotSchedule(ctx context.Context, loc *time.Location, now 
 			}
 			continue
 		}
-		f := prompts.SnapshotFollowup{At: t.At.In(loc), Label: clip(oneLine(t.label()), 30)}
-		if t.Repeat == repeatInterval {
-			f.Every = everyText(t.EveryMinutes)
+		f := prompts.SnapshotFollowup{At: t.At.In(loc), Label: clip(oneLine(t.Label()), 30)}
+		if t.Repeat == schedule.RepeatInterval {
+			f.Every = schedule.EveryText(t.EveryMinutes)
 		}
 		follow = append(follow, f)
 	}
@@ -827,9 +839,9 @@ func (s *Service) snapshotSchedule(ctx context.Context, loc *time.Location, now 
 	// Runs are kept in the order they ended, At is when they started: a long run recorded late sits after a later
 	// one, so the whole history (at most maxRuns) is looked through, not cut at the first run before since.
 	var all []prompts.SnapshotMiss
-	for _, r := range sc.missedRuns(since) {
+	for _, r := range sc.MissedRuns(since) {
 		all = append(all, prompts.SnapshotMiss{At: r.At.In(loc), Label: clip(r.Title, 30), Why: clip(oneLine(r.Error), 60),
-			Skipped: r.Status == runSkipped})
+			Skipped: r.Status == schedule.RunSkipped})
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].At.After(all[j].At) }) // newest first
 	missed = len(all)

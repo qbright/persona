@@ -26,6 +26,8 @@ const (
 	hdrPeerTTL    = "X-Persona-Peer-Ttl"
 	hdrPeerSource = "X-Persona-Peer-Source" // a forwarded app request: "<lan|public> <client address> <tls|plain>"
 	hdrPeerNode   = "X-Persona-Peer-Node"   // a node stream: "<hub_id>/<machine id>", asked by hdrPeerFrom
+	hdrPeerTunnel = "X-Persona-Peer-Tunnel" // a raw-TLS Persona Link tunnel: "<primary hub_id>", asked by hdrPeerFrom
+	hdrPeerClient = "X-Persona-Peer-Client" // the observed client IP for a tunneled Persona Link connection
 	hdrPeerFrom   = "X-Persona-Peer-From"
 )
 
@@ -177,6 +179,18 @@ func (h *Hub) setupPeerHTTP(l *peerLink) {
 			if r.Context().Err() != nil {
 				return
 			}
+			if isPublicArtifactStateRoute(r.URL.Path) {
+				h.artifactStateUnavailable(w, r) // the page retries; a 404 would say the page is gone
+				return
+			}
+			if isPublicArtifactRoute(r.URL.Path) {
+				artifactNotFound(w, r)
+				return
+			}
+			if isArtifactAPIRoute(r.URL.Path) {
+				h.artifactErr(w, r, http.StatusServiceUnavailable, "unavailable", "artifacts.unavailable")
+				return
+			}
 			writeCode(w, http.StatusBadGateway, "hub_unreachable", i18n.T(h.requestLang(r), "hub-peer_http.forward_failed", i18n.Args{"err": err.Error()}), nil)
 		},
 	}
@@ -195,7 +209,7 @@ func meshTTLOf(ctx context.Context) int {
 
 // Only the authenticated peer listener accepts these forwarding headers.
 func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
-	for _, header := range [...]string{hdrPeerTTL, hdrPeerSource, hdrPeerNode, hdrPeerFrom, hdrPeerLocal, hdrPeerAuth} {
+	for _, header := range [...]string{hdrPeerTTL, hdrPeerSource, hdrPeerNode, hdrPeerTunnel, hdrPeerClient, hdrPeerFrom, hdrPeerLocal, hdrPeerAuth} {
 		if compat.HeaderConflict(r.Header, header) {
 			writeErr(w, http.StatusBadRequest, errors.New("conflicting peer headers"))
 			return
@@ -226,6 +240,20 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.serveNodeOpen(w, r, compat.Header(r.Header, hdrPeerFrom), mid)
+		return
+	}
+	if target := compat.Header(r.Header, hdrPeerTunnel); target != "" {
+		if compat.Header(r.Header, hdrPeerFrom) == h.hubID() {
+			h.meshLoopError(w, r)
+			return
+		}
+		if target != h.hubID() {
+			if !h.meshForwardTo(w, r, target) {
+				writeCode(w, http.StatusServiceUnavailable, "hub_unreachable", i18n.T(h.requestLang(r), "hub-peer_http.unreachable"), nil)
+			}
+			return
+		}
+		h.serveTunnelOpen(w, r, compat.Header(r.Header, hdrPeerFrom))
 		return
 	}
 	fs, ok := parseForwardedSource(compat.Header(r.Header, hdrPeerSource))
@@ -326,6 +354,10 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 			refuseWebBundleOwner(w)
 			return
 		}
+		if isShareClaimRoute(r) {
+			h.shareTransportError(w, r, http.StatusConflict, "member_hub")
+			return
+		}
 		public := h.sourceOf(r) == sourcePublic
 		kind := "lan"
 		if public {
@@ -359,6 +391,8 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 		// Replace whole header entries before any proxy sees them. The proxy clones their values before writing.
 		forward.Header = maps.Clone(r.Header)
 		compat.DelHeader(forward.Header, hdrPeerNode)
+		compat.DelHeader(forward.Header, hdrPeerTunnel)
+		compat.DelHeader(forward.Header, hdrPeerClient)
 		compat.DelHeader(forward.Header, hdrPeerFrom)
 		compat.DelHeader(forward.Header, hdrPeerLocal)
 		compat.DelHeader(forward.Header, hdrPeerAuth)
@@ -382,7 +416,8 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 		} else {
 			h.forwardToCenter(cw, forward)
 		}
-		if public && cw.code == http.StatusUnauthorized {
+		// A published page's routes answer 401 to visitors with an ended sign-in: that is no device-token guess.
+		if public && cw.code == http.StatusUnauthorized && !isPublicArtifactRoute(r.URL.Path) {
 			h.devtok.failures.fail(authSourceKey(r), time.Now(), h.cfg.Security)
 		}
 	})
@@ -394,9 +429,43 @@ func (h *Hub) forwardToCenter(w http.ResponseWriter, r *http.Request) {
 	if h.meshForwardTo(w, r, c) {
 		return
 	}
+	if isPublicArtifactStateRoute(r.URL.Path) {
+		h.artifactStateUnavailable(w, r)
+		return
+	}
+	if isPublicArtifactRoute(r.URL.Path) {
+		artifactNotFound(w, r)
+		return
+	}
+	if isArtifactAPIRoute(r.URL.Path) {
+		h.artifactErr(w, r, http.StatusServiceUnavailable, "unavailable", "artifacts.unavailable")
+		return
+	}
 	name := cmp.Or(h.hubNameOf(c), shortID(c))
 	writeCode(w, http.StatusServiceUnavailable, "center_unreachable", i18n.T(h.requestLang(r), "hub-peer_http.center_unreachable", i18n.Args{"name": name}),
 		map[string]any{"center": map[string]any{"hub_id": c, "name": name}})
+}
+
+func isArtifactAPIRoute(path string) bool {
+	return path == "/api/v1/artifacts" ||
+		strings.HasPrefix(path, "/api/v1/artifacts/") ||
+		path == "/api/v1/artifact-drafts" ||
+		strings.HasPrefix(path, "/api/v1/artifact-drafts/")
+}
+
+func isPublicArtifactRoute(path string) bool {
+	return strings.HasPrefix(path, publicArtifactSitePrefix) ||
+		strings.HasPrefix(path, publicArtifactPreviewPrefix)
+}
+
+// isPublicArtifactStateRoute is a page's (or preview's) __state route as the dispatcher passes it on.
+func isPublicArtifactStateRoute(path string) bool {
+	rest, ok := strings.CutPrefix(path, publicArtifactSitePrefix)
+	if !ok {
+		rest, ok = strings.CutPrefix(path, publicArtifactPreviewPrefix)
+	}
+	_, rel, _ := strings.Cut(rest, "/")
+	return ok && strings.HasPrefix(rel, "__state/")
 }
 
 // codeWriter remembers the status written (and lets WebSocket upgrades through), stripping the peer-only auth

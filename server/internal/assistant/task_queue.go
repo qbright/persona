@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/admissionline"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -138,7 +140,8 @@ func admissionQueueEntry(now time.Time, reason, key string, retry bool, before *
 
 func admissionResourceRefusal(key string) bool {
 	switch key {
-	case "assistant-tasks.admission_memory", "assistant-tasks.admission_swap", "assistant-tasks.admission_swap_memory", "assistant-tasks.admission_load":
+	case "assistant-tasks.admission_memory", "assistant-tasks.admission_swap", "assistant-tasks.admission_swap_memory", "assistant-tasks.admission_load",
+		admissionline.FreeDiskKey:
 		return true
 	}
 	return false
@@ -403,7 +406,7 @@ func (s *Service) admissionLineClear(ctx context.Context, pt PlanTask, q *TaskQu
 		if err != nil {
 			return false
 		}
-		launcher = s.startLauncher(ctx, launcher)
+		launcher = s.models().StartLauncher(ctx, launcher)
 		lim := s.withPoolLimit(ctx,
 			s.limitsFor(ctx, pt.Machine, direction, pt.Project, cfg).withLauncher(cfg, launcher),
 			pt.Pool, launcher)
@@ -416,7 +419,7 @@ func (s *Service) admissionLineClear(ctx context.Context, pt PlanTask, q *TaskQu
 		if err != nil {
 			return false
 		}
-		lim := s.limitsFor(ctx, pt.Machine, direction, pt.Project, cfg).withLauncher(cfg, s.startLauncher(ctx, launcher))
+		lim := s.limitsFor(ctx, pt.Machine, direction, pt.Project, cfg).withLauncher(cfg, s.models().StartLauncher(ctx, launcher))
 		return s.machineViolation(ctx, pt.Machine, lim) == nil
 	case "assistant-tasks.admission_direction_full":
 		if gateOff || direction == "" {
@@ -430,6 +433,7 @@ func (s *Service) admissionLineClear(ctx context.Context, pt PlanTask, q *TaskQu
 		"assistant-tasks.admission_memory",
 		"assistant-tasks.admission_swap",
 		"assistant-tasks.admission_swap_memory",
+		admissionline.FreeDiskKey,
 		"assistant-tasks.admission_stale",
 		"assistant-tasks.admission_no_metrics",
 		"assistant-tasks.admission_no_cores",
@@ -532,7 +536,7 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 		limit = s.runtimeBusyMaxWait(ctx)
 	}
 	reason := i18n.T(s.lang(ctx), "assistant-tasks.admission_queue_timeout", i18n.Args{
-		"limit": limit.Round(time.Minute).String(), "reason": q.Reason})
+		"limit": startfailure.WaitWords(s.lang(ctx), limit), "reason": q.Reason})
 	if q.Key == reconnectStartQueue {
 		reason = i18n.T(s.lang(ctx), "assistant-tasks.start_reconnect_expired")
 		if q.Claimed && time.Now().Before(q.NextAt) {

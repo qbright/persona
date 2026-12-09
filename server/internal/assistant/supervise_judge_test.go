@@ -9,11 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -26,10 +27,9 @@ const fullReport = "Super Relay 新空间加模型做完了：PR https://github.
 func TestSupervisedDoneAfterTheUsersOwnCheck(t *testing.T) {
 	fastJudgeRetry(t)
 	s, f, todo := newSupervisedService(t)
-	f.pageTurns = true
 	f.mu.Lock()
+	f.pageTurns = true
 	prompt, _ := f.starts[0]["prompt"].(string)
-	f.mu.Unlock()
 	// A judge that can tell it is done only from the report: the short answer alone is unsure.
 	f.judgeBy = func(in string) string {
 		if strings.Contains(in, "pull/77 已合并") {
@@ -37,6 +37,7 @@ func TestSupervisedDoneAfterTheUsersOwnCheck(t *testing.T) {
 		}
 		return `{"verdict":"unsure","reason":"只说好了"}`
 	}
+	f.mu.Unlock()
 	f.setItems(text("user", prompt), text("assistant", fullReport), text("user", "好了吗？"), text("assistant", "好了，全部完成。"))
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "好了，全部完成。", 0)
@@ -64,10 +65,12 @@ func TestSupervisedDoneAfterTheUsersOwnCheck(t *testing.T) {
 func TestSupervisedUnjudgedIsNotStoppedShort(t *testing.T) {
 	fastJudgeRetry(t)
 	s, f, todo := newSupervisedService(t)
+	f.mu.Lock()
 	f.pageTurns = true
+	f.judgeFails = 1 // one hiccup: the second call says done
+	f.mu.Unlock()
 	f.setItems(text("assistant", fullReport))
 
-	f.judgeFails = 1 // one hiccup: the second call says done
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, fullReport, 0)
 	waitFor(t, "the review message", func() bool { return len(f.notices()) == 1 })
@@ -79,7 +82,9 @@ func TestSupervisedUnjudgedIsNotStoppedShort(t *testing.T) {
 	}
 
 	// More work, and this time the judge returns a valid unsure verdict.
+	f.mu.Lock()
 	f.judge = `{"verdict":"unsure","reason":"证据不足"}`
+	f.mu.Unlock()
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "又改了一处", 0)
 	waitFor(t, "the second message", func() bool { return len(f.notices()) == 2 })
@@ -94,12 +99,12 @@ func TestSupervisedUnjudgedIsNotStoppedShort(t *testing.T) {
 func TestSupervisedUnjudgedSaysTheJudgeHasNoModel(t *testing.T) {
 	fastJudgeRetry(t)
 	s, f, _ := newSupervisedService(t)
-	f.pageTurns = true
 	f.mu.Lock()
+	f.pageTurns = true
 	f.hello.Models.AI, f.hello.Models.TriageAI = ai.Config{}, nil
 	f.mu.Unlock()
 	s.settingsChanged(context.Background())
-	if _, err := s.purposeModel("inbox.judge").Complete(context.Background(), "", "reply", 16); !ai.IsNotConfigured(err) {
+	if _, err := s.models().PurposeModel("inbox.judge").Complete(context.Background(), "", "reply", 16); !ai.IsNotConfigured(err) {
 		t.Fatalf("the judge has a model: %v", err)
 	}
 	f.setItems(text("assistant", fullReport))
@@ -117,7 +122,9 @@ func TestSupervisedUnjudgedSaysTheJudgeHasNoModel(t *testing.T) {
 func TestAcceptedTaskFollowUpIsNotStoppedShort(t *testing.T) {
 	fastJudgeRetry(t)
 	s, f, todo := newSupervisedService(t)
+	f.mu.Lock()
 	f.pageTurns = true
+	f.mu.Unlock()
 	ctx := context.Background()
 	f.setItems(text("assistant", fullReport))
 	agentTurn(s, f, proto.StatusWorking, "", 0)
@@ -229,7 +236,9 @@ func TestSplitLastTurn(t *testing.T) {
 // follow-up in the task's session does (#3111).
 func TestEarlierReportNotForSideTurns(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
+	f.mu.Lock()
 	f.pageTurns = true
+	f.mu.Unlock()
 	peer := text("user", "好了吗？")
 	peer.From = "another-agent"
 	f.setItems(text("assistant", fullReport), peer, text("assistant", "好了，全部完成。"))
@@ -245,47 +254,13 @@ func TestEarlierReportNotForSideTurns(t *testing.T) {
 }
 
 type judgeRunDevs struct {
-	fakeDevices
-	err error
-	hub *fakeHub
-	saw []proto.ModelRunParams
+	outageTestDevices
+	err   error
+	sawMu sync.Mutex
+	saw   []proto.ModelRunParams
 }
 
 func (d *judgeRunDevs) Has(id string) bool { return id == "server" || id == "box" }
-func (d *judgeRunDevs) Summary(id string) (devices.Summary, bool) {
-	if id == "server" || id == "box" {
-		return devices.Summary{ID: id, Online: true}, true
-	}
-	return devices.Summary{}, false
-}
-func (d *judgeRunDevs) Sessions(id string) ([]proto.Session, bool) {
-	d.hub.mu.Lock()
-	defer d.hub.mu.Unlock()
-	list, ok := d.hub.sessions[id]
-	return append([]proto.Session(nil), list...), ok
-}
-func (d *judgeRunDevs) SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
-	list, ok := d.Sessions(id)
-	var out []proto.Session
-	for i := range list {
-		if keep(&list[i]) {
-			out = append(out, list[i])
-		}
-	}
-	return out, ok
-}
-func (d *judgeRunDevs) Session(id, sid string) (proto.Session, bool) {
-	list, ok := d.Sessions(id)
-	if !ok {
-		return proto.Session{}, false
-	}
-	for _, c := range list {
-		if c.SessionID == sid {
-			return c, true
-		}
-	}
-	return proto.Session{}, false
-}
 
 func (d *judgeRunDevs) CallNode(_ context.Context, id, method string, params json.RawMessage) (json.RawMessage, error) {
 	if method != proto.MethodModelRun || id != "server" {
@@ -295,17 +270,33 @@ func (d *judgeRunDevs) CallNode(_ context.Context, id, method string, params jso
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
+	d.sawMu.Lock()
 	d.saw = append(d.saw, p)
+	d.sawMu.Unlock()
 	if p.Prompt == "probe" || strings.Contains(p.Prompt, "修登录崩溃") {
 		return nil, d.err
 	}
 	return json.Marshal(proto.ModelRunAnswer{Text: cmp.Or(`{"state":"finished"}`, p.Prompt), Model: "m-run"})
 }
 
+func (d *judgeRunDevs) clearSaw() {
+	d.sawMu.Lock()
+	d.saw = nil
+	d.sawMu.Unlock()
+}
+
+func (d *judgeRunDevs) sawCalls() []proto.ModelRunParams {
+	d.sawMu.Lock()
+	defer d.sawMu.Unlock()
+	return append([]proto.ModelRunParams(nil), d.saw...)
+}
+
 // startJudgeRecovery takes one closed agent turn through the supervision sweep without a separate turn-ended event.
 func startJudgeRecovery(t *testing.T, s *Service, f *fakeHub, todo Todo, reply string) {
 	t.Helper()
+	f.mu.Lock()
 	f.pageTurns = true
+	f.mu.Unlock()
 	f.setItems(turnPage("turn-1", reply, true)...)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, reply, 0)
@@ -459,35 +450,35 @@ func TestSupervisedJudgeCodexQuotaAndRateLimitShortCircuitRetries(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			fastJudgeRetry(t)
 			shortTurnRetries(t, 0)
-			s, f, todo := newSupervisedService(t)
-			f.mu.Lock()
+			f := newFakeHub()
+			f.sessions["box"], f.sessions["server"] = nil, nil
+			f.settings = &Settings{Timezone: "Asia/Shanghai"}
+			f.pageTurns = true
 			f.hello.Models.TriageAI = &ai.Config{BaseURL: "http://unused.invalid", ViaMachine: "server", RunLauncher: "codex", Model: "gpt-6.1-terra"}
-			f.mu.Unlock()
-			s.settingsChanged(context.Background())
-			devs := &judgeRunDevs{err: tc.err, hub: f}
-			s.devs = devs
+			devs := &judgeRunDevs{outageTestDevices: outageTestDevices{hub: f}, err: tc.err}
+			s, todo := newSupervisedServiceOnHub(t, f, nil, Options{Devices: devs})
 
-			_, probeErr := s.purposeModel("inbox.judge").Complete(context.Background(), "", "probe", 16)
+			_, probeErr := s.models().PurposeModel("inbox.judge").Complete(context.Background(), "", "probe", 16)
 			if paused, quota := modelPaused(probeErr); !ai.IsPaused(probeErr) || !paused || quota != tc.wantQuota {
 				t.Fatalf("purposeModel err = %v; IsPaused=%v modelPaused=(%v,%v), want quota=%v", probeErr, ai.IsPaused(probeErr), paused, quota, tc.wantQuota)
 			}
-			devs.saw = nil
+			devs.clearSaw()
 
-			f.pageTurns = true
 			f.setItems(turnPage("turn-1", "the work is finished", true)...)
 			agentTurn(s, f, proto.StatusWorking, "", 0)
 			agentTurn(s, f, proto.StatusDone, "the work is finished", 0)
 			waitFor(t, "immediate unjudged signal without deferred retries", func() bool { return len(f.notices()) == 1 })
 			turnsQuiet(t, s, todo.ID)
 
+			saw := devs.sawCalls()
 			judgeCalls := 0
-			for _, p := range devs.saw {
+			for _, p := range saw {
 				if strings.Contains(p.Prompt, "修登录崩溃") {
 					judgeCalls++
 				}
 			}
 			if judgeCalls != 1 {
-				t.Fatalf("codex inbox.judge model.run calls = %d (total=%d), want 1 (no inline or deferred retries)", judgeCalls, len(devs.saw))
+				t.Fatalf("codex inbox.judge model.run calls = %d (total=%d), want 1 (no inline or deferred retries)", judgeCalls, len(saw))
 			}
 			e, ok := s.turnOf(context.Background(), todo.ID)
 			if !ok || e.JudgeFailures != 0 || e.Signal == nil || e.Signal.Kind != sigUnjudged {
@@ -496,6 +487,109 @@ func TestSupervisedJudgeCodexQuotaAndRateLimitShortCircuitRetries(t *testing.T) 
 			n := entryLine(f.notices()[0])
 			if !strings.Contains(n, "signal=unjudged") || strings.Contains(n, "自动重判") {
 				t.Fatalf("expected immediate unjudged without exhausted-retry label, got:\n%s", n)
+			}
+		})
+	}
+}
+
+type settleTrackStore struct {
+	*profileTaskStore
+	mu      sync.Mutex
+	running map[string]bool
+	settled []string
+}
+
+func newSettleTrackStore() *settleTrackStore {
+	return &settleTrackStore{
+		profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}},
+		running:          make(map[string]bool),
+	}
+}
+
+func (s *settleTrackStore) StartTodoWork(_ context.Context, id string) error {
+	s.mu.Lock()
+	s.running[id] = true
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *settleTrackStore) SettleTodoWork(_ context.Context, id string, _ *db.TodoRun) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.settled = append(s.settled, id)
+	was := s.running[id]
+	s.running[id] = false
+	return was, nil
+}
+
+func (s *settleTrackStore) settledIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.settled...)
+}
+
+func TestReportingTaskOpenStopSettlesCanonicalExecution(t *testing.T) {
+	st := newSettleTrackStore()
+	f := newFakeHub()
+	f.sessions["box"] = nil
+	s := newQuietServiceOnHub(t, f, st, shortSuperviseTimings, Options{})
+	ctx := t.Context()
+	s.markReporter(ctx, "server", "reporter1")
+
+	args := json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"Audit the library tags"}`)
+	if _, err := s.runTool(ctx, "server", "reporter1", "agent_start", args); err != nil {
+		t.Fatal(err)
+	}
+	todo := onlyTodo(s)
+	if err := st.StartTodoWork(ctx, todo.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.setSessions("box", proto.Session{MachineID: "box", SessionID: todo.Agents[0].SessionID, Status: proto.StatusDone, State: proto.StateIdle})
+	s.applyTaskDone(ctx, todo, time.Now(), true, taskDoneCheck{Verdict: verdictNotDone, Reason: "More checks pending"}, nil)
+
+	if got := st.settledIDs(); len(got) != 1 || got[0] != todo.ID {
+		t.Fatalf("settled ids = %v, want [%s]", got, todo.ID)
+	}
+}
+
+func TestSupervisedStoppedSettlesCanonicalExecution(t *testing.T) {
+	unconfiguredErr := func() error {
+		_, err := ai.New(ai.Config{}).Chat(context.Background(), ai.Request{})
+		return err
+	}()
+	for _, tc := range []struct {
+		name       string
+		check      taskDoneCheck
+		err        error
+		outage     bool
+		wantSettle bool
+	}{
+		{name: "not_done", check: taskDoneCheck{Verdict: verdictNotDone, Reason: "checks incomplete"}, wantSettle: true},
+		{name: "non_outage_unsure", check: taskDoneCheck{Verdict: verdictUnsure, Reason: "ambiguous result"}, wantSettle: true},
+		{name: "unconfigured_judge", check: taskDoneCheck{}, err: unconfiguredErr, wantSettle: true},
+		{name: "outage_unsure_stays_running", check: taskDoneCheck{Verdict: verdictUnsure, Reason: "no reply", reasonKey: checkReasonNoReply}, outage: true, wantSettle: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newSettleTrackStore()
+			s, f, todo := newSupervisedServiceOn(t, st)
+			ctx := t.Context()
+			if err := st.StartTodoWork(ctx, todo.ID); err != nil {
+				t.Fatal(err)
+			}
+			sess := proto.Session{MachineID: "box", SessionID: todo.Agents[0].SessionID, Status: proto.StatusDone, State: proto.StateIdle}
+			if tc.outage {
+				sess.TurnError = "503 Service Unavailable: no eligible upstream account"
+				sess.TurnErrorCode = proto.TurnErrorUpstreamUnavailable
+			}
+			f.setSessions("box", sess)
+			s.superviseJudged(ctx, todoNow(s, todo.ID), time.Now(), tc.check, tc.err)
+
+			got := st.settledIDs()
+			if tc.wantSettle && (len(got) != 1 || got[0] != todo.ID) {
+				t.Fatalf("settled ids after %s = %v, want [%s]", tc.name, got, todo.ID)
+			}
+			if !tc.wantSettle && len(got) != 0 {
+				t.Fatalf("settled ids after %s = %v, want none", tc.name, got)
 			}
 		})
 	}

@@ -1,6 +1,6 @@
 {
   "name": "task_review",
-  "description": "Record a supervision verdict. accepted closes after delivery gate; user_check needs owner Pass. accepted(done): checks for every done_when; uncovered scope: needs_user or deferred_scope + follow_up_todo_id. Confirm findings first. needs_user: headline, recommend, why_owner, options, cost_of_waiting. parked: reason, waiting_on, evidence; queryable status: prefer evidence.watch (kind: watch, read-only), else a short timer-only wait. Non-main reviewers: accept/cancel only. Rules: persona-work references/task-review.md.",
+  "description": "Review done_when and findings. Uncovered scope: needs_user or deferred_scope. Waits: evidence.wake_on/.watch; else timer. Non-main: accept/cancel. Internal date delay: owner consent first. 方案/建议：开落地子待办或发卡问是否落地。",
   "input_schema": {
     "type": "object",
     "required": [
@@ -8,9 +8,27 @@
       "verdict"
     ],
     "properties": {
+      "links": {
+        "type": "array",
+        "maxItems": 4,
+        "items": {
+          "type": "object",
+          "required": [
+            "label",
+            "url"
+          ],
+          "properties": {
+            "label": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "todo_id": {
-        "type": "string",
-        "description": "task todo id"
+        "type": "string"
       },
       "verdict": {
         "type": "string",
@@ -28,7 +46,7 @@
       },
       "findings_review": {
         "type": "object",
-        "description": "read or confirm findings",
+        "description": "findings",
         "required": [
           "version"
         ],
@@ -58,19 +76,16 @@
                   }
                 },
                 "needs_user_todo_id": {
-                  "type": "string",
-                  "description": "needs_user child"
+                  "type": "string"
                 },
                 "wait_target": {
                   "type": "string"
                 },
                 "done_evidence": {
-                  "type": "string",
-                  "description": "proof"
+                  "type": "string"
                 },
                 "owner_drop_decision_id": {
-                  "type": "string",
-                  "description": "drop decision id"
+                  "type": "string"
                 }
               }
             }
@@ -84,32 +99,34 @@
           "substantive_new",
           "repeated_error",
           "low_roi_edge"
-        ],
-        "description": "rework kind"
+        ]
       },
       "checks": {
         "type": "array",
         "items": {
           "type": "object",
           "required": [
-            "criterion",
             "met"
           ],
           "properties": {
             "criterion": {
-              "type": "string"
+              "type": "string",
+              "description": "Exact text or unique prefix ending in … or ..."
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "1-based done_when index"
             },
             "met": {
               "type": "boolean"
             },
             "evidence": {
-              "type": "string",
-              "description": "proof or gap"
+              "type": "string"
             },
             "artifacts": {
               "type": "array",
               "maxItems": 8,
-              "description": "checked artifacts",
               "items": {
                 "type": "object",
                 "required": [
@@ -176,7 +193,7 @@
       },
       "visual_evidence": {
         "type": "object",
-        "description": "collapsed visual proof",
+        "description": "visual proof",
         "properties": {
           "screenshots": {
             "type": "array",
@@ -208,7 +225,7 @@
           "external_event",
           "date"
         ],
-        "description": "parked (req)"
+        "description": "parked (req); someone_else: prefer wake_on"
       },
       "until": {
         "type": "string",
@@ -228,8 +245,7 @@
           "priority",
           "acceptance",
           "only_owner_knows"
-        ],
-        "description": "owner reason"
+        ]
       },
       "options": {
         "type": "array",
@@ -243,13 +259,11 @@
           ],
           "properties": {
             "label": {
-              "type": "string",
-              "description": "button label"
+              "type": "string"
             },
             "leads_to": {
               "type": "string",
-              "maxLength": 80,
-              "description": "effect"
+              "maxLength": 80
             },
             "follow_up_message": {
               "type": "object",
@@ -279,7 +293,7 @@
                   "type": "string"
                 }
               },
-              "description": "bot send on pick"
+              "description": "bot send"
             }
           }
         },
@@ -291,7 +305,7 @@
       },
       "question_quote": {
         "type": "string",
-        "description": "verbatim Agent question"
+        "description": "Agent question"
       },
       "can_wait": {
         "type": "boolean",
@@ -306,8 +320,7 @@
         "maxItems": 6,
         "items": {
           "type": "string"
-        },
-        "description": "extra work"
+        }
       },
       "withdraw_needs_user": {
         "type": "boolean",
@@ -315,20 +328,18 @@
       },
       "user_check": {
         "type": "boolean",
-        "description": "owner Pass required"
+        "description": "owner Pass"
       },
       "deferred_scope": {
         "type": "string",
         "maxLength": 600,
-        "description": "deferred scope"
+        "description": "Accepted only. Without follow_up_todo_id: keep an open needs_user decision if user_check is false; else guided rejects, model-led advises."
       },
       "follow_up_todo_id": {
-        "type": "string",
-        "description": "follow-up for deferred_scope"
+        "type": "string"
       },
       "reversible": {
-        "type": "boolean",
-        "description": "recommend undoable"
+        "type": "boolean"
       },
       "evidence": {
         "type": "object",
@@ -347,13 +358,11 @@
               "external_event",
               "date",
               "watch"
-            ],
-            "description": "wait kind"
+            ]
           },
           "target": {
             "type": "string",
-            "maxLength": 200,
-            "description": "wait target"
+            "maxLength": 200
           },
           "wake": {
             "type": "string",
@@ -364,19 +373,18 @@
             "type": "string",
             "enum": [
               "external",
+              "internal",
               "owner"
             ],
-            "description": "owner: use needs_user"
+            "description": "internal date: consent; owner: needs_user"
           },
           "url": {
             "type": "string",
-            "maxLength": 2000,
-            "description": "PR/MR or event URL"
+            "maxLength": 2000
           },
           "interaction_id": {
             "type": "string",
-            "maxLength": 200,
-            "description": "pending request id"
+            "maxLength": 200
           },
           "pr_event": {
             "type": "string",
@@ -433,7 +441,7 @@
                 "maxLength": 2048
               }
             },
-            "description": "Prefer read-only status checks: {machine: computer, command: gh run view 42 --json status, trigger: changed}"
+            "description": "read-only check"
           },
           "deploy_contains": {
             "type": "object",
@@ -479,8 +487,7 @@
               },
               "url": {
                 "type": "string",
-                "maxLength": 2000,
-                "description": "sent-message URL"
+                "maxLength": 2000
               },
               "sender": {
                 "type": "string",
@@ -488,8 +495,7 @@
               },
               "sent_at": {
                 "type": "string",
-                "format": "date-time",
-                "description": "sent time"
+                "format": "date-time"
               },
               "request": {
                 "type": "string",
@@ -502,7 +508,7 @@
                 ]
               }
             },
-            "description": "sent request"
+            "description": "sent"
           },
           "ready": {
             "type": "boolean",
@@ -510,6 +516,36 @@
               true
             ],
             "description": "PR ready"
+          },
+          "wake_on": {
+            "type": "object",
+            "required": [
+              "source",
+              "chat"
+            ],
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": [
+                  "lark",
+                  "larkx",
+                  "larkcli"
+                ]
+              },
+              "chat": {
+                "type": "string"
+              },
+              "thread": {
+                "type": "string"
+              },
+              "from": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "someone_else: wake on reply (from req in groups)"
           },
           "reply": {
             "type": "object",
@@ -544,15 +580,13 @@
                 "type": "string"
               },
               "person_open_id": {
-                "type": "string",
-                "description": "expected person"
+                "type": "string"
               },
               "chat_id": {
                 "type": "string"
               },
               "thread_id": {
-                "type": "string",
-                "description": "topic id"
+                "type": "string"
               },
               "request_message_id": {
                 "type": "string"
@@ -561,7 +595,7 @@
             "description": "exact lark-cli ids"
           }
         },
-        "description": "parked: prefer kind=watch for queryable config, releases, CI, PRs or approvals"
+        "description": "parked: watch polls; wake_on for replies"
       }
     }
   }

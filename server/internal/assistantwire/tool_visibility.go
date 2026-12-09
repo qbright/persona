@@ -27,6 +27,8 @@ const (
 	NodeMCPVisibilityInvalidate = "mcp.visibility.invalidate"
 	ToolVisibilityRoute         = "/api/v1/assistant/tool-visibility"
 	MCPWorkSearchTool           = "work_tools_search"
+	// ToolSetDesktop narrows MCP tool discovery to the Antigravity Desktop allowlist.
+	ToolSetDesktop = "desktop"
 )
 
 func init() {
@@ -135,6 +137,8 @@ type MCPToolsReply struct {
 	Revision  string       `json:"revision,omitempty"`
 	Unchanged bool         `json:"unchanged,omitempty"`
 	OpIDDedup bool         `json:"op_id_dedup,omitempty"`
+	// ToolLanguage identifies the owner locale used to localize a full catalog reply.
+	ToolLanguage string `json:"tool_language,omitempty"`
 	// Folding is true when the manager applied the ST1 scene-core folding decision (assistant.tool_folding on and
 	// the scene's list exceeds its core budget). Older nodes and the ST1 MCP server ignore it; ST2's personad mcp
 	// advertises the fixed core plus the persona_tools_search/persona_tool_call meta-tools when it is set.

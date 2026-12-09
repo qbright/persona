@@ -16,7 +16,7 @@ import { backToInboxList } from "../../lib/inbox-nav";
 import { canAddInboxTodo, useInboxWorkScope } from "../../lib/inbox-work";
 import { InboxViewMemoryContext, useInboxViewMemory } from "../../lib/inbox-view-memory";
 import { t } from "../../i18n";
-import { Button, cx, IconButton, Loading, Spinner } from "../../ui/atoms";
+import { Button, cx, IconButton, PageLoading, Spinner } from "../../ui/atoms";
 import { Segmented } from "../assistant/parts";
 import { navigate } from "../../lib/router";
 import { DetailPlaceholder, InboxDetail } from "./InboxDetail";
@@ -79,7 +79,7 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
     if (id && loaded && !item) void loadRoutedItem(id, manager);
   }, [id, manager, loaded, item]);
   // a new mail is the current assistant's (docs/assistant/managers.md "Clients"): its own mail accounts, sent through it
-  const scope = useScope();
+  const scope = useScope("installed");
   const showTodoShortcut = canAddInboxTodo(useInboxWorkScope()(item ? item.manager : manager ?? scope.id));
   const composer = scope.several ? otherManager(scope.id) : undefined;
   // Inbox scopes (#21259, lib/inbox-scopes.ts): the current assistant's, read here rather than in the list, which is drawn
@@ -140,8 +140,8 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [id]);
-  // J / K: the next and previous row of the list as drawn (folded sections and groups have none); with nothing open,
-  // the first. ?: the keys. Not while selecting.
+  // J / K: the next and previous row of the list as drawn. A folded chat stack is a stop for its disclosure button.
+  // With nothing open, start at the first row. ?: the keys. Not while selecting.
   useEffect(() => {
     if (picking || history) return;
     const onKey = (e: KeyboardEvent) => {
@@ -152,13 +152,23 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
         return;
       }
       if (does !== "next" && does !== "previous") return;
-      const rows = [...(listBox.current?.querySelectorAll<HTMLElement>("[data-item]") ?? [])].filter((r) => r.querySelector(":scope > a"));
+      const disclosure = "[data-inbox-chat-toggle]";
+      const rows = [...(listBox.current?.querySelectorAll<HTMLElement>(`[data-item], ${disclosure}`) ?? [])].filter((r) =>
+        !r.closest("[inert]") && (r.matches(disclosure) ? r === document.activeElement || r.getAttribute("aria-expanded") === "false" : r.querySelector(":scope > a")));
       if (!rows.length) return;
       e.preventDefault();
-      const at = id ? rows.findIndex((r) => r.dataset.item === id && sameManager(r.dataset.manager, manager)) : -1;
+      const focused = rows.findIndex((r) => r === document.activeElement && r.matches(disclosure));
+      const at = focused >= 0 ? focused : id ? rows.findIndex((r) =>
+        (r.dataset.item === id && sameManager(r.dataset.manager, manager)) || r.hasAttribute("data-contains-selection")) : -1;
       const row = at < 0 ? rows[0] : rows[does === "next" ? Math.min(at + 1, rows.length - 1) : Math.max(at - 1, 0)];
       if (row === rows[at]) return;
-      row.querySelector<HTMLAnchorElement>(":scope > a")?.click();
+      if (row.matches(disclosure)) row.focus({ preventScroll: true });
+      else {
+        const link = row.querySelector<HTMLAnchorElement>(":scope > a");
+        // A disclosure can have held the focus even when the detail pane didn't move with it.
+        if (focused >= 0) link?.focus({ preventScroll: true });
+        link?.click();
+      }
       row.scrollIntoView?.({ block: "nearest" });
     };
     window.addEventListener("keydown", onKey);
@@ -202,8 +212,9 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
           </>
         )}
       </header>
+      {/* while the History tab's code loads: the page loading, after 250 ms so a quick load does not flash it (#23823) */}
       {history ? (
-        <Suspense fallback={<div className="flex flex-1 justify-center py-12"><Loading /></div>}>
+        <Suspense fallback={<PageLoading className="min-h-0 flex-1" />}>
           <InboxHistory focus={focus} reload={historyReload} />
         </Suspense>
       ) : (

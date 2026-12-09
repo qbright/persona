@@ -267,7 +267,7 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
           <p className="mb-3 text-submeta leading-relaxed text-ink-3">{t("settings-modelconfiguration.advanced_overrides_hint")}</p>
           <div>
             {advancedGroups.map(([group, purposes]) => (
-              <Group key={group} title={group} footer={purposes.some((p) => p.id === "assistant") ? t("settings-modelconfiguration.schedule_default") : undefined}>
+              <Group key={group} title={group} toc={advancedOpen} footer={purposes.some((p) => p.id === "assistant") ? t("settings-modelconfiguration.schedule_default") : undefined}>
                 {purposes.map((p) => (
                   <PurposeRow
                     key={p.id}
@@ -323,6 +323,9 @@ function PurposeRow({ purpose: p, providers, sourceName, category, onOpen, onRes
     return () => document.removeEventListener("pointerdown", close);
   }, [help]);
   const inheritance = agentsOverride(p) ? (overridden(p.override) ? agentsOverrideStatus(p.override) : t("settings-modelconfiguration.lark_headless_inheritance"))
+    : p.id === "lark.agent" && p.parent === "assistant" ? (overridden(p.override)
+      ? t("settings-modelconfiguration.separately_configured")
+      : t("settings-modelconfiguration.follows_conversation_defaults"))
     : category ? categoryStatus(p.override, category)
     : p.inherited_from ? t("settings-modelconfiguration.follows", { name: sourceName(p.inherited_from) ?? "" })
     : !p.status ? t("settings-modelconfiguration.custom") : "";
@@ -498,7 +501,9 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
   const followsAgents = !!p && agentsOverride(p);
   // a use set apart from its category (#7980): follows it by name, and goes back to it
   const category = p && !followsAgents && catalog ? followedCategory(p, catalog) : undefined;
-  const follow = followsAgents ? t("settings-modelconfiguration.follow_agents") : category ? t("settings-modelconfiguration.follow_category", { name: category.name }) : "";
+  const follow = followsAgents ? t("settings-modelconfiguration.follow_agents")
+    : p?.id === "lark.agent" && p.parent === "assistant" ? t("settings-modelconfiguration.follow_conversation_defaults")
+    : category ? t("settings-modelconfiguration.follow_category", { name: category.name }) : "";
   const onlyClaudeID = useId();
   const writable = p && (["provider", "model", "effort"] as const).some((field) => supportsField(p, field));
   // The Direct API editor (model discovery, efforts by model, draft test: #6887) is for a direct API category's own
@@ -571,7 +576,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
     ? sameParentProvider ? parent?.effective?.effort : undefined
     : sameEffectiveProvider && !p?.override.effort ? p?.effective?.effort : undefined;
   const inherited: ModelBinding = { model: inheritedModel || (listProvider ? chosen?.model : undefined), effort: inheritedEffort };
-  const chatEffort = !directAPI && chosen?.kind === "api" && chosen.api === "chat"
+  const apiEffort = !directAPI && chosen?.kind === "api" && (chosen.api === "chat" || chosen.api === "responses")
     ? directEffortState(chosen, [], effortModel) : undefined;
   const effectiveAgent = providerAgent(effectiveProvider, p?.effective?.provider);
   const chosenAgent = (launcherList.provider === listProvider && launcherList.list?.agent) || providerAgent(chosen, runsOn);
@@ -838,7 +843,7 @@ function PurposeEditor({ manager, id, sourceName, catalog, onOpen, onProviders, 
             onChange={(orchestrator) => setDraft((d) => ({ ...d, orchestrator }))}
           />
         )}
-        {!directAPI && !unavailableHeadlessProvider && effortAllowed && !isOrchestratorModel && (chatEffort ? <DirectEffortSelect state={chatEffort} value={draft.effort} inherited={resolvedDefaultEffort} disabled={busy}
+        {!directAPI && !unavailableHeadlessProvider && effortAllowed && !isOrchestratorModel && (apiEffort && (chosen?.api === "chat" || apiEffort.known) ? <DirectEffortSelect state={apiEffort} value={draft.effort} inherited={resolvedDefaultEffort} disabled={busy}
           onChange={(effort) => setDraft((d) => ({ ...d, effort }))} /> : <LauncherEffortSelect
           {...launcherBinding} defaultEffort={launcherBinding.defaultEffort || resolvedDefaultEffort} className={inputClass} disabled={busy || launcherList.status === "loading"}
           onChange={(effort) => setDraft((d) => ({ ...d, ...launcherBinding.pickEffort(effort) }))} />)}

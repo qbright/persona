@@ -1,7 +1,7 @@
-// Settings v2 Memory page (#23508):
-// Consolidates editable memory cards, automatic memory preferences (dreaming,
-// standing memory budget, task lessons), saved prompts, skills, and direction notes
-// with crisp L2 headings and zero fragmented single-switch cards.
+// Settings v2 Memory page (#23508, #24153):
+// Consolidates About me (user-authored persistent prompt), automatic memory cards,
+// automatic memory curation policies (dreaming, standing memory budget, task lessons),
+// and legacy fallback direction notes (Skills & Saved Prompts live on SkillsPage).
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
@@ -9,18 +9,21 @@ import { api, credentialOwner, errorText, isAbort, subscribeCredentialOwner } fr
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { memoryEntries, type MemoryEntry, type MemoryFile } from "../../lib/memory";
 import { refreshAssistant } from "../../lib/store";
-import { Loading, toast } from "../../ui/atoms";
+import { Button, cx, Loading, toast } from "../../ui/atoms";
+import { textareaClass } from "../assistant/parts";
+import { aboutMeSaves } from "../settings/about-me-saves";
 import { MemoryDialog, MemoryRow } from "../settings/AssistantMemory";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { DirectionNotes, directionNotesDeps } from "../settings/DirectionNotes";
-import { SavedPrompts } from "../settings/SavedPrompts";
-import { Group, Row, RowFailed, settingsFieldClass, Switch } from "../settings/SettingsParts";
-import { SkillsGroup } from "../settings/Skills";
+import { MemoryDreams } from "../settings/MemoryDreams";
+import { Group, Row, RowFailed, settingsFieldClass, SettingsHint, Switch } from "../settings/SettingsParts";
 
 const STANDING_MEMORY_BYTES = [4096, 8192, 16384] as const;
 
 interface MemoryProfileState {
   manager?: string;
+  notes?: string;
+  notes_effective?: string;
   memory_dreaming?: boolean;
   memory_extension_standing_bytes?: number;
   task_lessons?: boolean;
@@ -40,6 +43,7 @@ export function MemoryPage({ manager, onOpenPermissions }: MemoryPageProps) {
         <MemoryPageInner
           key={JSON.stringify([target, owner])}
           manager={target}
+          owner={owner}
           onOpenPermissions={onOpenPermissions}
         />
       )}
@@ -49,19 +53,23 @@ export function MemoryPage({ manager, onOpenPermissions }: MemoryPageProps) {
 
 function MemoryPageInner({
   manager,
+  owner,
   onOpenPermissions,
 }: {
   manager: string;
+  owner: string;
   onOpenPermissions: () => void;
 }) {
   useModuleStates();
   const [info, setInfo] = useState<MemoryProfileState | null>(null);
+  const [profileError, setProfileError] = useState("");
   const [files, setFiles] = useState<MemoryFile[] | null>(null);
   const [memoryError, setMemoryError] = useState("");
   const [open, setOpen] = useState<MemoryEntry | null>(null);
   const [dreamingBusy, setDreamingBusy] = useState(false);
   const [standingBusy, setStandingBusy] = useState(false);
   const [lessonsBusy, setLessonsBusy] = useState(false);
+  const [notesSaves] = useState(() => aboutMeSaves(manager, owner));
   const profileAbort = useRef<AbortController | null>(null);
   const memoryAbort = useRef<AbortController | null>(null);
 
@@ -80,12 +88,13 @@ function MemoryPageInner({
     profileAbort.current?.abort();
     const ac = new AbortController();
     profileAbort.current = ac;
+    setProfileError("");
     scopedApi<MemoryProfileState>("/assistant", { signal: ac.signal }).then(
       (r) => {
         if (!ac.signal.aborted) setInfo(r);
       },
-      () => {
-        // Optional memory preference fields stay omitted if the hub does not expose them.
+      (e) => {
+        if (!ac.signal.aborted && !isAbort(e)) setProfileError(errorText(e));
       },
     );
   }, [scopedApi]);
@@ -173,9 +182,35 @@ function MemoryPageInner({
     typeof info?.memory_extension_standing_bytes === "number" ||
     typeof info?.task_lessons === "boolean";
   const hideDirections = info?.tasks_kernel === true && moduleOn("task-workspace");
+  const originalNotes = info?.notes ?? info?.notes_effective ?? "";
+  const usingHubNotes = Boolean(info && info.notes === undefined && originalNotes);
 
   return (
     <>
+      <Group
+        anchor="knows"
+        title={t("settings-assistantsettings.about_me")}
+        right={usingHubNotes ? <span className="text-submeta text-ink-3">{t("settings-assistantsettings.from_hub")}</span> : undefined}
+      >
+        {info ? (
+          <AboutMeEditor
+            notesSaves={notesSaves}
+            info={info}
+            onSaved={(notes) => setInfo((cur) => (cur ? { ...cur, notes, notes_effective: notes.trim() } : cur))}
+          />
+        ) : profileError ? (
+          <RowFailed
+            text={profileError}
+            retry={t("settings-assistantsettings.retry")}
+            onRetry={loadProfile}
+          />
+        ) : (
+          <div className="px-4 py-4">
+            <Loading />
+          </div>
+        )}
+      </Group>
+
       <Group
         anchor="memory-files"
         title={t("settings-assistantsettings.memory")}
@@ -209,19 +244,24 @@ function MemoryPageInner({
       {hasMemoryOptions && info && (
         <Group anchor="memory-dreaming" title={t("settings-v2.section_memory_curation")}>
           {typeof info.memory_dreaming === "boolean" && (
-            <Row
-              anchor="memory-dreaming-switch"
-              label={t("settings-assistantsettings.memory_dreaming")}
-              hint={t("settings-assistantsettings.memory_dreaming_hint")}
-              wrapHint
-            >
-              <Switch
-                on={info.memory_dreaming}
-                disabled={dreamingBusy || readOnly}
-                onChange={(on) => void setMemoryDreaming(on)}
+            <>
+              <Row
+                anchor="memory-dreaming-switch"
                 label={t("settings-assistantsettings.memory_dreaming")}
-              />
-            </Row>
+                hint={t("settings-assistantsettings.memory_dreaming_hint")}
+                wrapHint
+              >
+                <Switch
+                  on={info.memory_dreaming}
+                  disabled={dreamingBusy || readOnly}
+                  onChange={(on) => void setMemoryDreaming(on)}
+                  label={t("settings-assistantsettings.memory_dreaming")}
+                />
+              </Row>
+              <MemoryDreams manager={manager} owner={owner} saving={dreamingBusy} readOnly={readOnly}
+                onMemoryChanged={() => void loadMemory()} />
+              <SettingsHint>{t("settings-assistantsettings.memory_dreaming_footer")}</SettingsHint>
+            </>
           )}
           {typeof info.memory_extension_standing_bytes === "number" && (
             <Row
@@ -269,10 +309,6 @@ function MemoryPageInner({
         </Group>
       )}
 
-      <SavedPrompts />
-
-      <SkillsGroup manager={manager} />
-
       {!hideDirections && <DirectionNotes deps={directionNotes} onOpenPermissions={onOpenPermissions} />}
 
       {open && (
@@ -285,5 +321,106 @@ function MemoryPageInner({
         />
       )}
     </>
+  );
+}
+
+/** "About me": persisted via aboutMeSaves on Save or when leaving with edits. */
+function AboutMeEditor({
+  notesSaves,
+  info,
+  onSaved,
+}: {
+  notesSaves: ReturnType<typeof aboutMeSaves>;
+  info: MemoryProfileState;
+  onSaved: (notes: string) => void;
+}) {
+  const original = info.notes ?? info.notes_effective ?? "";
+  const [text, setText] = useState(() => notesSaves.pending?.value ?? notesSaves.saved ?? original);
+  const [base, setBase] = useState(() => notesSaves.saved ?? original);
+  const [busy, setBusy] = useState(false);
+  const changed = text !== base;
+  const latest = useRef({ text, changed });
+  latest.current = { text, changed };
+  const editor = useRef({ generation: 0, mounted: false });
+  const onSavedRef = useRef(onSaved);
+  onSavedRef.current = onSaved;
+
+  const acknowledge = useCallback(
+    async (value: string, promise: Promise<boolean>, quiet: boolean, notify = true) => {
+      const generation = editor.current.generation;
+      if (editor.current.mounted) setBusy(true);
+      const current = () => notesSaves.current(generation) && (quiet || editor.current.mounted);
+      try {
+        if (!(await promise) || !current()) return;
+        if (editor.current.mounted) {
+          setBase(value);
+          onSavedRef.current(value);
+          void refreshAssistant().catch(() => {});
+        }
+        if (notify) {
+          toast(t(quiet ? "settings-assistantsettings.about_saved" : "settings-assistantsettings.saved_new_chats"), "ok");
+        }
+      } catch (e) {
+        if (current() && (notify || latest.current.text === value)) {
+          toast(t("settings-assistantsettings.about_save_failed", { error: errorText(e) }), "error");
+        }
+      } finally {
+        if (current() && editor.current.mounted) setBusy(false);
+      }
+    },
+    [notesSaves],
+  );
+
+  const save = useCallback(
+    (value = text, quiet = false) => acknowledge(value, notesSaves.save(value), quiet),
+    [acknowledge, notesSaves, text],
+  );
+
+  useEffect(() => {
+    editor.current = { generation: notesSaves.attach(), mounted: true };
+    const pending = notesSaves.pending;
+    if (pending) {
+      void acknowledge(pending.value, pending.promise, true, false);
+    } else if (notesSaves.saved !== undefined) {
+      setBase(notesSaves.saved);
+      onSavedRef.current(notesSaves.saved);
+    }
+    return () => {
+      editor.current.mounted = false;
+      const { text: value, changed: dirty } = latest.current;
+      if (dirty || (notesSaves.pending && notesSaves.pending.value !== value)) {
+        void acknowledge(value, notesSaves.save(value), true);
+      }
+      notesSaves.detach();
+    };
+  }, [acknowledge, notesSaves]);
+
+  return (
+    <div className="px-4 py-3">
+      <textarea
+        className={cx(textareaClass, "min-h-32")}
+        rows={5}
+        value={text}
+        aria-label={t("settings-assistantsettings.about_me")}
+        placeholder={t("settings-assistantsettings.about_placeholder")}
+        onChange={(e) => setText(e.target.value)}
+      />
+      <div className="mt-2.5 flex flex-wrap items-center gap-2.5">
+        <p className="min-w-0 flex-1 text-submeta leading-snug text-ink-3">
+          {t("settings-assistantsettings.about_note")}
+          {info.notes === undefined && original ? ` ${t("settings-assistantsettings.about_note_hub")}` : ""}
+        </p>
+        <div className="flex shrink-0 items-center gap-2">
+          {changed && (
+            <Button tone="quiet" disabled={busy} onClick={() => setText(base)}>
+              {t("settings-assistantsettings.revert")}
+            </Button>
+          )}
+          <Button tone="primary" busy={busy} disabled={!changed} onClick={() => void save()}>
+            {t("common.save")}
+          </Button>
+        </div>
+      </div>
+    </div>
   );
 }

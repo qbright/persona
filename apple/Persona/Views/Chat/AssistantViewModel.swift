@@ -24,7 +24,8 @@ nonisolated struct AssistantViewAttempt: Equatable, Sendable {
 @MainActor @Observable
 final class AssistantViewModel: ExtensionViewControlling {
     struct Deps {
-        var send: (AssistantViewSubmission) async throws -> ExtensionViewAction
+        /// Nil: the hub took the action without keeping an answer (`{"ok": true}`, #25910).
+        var send: (AssistantViewSubmission) async throws -> ExtensionViewAction?
         var recover: () async -> Void = {}
         var htmlOpen: (ExtensionAssistantHTMLActionInput) async throws -> ExtensionAssistantHTMLOpenResult = { _ in
             throw APIError(status: 400, message: String(localized: "The hub doesn't support HTML card links"))
@@ -38,7 +39,9 @@ final class AssistantViewModel: ExtensionViewControlling {
     }
     let key: String
     let scope: AssistantViewScope
-    let v14Runtime: ExtensionV14Runtime
+    private let rootRuntime: ExtensionV14Runtime
+    private var pageRuntimes: [String: ExtensionV14Runtime] = [:]
+    var v14Runtime: ExtensionV14Runtime { page.flatMap { pageRuntimes[$0] } ?? rootRuntime }
     private(set) var root: ExtensionView
     private(set) var version: Int64
     private(set) var path: [String] = []
@@ -54,7 +57,7 @@ final class AssistantViewModel: ExtensionViewControlling {
     init(key: String, scope: AssistantViewScope, view: ExtensionView, version: Int64 = 1,
          complete: Bool = true, registered: Bool = true, store: AssistantViewsStore = .shared, deps: Deps) {
         self.key = key; self.scope = scope; root = view; self.version = version
-        self.v14Runtime = ExtensionV14Runtime(view: view, readOnly: false)
+        self.rootRuntime = ExtensionV14Runtime(view: view)
         self.complete = complete; self.registered = registered; self.store = store; self.deps = deps
         rebuildDrafts(view, previous: nil)
     }
@@ -104,7 +107,16 @@ final class AssistantViewModel: ExtensionViewControlling {
         let resetModel = version > self.version && next.model != root.model
         pending = nil
         rebuildDrafts(next, previous: root)
-        v14Runtime.reconcile(with: next, resetModel: resetModel)
+        if !self.complete, !resetModel, next.model != root.model {
+            rootRuntime.mergeStreamModel(from: root.model, to: next.model)
+        }
+        rootRuntime.reconcile(with: next, resetModel: resetModel)
+        pageRuntimes = pageRuntimes.filter { next.pages?[$0.key] != nil }
+        for (key, runtime) in pageRuntimes {
+            if let pageView = next.pages?[key] {
+                runtime.reconcile(with: pageView, bindings: rootRuntime.bindings, resetModel: pageView.model != root.pages?[key]?.model)
+            }
+        }
         root = next; self.version = version; self.complete = complete
         path = Array(path.prefix { next.pages?[$0] != nil })
     }
@@ -207,9 +219,13 @@ final class AssistantViewModel: ExtensionViewControlling {
             return .init(url: url)
         }
         if let page = action.push?.page {
-            guard root.pages?[page] != nil else { return .init(error: String(localized: "The card's detail page no longer exists")) }
+            guard let pageView = root.pages?[page] else { return .init(error: String(localized: "The card's detail page no longer exists")) }
             guard path.count + 1 < Self.maxDepth else { return .init(error: String(localized: "Already at the card's deepest level")) }
-            path.append(page); return .init()
+            if pageRuntimes[page] == nil {
+                pageRuntimes[page] = ExtensionV14Runtime(view: pageView, bindings: rootRuntime.bindings)
+            }
+            path.append(page)
+            return .init()
         }
         if action.pop == true { back(); return .init() }
         guard action.reply != nil, registered, record == nil, attempt == nil else { return .init() }
@@ -221,9 +237,15 @@ final class AssistantViewModel: ExtensionViewControlling {
         let epoch = store.epoch
         guard store.begin(submission, scope: scope) else { return .init() }
         do {
-            let result = try await deps.send(submission)
+            let answered = try await deps.send(submission)
             guard store.epoch == epoch else { return .init() }
             changed = false
+            guard let result = answered else {
+                // Taken with no answer to keep (the progress card's sort, a sort record's Undo, #25910): nothing is
+                // locked, and the hub draws the card again (a loading line while Persona sorts).
+                store.finish(submission, scope: scope, error: nil, uncertain: false)
+                return .init()
+            }
             guard result.key == key, !result.clientMsgId.isEmpty,
                   store.receive(result, conversation: scope.conversation, group: scope.group) || record != nil else {
                 store.finish(submission, scope: scope, error: String(localized: "The submission result is incomplete. Sync the status and try again."), uncertain: true)
@@ -249,6 +271,12 @@ final class AssistantViewModel: ExtensionViewControlling {
                 guard store.epoch == epoch else { return .init() }
                 store.finish(submission, scope: scope, error: record == nil ? String(localized: "Chosen on another device. Syncing the result.") : nil, uncertain: record == nil)
                 return .init()
+            }
+            if let api = error as? APIError, api.status == 503, api.code == "hand_off_failed" {
+                // Nothing was handed on (the sort's hand-off to the main chat, #25910): the hub's words, and the card
+                // stays as it was, its button there to press again.
+                store.finish(submission, scope: scope, error: nil, uncertain: false)
+                return .init(error: api.localizedDescription)
             }
             let status = (error as? APIError)?.status ?? 0
             let uncertain = status == 0 || status >= 500
@@ -278,7 +306,10 @@ final class AssistantViewModel: ExtensionViewControlling {
             for component in section.items {
                 switch component {
                 case .button(let button): actions.append(button.action)
-                case .row(let row): if let action = row.action { actions.append(action) }
+                case .row(let row):
+                    if let action = row.action { actions.append(action) }
+                    // its menu's actions (a sort record's Undo, #25910): drawn, so sent
+                    actions.append(contentsOf: (row.actions ?? []).map(\.action))
                 case .segmented(let item): actions.append(item.action)
                 case .empty(let empty): if let button = empty.button { actions.append(button.action) }
                 case .graph(let graph): actions.append(contentsOf: graph.nodes.compactMap(\.action))

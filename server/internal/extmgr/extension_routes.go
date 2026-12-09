@@ -461,10 +461,13 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			// Defer the separate choice until the config save is accepted.
 			in.Config, meetings = volcConfigDraft(in.Config)
 		}
-		// Only an opted-in full editor may change entry lists. An immediate save can explicitly preserve them while
-		// still receiving the opted-in detail; older full-config drafts always preserve the hub's current arrays.
-		preserveLists := r.URL.Query().Get("entry_lists") != "1" || r.URL.Query().Get("preserve_entries") == "1"
-		cleared, err := reg.SaveConfig(r.Context(), p.Record.ID, in.Config, actor(r), preserveLists, revision)
+		// Only an opted-in full editor may change entry lists (entry_lists=1) or plain object lists (object_lists=1).
+		// An immediate save can explicitly preserve both while still receiving the opted-in detail; older full-config
+		// drafts always preserve the hub's current arrays.
+		preserveEntries := r.URL.Query().Get("preserve_entries") == "1"
+		preserveLists := r.URL.Query().Get("entry_lists") != "1" || preserveEntries
+		preserveObjects := r.URL.Query().Get("object_lists") != "1" || preserveEntries
+		cleared, err := reg.SaveConfigPreserving(r.Context(), p.Record.ID, in.Config, actor(r), preserveLists, preserveObjects, revision)
 		if err != nil {
 			var fe *extension.FieldError
 			if errors.As(err, &fe) {
@@ -724,8 +727,8 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 			hp = ps().get(id)
 		}
 		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/extensions/"+id)
-		// /transcription/ is the manager's only (transcription.go): a meeting's audio never comes from an app.
-		if hp == nil || hp.proxy == nil || hp.proc == nil || strings.HasPrefix(rest, "/-/") || transcriptionPath(rest) {
+		// /transcription/ and /meeting-audio/ are the manager's only: meeting audio never comes from an app.
+		if hp == nil || hp.proxy == nil || hp.proc == nil || strings.HasPrefix(rest, "/-/") || transcriptionPath(rest) || meetingAudioPath(rest) {
 			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
 			return
 		}

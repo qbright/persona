@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/testkit"
 	"os"
 	"regexp"
 	"slices"
@@ -150,10 +151,9 @@ func relayRefusalEnv(t *testing.T, refusal error) (*Service, *fakeHub, *[]string
 	return s, f, relayTries(f, "side1")
 }
 
-// A conversation that cannot take a message now, by a code (it is at work, compacting, away; its setup missing or too
-// old), keeps it queued: it is tried again on a later drain, never sooner than relayRetryGap after it failed, and goes
-// in once the conversation takes it.
+// Not-now refusals stay queued and retry after relayRetryGap; setup refusals notify the owner once.
 func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
+	testkit.Slow(t, "drains every relay failure code through the database (about 10 s)")
 	for _, code := range append(slices.Clone(relayBusyCodes), relaySetupCodes...) {
 		t.Run(code, func(t *testing.T) {
 			s, f := newQuietService(t)
@@ -185,8 +185,9 @@ func TestQueuedNotNowRefusalWaitsForTheGap(t *testing.T) {
 			if got := tries(); got[1].Sub(got[0]) < relayRetryGap {
 				t.Fatalf("tried again after %v, sooner than the gap", got[1].Sub(got[0]))
 			}
-			if s.queuedFor("conv1") != 1 || len(f.pushList()) != 0 || f.sentTo("conv2") != 0 {
-				t.Fatal("a refusal that only means not now left the queue or was reported")
+			wantPush := map[bool]int{true: 1}[slices.Contains(relaySetupCodes, code)]
+			if s.queuedFor("conv1") != 1 || len(f.pushList()) != wantPush || f.sentTo("conv2") != 0 {
+				t.Fatalf("unexpected refusal state: queued=%d pushes=%d wantPush=%d sender=%d", s.queuedFor("conv1"), len(f.pushList()), wantPush, f.sentTo("conv2"))
 			}
 			f.mu.Lock()
 			f.failAssistant = nil

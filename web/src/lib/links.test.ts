@@ -294,8 +294,13 @@ describe("where a link opens", () => {
       }
       expect(openSpy).not.toHaveBeenCalled();
 
-      // Same-origin /api/ download/media paths remain valid for <a href={linkHref(...)}>.
+      // Same-origin /api/ download/media paths and known in-app relative routes remain valid.
       expect(linkHref("/api/v1/media/1?token=t")).toBe("/api/v1/media/1?token=t");
+      expect(linkRoute("/reviews/rev_123")).toEqual({ kind: "page", path: "/reviews/rev_123" });
+      expect(linkHref("/reviews/rev_123")).toBe("/reviews/rev_123");
+      expect(opensInApp("/reviews/rev_123")).toBe(true);
+      openLink("/reviews/rev_123");
+      expect(vi.mocked(navigate).mock.calls.at(-1)).toEqual(["/reviews/rev_123"]);
       expect(linkHref("mailto:me@example.com")).toBe("mailto:me@example.com");
 
       // Valid external http(s) links open their normalized URL.
@@ -411,7 +416,7 @@ describe("reading a Feishu document", () => {
       expect(p).toContain("format=markdown");
       return { title: "T", markdown: "# T\n\nbody", authority: { copy: false } };
     };
-    expect(await readDoc(url, undefined, get)).toEqual({ kind: "markdown", title: "T", markdown: "# T\n\nbody", copy: false, partial: false });
+    expect(await readDoc(url, undefined, get)).toEqual({ kind: "markdown", title: "T", markdown: "# T\n\nbody", copy: false, partial: false, revision: expect.stringMatching(/^sha256:[a-f0-9]{64}$/) });
   });
 
   it("falls back to the JSON tree when export is forbidden", async () => {

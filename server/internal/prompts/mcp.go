@@ -81,7 +81,7 @@ func renderMCPTool(name, p string, data MCPData) (MCPTool, error) {
 	return MCPTool{Name: name, Description: desc, InputSchema: b.Bytes()}, nil
 }
 
-// SettingsV2Tool renders the opted-in persona_settings definition with its optional list filters.
+// SettingsV2Tool renders the Settings v2 definition with its optional list filters.
 func SettingsV2Tool(lang string) MCPTool {
 	tool, err := renderMCPTool("persona_settings", "mcp/assistant/persona_settings", MCPData{Lang: lang, SettingsV2: true})
 	if err != nil {
@@ -94,17 +94,26 @@ func SettingsV2Tool(lang string) MCPTool {
 // extension tool takes one.
 func ToolNames() []string { return slices.Sorted(maps.Keys(mcpTools())) }
 
-// Tool is the MCP tool named name (mcp/<scene>/<name>.md); an unknown name is a bug and panics.
-func Tool(name string, language ...string) MCPTool {
+// LookupTool returns the built-in MCP tool named name (mcp/<scene>/<name>.md), if it exists.
+func LookupTool(name string, language ...string) (MCPTool, bool) {
 	lang := ""
 	if len(language) > 0 {
 		lang = language[0]
 	}
 	t, ok := mcpForLanguage(lang)[name]
 	if !ok {
-		panic("prompts: no MCP tool " + name)
+		return MCPTool{}, false
 	}
 	t.InputSchema = bytes.Clone(t.InputSchema)
+	return t, true
+}
+
+// Tool is the MCP tool named name (mcp/<scene>/<name>.md); an unknown name is a bug and panics.
+func Tool(name string, language ...string) MCPTool {
+	t, ok := LookupTool(name, language...)
+	if !ok {
+		panic("prompts: no MCP tool " + name)
+	}
 	return t
 }
 

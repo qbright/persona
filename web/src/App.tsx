@@ -6,6 +6,7 @@ import { ApiError, clearTemporaryViewToken, errorText, getToken, handleUnauthori
 import { isViewLinkToken, openLinkedToken, takeToken } from "./lib/auth";
 import { useCloseOnBack } from "./lib/back-close";
 import { SCRIM_FADE, useLingers } from "./lib/lingers";
+import { PersonalTodosGate, TodosSplitGate } from "./views/TodosSplitGate";
 import { PageBoundary } from "./views/PageBoundary";
 import { PerAssistant } from "./views/PerAssistant";
 import { lazyDialog, OverlayBoundary, useOpened } from "./views/LazyOverlay";
@@ -29,6 +30,7 @@ import { resolveSessionLink, sessionLinkRoute, type SessionLink } from "./lib/se
 import { engineSwitchHome } from "./lib/engine-switch";
 import { askSubagentPanel, followChildSession, splitSubagentLink } from "./lib/subagent-link";
 import { href, inWorkView, navigate, onLinkClick, type Route, routePath, stripExtensionState, useRoute, withWorkView } from "./lib/router";
+import { endSplitDrag, readSplitDragPayload, useActiveSplitDrag } from "./lib/split-drag";
 import { agentChatKey, noteChatShown, personaChatKey } from "./lib/recent-chats";
 import { ago, sessionTitle, shortPath } from "./lib/format";
 import type { Session } from "./lib/types";
@@ -71,7 +73,7 @@ import { IncomingCallHost } from "./views/assistant/IncomingCallHost";
 import { NodePrompt } from "./views/NodePrompt";
 import { SidebarResize } from "./views/SidebarResize";
 import { SidebarRowHoverHost } from "./views/SidebarRowHover";
-import { closePanel, usePanel } from "./lib/panel";
+import { closePanel, usePanel, useSidePanelHost } from "./lib/panel";
 import { ExtensionNavPage } from "./views/extensions/ExtensionSlots";
 import { useExtensionPlace } from "./lib/extension-slots";
 import { AttentionSignals } from "./lib/attention-signals";
@@ -80,6 +82,7 @@ import { TextLookupHost } from "./text-lookup/host";
 import { openStartPage } from "./lib/start-page";
 import { conversationRoute, spacePage } from "./lib/conversation-page";
 import { useTrackTitle } from "./lib/tracks";
+import { homeSession } from "./lib/space-name";
 import { healthModuleOff, healthReadOnly } from "./lib/health-archive";
 import { connectModuleHub, moduleExtensionAt, moduleTitle, useModuleStates } from "./core/module-host";
 import { ModuleExtensionPage, ModulePage } from "./core/ModulePage";
@@ -108,16 +111,19 @@ const SidebarPeek = lazyPage(() => import("./views/SidebarPeek").then((m) => m.d
 const AgentsView = lazyPage(() => import("./views/agents/AgentsView").then((m) => m.AgentsView), { routes: ["agents"] });
 const AgentArchives = lazyPage(() => import("./views/agents/AgentArchives").then((m) => m.AgentArchives), { routes: ["agent-archives"] });
 const CompareRuns = lazyPage(() => import("./views/CompareRuns").then((m) => m.CompareRuns), { routes: ["compare"] });
+const SplitStage = lazyPage(() => import("./views/SplitStage").then((m) => m.SplitStage), { routes: ["split"] });
 const RequestPage = lazyPage(() => import("./views/RequestPage").then((m) => m.RequestPage), { routes: ["request"] });
 const WorkspaceBoard = lazyPage(() => import("./views/WorkspaceBoard").then((m) => m.WorkspaceBoard), { routes: ["workspace-board"] });
 const Machines = lazyPage(() => import("./views/Machines").then((m) => m.Machines), { routes: ["machines", "machine"] });
 const TerminalPage = lazyPage(() => import("./views/terminal/TerminalPage").then((m) => m.TerminalPage), { routes: ["terminal"] });
+const ShellPage = lazyPage(() => import("./views/terminal/ShellPage").then((m) => m.ShellPage), { routes: ["shell"] });
 // Lark opens this callback in a new navigation after authorization.
 const LarkOAuthReturn = lazyPage(() => import("./views/settings/LarkOAuthReturn").then((m) => m.LarkOAuthReturn));
 const AuthorizeBrowser = lazyPage(() => import("./views/AuthorizeBrowser").then((m) => m.AuthorizeBrowser), { routes: ["authorize-browser"] });
 const SubscriptionsPage = lazyPage(() => import("./views/subscriptions/SubscriptionsPage").then((m) => m.SubscriptionsPage), { routes: ["subscriptions"] });
 const SpacePage = lazyPage(() => import("./views/SpacePage").then((m) => m.SpacePage), { routes: ["space"] });
 const Settings = lazyPage(() => import("./views/Settings").then((m) => m.Settings), { routes: ["settings"] });
+const ReviewsPage = lazyPage(() => import("./views/ReviewsPage").then((m) => m.ReviewsPage), { routes: ["review-center"] });
 const SpaceExtensionEntry = lazyPage(() => import("./views/spaces/SpaceExtensionEntry").then((m) => m.SpaceExtensionEntry), { routes: ["track", "track-new"] });
 const Space = lazyPage(() => import("./views/spaces/Space").then((m) => m.Space), { routes: ["track"] });
 const History = lazyPage(() => import("./views/assistant/History").then((m) => m.History), { routes: ["history"] });
@@ -128,6 +134,8 @@ const Home = lazyPage(() => import("./views/Home").then((m) => m.Home), { routes
 const Inbox = lazyPage(() => import("./views/inbox/Inbox").then((m) => m.Inbox), { routes: ["inbox"] });
 const MessagesPage = lazyPage(() => import("./views/messages/Messages").then((m) => m.MessagesPage), { routes: ["messages"] });
 const StarredMessages = lazyPage(() => import("./views/StarredMessages").then((m) => m.StarredMessages), { routes: ["starred"] });
+const PublishedPages = lazyPage(() => import("./views/artifacts/PublishedPages").then((m) => m.PublishedPages), { routes: ["published"] });
+const ArtifactSignIn = lazyPage(() => import("./views/artifacts/ArtifactSignIn").then((m) => m.ArtifactSignIn));
 const Knowledge = lazyPage(() => import("./views/knowledge/Knowledge").then((m) => m.Knowledge), { routes: ["kb"] });
 const TodosView = lazyPage(() => import("./views/Todos").then((m) => m.TodosView), { routes: ["todos"] });
 const TasksBasicPage = lazyPage(() => import("./views/tasks/TasksBasicPage").then((m) => m.TasksBasicPage), { routes: ["tasks"] });
@@ -137,6 +145,7 @@ const NotFound = lazyPage(() => import("./views/NotFound").then((m) => m.NotFoun
 // A closed side panel is not part of startup. Keep it mounted after first use so its hooks preserve focus and layout.
 const SidePanel = lazyPage(() => import("./views/SidePanel").then((m) => m.SidePanel));
 function SidePanelHost() {
+  useSidePanelHost();
   const open = Boolean(usePanel());
   if (!useOpened(open)) return null;
   return (
@@ -216,6 +225,8 @@ export { openMergePRs, supersededFailedStarts, triage } from "./lib/todo-triage"
 if (typeof window !== "undefined" && window.personaDesktop?.setLive) void import("./lib/desktop-live-offers").then((m) => m.startDesktopOffers());
 
 export function App() {
+  const route = useRoute();
+  const isArtifactSignIn = route.name === "artifact-sign-in";
   const [authed, setAuthed] = useState(() => !linked?.token && Boolean(getToken()));
   const [joining, setJoining] = useState(() => Boolean(linked?.token));
   const [linkError, setLinkError] = useState("");
@@ -225,24 +236,49 @@ export function App() {
     if (!authed && !joining) openRestCatalogGate();
   }, [authed, joining]);
 
+  // One join at a time, shared by the load-time token and hashchange pastes (round-2 review finding 1). A second
+  // token pasted while the first join is in flight is still stripped from the address bar by the hashchange listener;
+  // only the redundant join is skipped here.
+  const joinInFlight = useRef(false);
+  const joinToken = useCallback(async (token: string) => {
+    if (!token || joinInFlight.current) return;
+    joinInFlight.current = true;
+    setLinkError("");
+    setJoining(true);
+    const viewLink = isViewLinkToken(token);
+    try {
+      await openLinkedToken(token);
+      setAuthed(true);
+    } catch (err) {
+      const msg = errorText(err);
+      const invalid = (err instanceof ApiError && (err.status === 401 || err.status === 403)) || msg === "invalid token";
+      setLinkError(invalid ? t(viewLink ? "app.view_link_expired" : "app.link_token_invalid") : msg);
+      setAuthed(Boolean(getToken())); // still signed in from before: stay in
+    } finally {
+      joinInFlight.current = false;
+      setJoining(false);
+    }
+  }, []);
+
+  // A token link present at load (the module scope already wiped it from the address bar before React ran).
   useEffect(() => {
     if (!linked?.token) return;
-    let live = true;
-    const viewLink = isViewLinkToken(linked.token);
-    openLinkedToken(linked.token)
-      .then(() => live && setAuthed(true))
-      .catch((err) => {
-        if (!live) return;
-        const msg = errorText(err);
-        const invalid = (err instanceof ApiError && (err.status === 401 || err.status === 403)) || msg === "invalid token";
-        setLinkError(invalid ? t(viewLink ? "app.view_link_expired" : "app.link_token_invalid") : msg);
-        setAuthed(Boolean(getToken())); // still signed in from before: stay in
-      })
-      .finally(() => live && setJoining(false));
-    return () => {
-      live = false;
+    void joinToken(linked.token);
+  }, [joinToken]);
+
+  // A token link pasted into the address bar of the already-open sign-in page changes only the fragment (UX review
+  // D7): the module-scope takeToken ran once at load and nothing reloads. Strip the token from the URL BEFORE the
+  // in-flight check so repeated pastes and empty `token=` fragments never leave a credential in the address bar.
+  useEffect(() => {
+    const onHashChange = () => {
+      const taken = takeToken(window.location.href);
+      if (!taken) return;
+      window.history.replaceState(window.history.state, "", taken.rest);
+      void joinToken(taken.token);
     };
-  }, []);
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [joinToken]);
 
   useEffect(() => {
     handleUnauthorized(() => {
@@ -266,21 +302,29 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!authed) return;
+    if (!authed || isArtifactSignIn) return;
     connect();
     // the managers' roster from the start (docs/assistant/managers.md "Clients"): what goes by the default waits for it
     watchRoster();
     return () => disconnect();
-  }, [authed]);
+  }, [authed, isArtifactSignIn]);
 
   return (
     <>
       {joining ? (
         <Joining />
       ) : authed ? (
-        <PageBoundary page="shell">
-          <Shell onSignIn={exitReadOnlyView} />
-        </PageBoundary>
+        isArtifactSignIn ? (
+          <PageBoundary page="artifact-sign-in">
+            <Suspense fallback={<PageLoading />}>
+              <ArtifactSignIn returnTo={route.returnTo} onSignIn={exitReadOnlyView} />
+            </Suspense>
+          </PageBoundary>
+        ) : (
+          <PageBoundary page="shell">
+            <Shell onSignIn={exitReadOnlyView} />
+          </PageBoundary>
+        )
       ) : (
         <PageBoundary page="login">
           <Suspense fallback={<PageLoading />}>
@@ -627,6 +671,32 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const workPaneAvailable = (at: { mid: string; sid: string }) => workPane.current?.mid === at.mid && workPane.current?.sid === at.sid;
   useShortcuts({ route, pane, narrow, toggleDrawer: toggle, closeDrawer: close, workPaneAvailable });
 
+  // Mod+Shift+M opens or exits Split Stage without colliding with reserved browser shortcuts.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || !e.shiftKey) return;
+      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "m") return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [data-shortcut-layer]')) return;
+      e.preventDefault();
+      if (route.name === "split") {
+        navigate({ name: "home" });
+      } else if (pane) {
+        void import("./lib/split-stage")
+          .then((m) => {
+            m.openSessionInSplitStage({ mid: pane.mid, sid: pane.sid });
+            navigate({ name: "split" });
+          })
+          .catch(() => {
+            navigate({ name: "split" });
+          });
+      } else {
+        navigate({ name: "split" });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pane, route.name]);
+
   useEffect(() => setDrawer(false), [route.name, pane ? pane.sid : route.name === "persona" ? route.sid : route.name === "agents" ? route.id : ""]);
   // a session's files / Git belong to that conversation: moving to another page closes them (a link and a task stay),
   // and coming back to it opens them again where they were (#5150, lib/panel-memory.ts); a Persona chat's panel too
@@ -642,6 +712,8 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   useSessionPanels(at, pane, chat);
 
   const trackTitle = useTrackTitle(route.name === "track" ? route.slug : "");
+  // a computer's home space is My terminals in the tab title too, never the node's label for it
+  const homeSpace = useStore((s) => route.name === "space" && (s.sessions[route.mid] ?? []).some((x) => x.space_name === route.space && homeSession(x)));
   const extensionPicked = useChosenManager();
   const extensionSwitchRef = useRef(extensionPicked);
   const switchedExtension = route.name === "extension" && !moduleExtensionAt(route.extension) && extensionSwitchRef.current !== extensionPicked;
@@ -653,9 +725,9 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   }, [extensionPicked, switchedExtension]);
   const extensionTitle = useExtensionPlace(route.name === "extension" ? route.extension : "", route.name === "extension" ? route.ui : "", extensionPicked ?? undefined)?.title;
   const title =
-    inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : pane ? agentTitle || "Agent" : route.name === "persona" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "messages" ? t("app.title_messages") : route.name === "starred" ? t("starred.title")
-      : route.name === "request" ? t("app.title_request") : route.name === "routines" ? t("app.title_routines") : route.name === "kb" ? t("app.title_kb") : route.name === "workspace-board" ? t("app.title_workspace_board") : route.name === "todos" ? t("app.title_todos") : route.name === "tasks" ? t("sidebar.nav_tasks") : route.name === "machines" || route.name === "machine" ? t("app.title_machines") : route.name === "space" ? route.space : route.name === "settings" || route.name === "lark-oauth" ? t("app.title_settings") : route.name === "authorize-browser" ? t("app.title_authorize_browser")
-      : route.name === "agents" ? t("app.title_agents") : route.name === "agent-list" ? "Agents" : route.name === "agent-archives" ? t("app.title_agent_archives") : route.name === "compare" ? t("app.title_compare_runs") : route.name === "extension" ? extensionTitle || t("app.title_extension") : route.name === "subscriptions" ? t("app.title_subscriptions") : route.name === "not-found" ? t("app.title_not_found") : t("app.title_home");
+    inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : route.name === "shell" ? t("sidebar.nav_shell") : pane ? agentTitle || "Agent" : route.name === "persona" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "messages" ? t("app.title_messages") : route.name === "starred" ? t("starred.title") : route.name === "published" ? t("sidebar.nav_published")
+      : route.name === "request" ? t("app.title_request") : route.name === "routines" ? t("app.title_routines") : route.name === "kb" ? t("app.title_kb") : route.name === "workspace-board" ? t("app.title_workspace_board") : route.name === "todos" ? t("app.title_todos") : route.name === "tasks" ? t("sidebar.nav_tasks") : route.name === "machines" || route.name === "machine" ? t("app.title_machines") : route.name === "space" ? (homeSpace ? t("lib-terminals.my_terminals") : route.space) : route.name === "settings" || route.name === "lark-oauth" ? t("app.title_settings") : route.name === "authorize-browser" ? t("app.title_authorize_browser")
+      : route.name === "agents" ? t("app.title_agents") : route.name === "agent-list" ? "Agents" : route.name === "agent-archives" ? t("app.title_agent_archives") : route.name === "compare" ? t("app.title_compare_runs") : route.name === "split" ? t("app.title_split") : route.name === "extension" ? extensionTitle || t("app.title_extension") : route.name === "subscriptions" ? t("app.title_subscriptions") : route.name === "review-center" ? t("app.title_reviews") : route.name === "not-found" ? t("app.title_not_found") : t("app.title_home");
 
   // never reached the hub: say so with a way to try again, instead of pages loading forever (kept through a retry); the
   // Agents list reads the same flag, so the two always agree
@@ -697,7 +769,11 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       main = <History origin={route.origin} onToggleSidebar={toggle} />;
       break;
     case "module":
-      main = <ModulePage key={route.module} route={route} onToggleSidebar={toggle} />;
+      main = (
+        <PersonalTodosGate route={route} onToggleSidebar={toggle}>
+          <ModulePage key={route.module} route={route} onToggleSidebar={toggle} />
+        </PersonalTodosGate>
+      );
       break;
     case "track": {
       // Health's existing data stays in the default panel without its module (including a core-only build), rather
@@ -721,6 +797,12 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     case "starred":
       main = <StarredMessages onToggleSidebar={toggle} />;
       break;
+    case "published":
+      main = <PublishedPages initialDraftId={route.draft} onToggleSidebar={toggle} />;
+      break;
+    case "review-center":
+      main = <ReviewsPage selectedId={route.id} onToggleSidebar={toggle} />;
+      break;
     case "routines":
       main = <Routines onToggleSidebar={toggle} />;
       break;
@@ -731,7 +813,11 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       main = <WorkspaceBoard onToggleSidebar={toggle} />;
       break;
     case "todos":
-      main = <TodosView selectedId={route.id} directionId={route.direction} manager={route.manager} view={route.view} mode={route.mode} date={route.date} onToggleSidebar={toggle} />;
+      main = (
+        <TodosSplitGate route={route}>
+          <TodosView selectedId={route.id} directionId={route.direction} manager={route.manager} view={route.view} mode={route.mode} date={route.date} onToggleSidebar={toggle} />
+        </TodosSplitGate>
+      );
       break;
     case "tasks":
       main = <TasksBasicPage selectedId={route.id} manager={route.manager} onToggleSidebar={toggle} />;
@@ -748,12 +834,18 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     case "compare":
       main = <CompareRuns id={route.id} onToggleSidebar={toggle} />;
       break;
+    case "split":
+      main = <SplitStage onToggleSidebar={toggle} />;
+      break;
     case "machine":
     case "machines":
       main = <Machines onToggleSidebar={toggle} />;
       break;
     case "terminal":
       main = <TerminalPage route={route} onToggleSidebar={toggle} onNewAgent={openNewAgent} />;
+      break;
+    case "shell":
+      main = <ShellPage route={route} onToggleSidebar={toggle} />;
       break;
     case "space":
       main = <SpacePage key={`${route.mid}/${route.workspace ?? route.space}`} workspaceId={route.workspace} mid={route.mid} space={route.space} onToggleSidebar={toggle} />;
@@ -777,7 +869,11 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         : <ExtensionNavPage key={`${extensionPicked ?? ""}/${route.extension}/${route.ui}`} extension={route.extension} ui={route.ui} state={switchedExtension ? "" : (route.state ?? "")} onToggleSidebar={toggle} />;
       break;
     case "not-found":
-      main = <NotFound onToggleSidebar={toggle} />;
+      main = (
+        <PersonalTodosGate route={route} onToggleSidebar={toggle}>
+          <NotFound onToggleSidebar={toggle} />
+        </PersonalTodosGate>
+      );
       break;
     default:
       main = <Home onToggleSidebar={toggle} />;
@@ -897,6 +993,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         </Collapse>
         <div className="relative min-h-0 flex-1">
           <PageBoundary page={href(route)}><Suspense fallback={<PageLoading />}><PerAssistant route={route}>{main}</PerAssistant></Suspense></PageBoundary>
+          {!narrow && route.name === "session" && <SingleChatSplitDropDock mid={route.mid} sid={route.sid} />}
         </div>
         {/* Settings › Advanced › Appearance › Phone navigation: Tab bar puts the four main places along the bottom (#16761) */}
         {narrow && phoneNav === "tabs" && <Suspense fallback={null}><PhoneTabBar route={route} /></Suspense>}
@@ -933,6 +1030,80 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       {window.personaDesktop?.setIslandState && <DesktopIslandSignals />}
       <TextLookupHost />
       <NodePrompt />
+    </div>
+  );
+}
+
+/** Edge drop dock shown ONLY while dragging a sidebar session over a single chat page so users can drag straight into Split Stage. */
+function SingleChatSplitDropDock({ mid, sid }: { mid: string; sid: string }) {
+  const drag = useActiveSplitDrag();
+  const [zone, setZone] = useState<"right" | "bottom" | null>(null);
+
+  useEffect(() => {
+    if (!drag) setZone(null);
+  }, [drag]);
+
+  if (!drag || drag.kind !== "session" || (drag.mid === mid && drag.sid === sid)) return null;
+
+  const dropTo = (region: "right" | "bottom") => (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const payload = readSplitDragPayload(e.dataTransfer);
+    setZone(null);
+    endSplitDrag();
+    if (!payload || payload.kind !== "session") return;
+    void import("./lib/split-stage")
+      .then((m) => {
+        m.splitWithTwoSessions({ mid, sid }, { mid: payload.mid, sid: payload.sid }, region);
+        navigate({ name: "split" });
+      })
+      .catch(() => {
+        navigate({ name: "split" });
+      });
+  };
+
+  return (
+    <div data-chat-split-drop-dock className="pointer-events-none absolute inset-0 z-30">
+      <div
+        data-chat-split-drop="right"
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          setZone("right");
+        }}
+        onDragLeave={() => setZone((z) => (z === "right" ? null : z))}
+        onDrop={dropTo("right")}
+        className={cx(
+          "pointer-events-auto absolute inset-y-3 right-3 flex items-center justify-center rounded-card border-2 border-dashed transition-all",
+          zone === "right"
+            ? "w-1/2 border-accent-ink bg-ai-tint backdrop-blur-sm"
+            : "w-32 border-accent-ink/60 bg-surface/90 backdrop-blur-sm",
+        )}
+      >
+        <span className="rounded-control border border-line bg-surface px-2.5 py-1 text-center text-xs font-medium text-ink shadow-card">
+          {t("app.split_drop_right")}
+        </span>
+      </div>
+      <div
+        data-chat-split-drop="bottom"
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          setZone("bottom");
+        }}
+        onDragLeave={() => setZone((z) => (z === "bottom" ? null : z))}
+        onDrop={dropTo("bottom")}
+        className={cx(
+          "pointer-events-auto absolute bottom-3 left-3 flex items-center justify-center rounded-card border-2 border-dashed transition-all",
+          zone === "bottom"
+            ? "right-3 h-1/2 border-accent-ink bg-ai-tint backdrop-blur-sm"
+            : "right-40 h-24 border-accent-ink/60 bg-surface/90 backdrop-blur-sm",
+        )}
+      >
+        <span className="rounded-control border border-line bg-surface px-2.5 py-1 text-center text-xs font-medium text-ink shadow-card">
+          {t("app.split_drop_bottom")}
+        </span>
+      </div>
     </div>
   );
 }

@@ -40,7 +40,7 @@
   "desc_inbox_triage": "Sorts and summarizes what comes into the Inbox and judges its importance. The same model reads why an agent stopped and judges what the AI twin takes up. Many small calls.",
   "desc_agent_delegate": "Decides whether an agent's question is yours to answer, and answers the ones that are not. A wrong answer goes straight to the agent.",
   "desc_inbox_agent": "The AI twin's runs: an agent handles an Inbox item and drafts the reply for you to send.",
-  "desc_lark_agent": "Agents you start by sending /agent in Lark.",
+  "desc_lark_agent": "Lark requests started by the trigger prefix (default /agent) or by mentioning yourself in your own message. Empty fields follow Conversation defaults.",
   "desc_inbox_judge": "Judges whether the AI twin should take up an Inbox item.",
   "desc_agent_triage": "Reads why an agent stopped: finished, waiting on something, or needing you.",
   "desc_info_tag": "Tags what a conversation says with categories such as health or money, so it is used only where it fits.",
@@ -190,5 +190,12 @@
   "perm_source_implicit_bypass": "Implicit fallback (no Global default set)",
   "perm_source_launcher_default": "Launcher default",
   "err_permission_mode_meeting_room": "In-meeting conversations run as a restricted guest and do not use permission mode",
+  "name_review_code": "Code review",
+  "desc_review_code": "Optional reviewer model for independent code reviews. Leave empty to use the reviewed Agent’s own launcher, or pick a different read-only-capable reviewer.",
+  "use_review_code": "Independent code reviews of Agent sessions",
+  "name_review_plan": "Plan & decision review",
+  "desc_review_plan": "Optional direct API reviewer for second opinions on task plans and owner decisions. Leave empty to keep plan and decision reviews off; runs without tools or main chat history.",
+  "use_review_plan": "Independent second opinions on task plans and decisions",
+  "err_permission_mode_review_code": "Independent code reviews always run in enforced read-only mode and do not use permission mode",
   "claude_api_warning": "Claude API account risk: Persona sends these API requests outside Claude Code. A gateway API key or Bearer token may hide Claude subscription OAuth upstream. Using subscription credentials this way may violate Anthropic terms and lead to account suspension or a ban. Access from unsupported regions, including mainland China, remains restricted even through a proxy. Use an official API key, Bedrock or Vertex where supported, or another provider available in your region. A successful connection test does not establish permitted use."
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -47,6 +48,7 @@ func (s *Service) inboxRoutes() {
 	s.inboxTaskLinkRoutes()
 	s.translateRoutes()
 	s.inboxScopeRoutes()
+	s.inboxSourceRoutes()
 	// Items of connectors (GitHub…) only go to apps that draw them (?sources=all): an older app would show a PR as
 	// a mail and send a reply as one. triage says how many new items wait for the model, and why (inbox_admit.go).
 	s.handle("GET /api/v1/inbox", func(w http.ResponseWriter, r *http.Request) {
@@ -54,12 +56,27 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		q := r.URL.Query()
-		all := q.Get("sources") == "all"
+		filter, err := inboxSourceFilter(q)
+		if err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		filtered := filter != (db.InboxSourceFilter{})
+		all := filtered || q.Get("sources") == "all"
 		if id := q.Get("scope"); id != "" { // always a whole scope (inbox_scope.go)
-			s.writeInboxScoped(w, r, all, id)
+			s.writeInboxScoped(w, r, all, id, filter)
 			return
 		}
 		omitFolded := q.Get("folded") == "omit"
+		if filtered {
+			items, asOf := s.inboxListWhere(all, func(it *InboxItem) bool {
+				return (!omitFolded || it.keepWithoutFoldedNoise()) && filter.Matches(it.Source, it.SourceLabel)
+			})
+			if s.projectInboxItems(w, r, items) {
+				apierr.WriteJSON(w, inboxListResponse{AsOf: asOf, Items: items, Triage: s.inboxTriage()})
+			}
+			return
+		}
 		if q.Has("since") { // only what changed since a list it had (inbox_delta.go)
 			s.writeInboxSince(w, r, inboxShape{all: all, lean: q.Get("chain") == "last", omitFolded: omitFolded}, q.Get("since"))
 			return
@@ -337,17 +354,15 @@ func inboxViewItem(it *InboxItem) inboxview.Item {
 	if it.Agent != nil {
 		agent = it.Agent.TodoID
 	}
-	return inboxview.NewItem(it.ExternalPath, forward, agent)
+	return inboxview.NewItem(it.ExternalPath, forward, agent).WithEntityContext(it.entityContext())
+}
+
+func (it *InboxItem) entityContext() inboxview.EntityContext {
+	return inboxview.NewEntityContext(it.Title, it.Where, it.Sender, it.AccountName, it.Preview)
 }
 
 func (s *Service) readInboxProjection(w http.ResponseWriter, r *http.Request, ids []string, hints inboxview.Hints) (map[string]assistantwire.InboxItemProjection, bool) {
-	var bindings func(context.Context, []assistantwire.ExternalRef) ([]assistantwire.ExternalBindingMatch, error)
-	if store, ok := s.store().(interface {
-		InboxTodoBindings(context.Context, []assistantwire.ExternalRef) ([]assistantwire.ExternalBindingMatch, error)
-	}); ok {
-		bindings = store.InboxTodoBindings
-	}
-	projected, err := inboxview.Project(r.Context(), inboxResponseLang(w, r), ids, hints, s.inboxTodoLinkReader(), bindings, s.inboxTodoSummaries)
+	projected, err := inboxview.Project(r.Context(), inboxResponseLang(w, r), ids, hints, s.inboxTodoLinkReader(), inboxview.BindingsReader(s.store()), s.inboxTodoSummaries)
 	if err != nil {
 		s.logf("inbox: read item associations: %v", err)
 		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, errInboxUnavailable)

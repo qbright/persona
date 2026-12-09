@@ -72,7 +72,7 @@ beforeEach(() => {
       if (roster === null) return reply(servedRoster);
       return new Promise((done) => (roster = () => done(reply(servedRoster))));
     }
-    if (/\/(plugins|extensions)\/example-wechat\/-\/\?entry_lists=1$/.test(url)) return reply(detail);
+    if (/\/(plugins|extensions)\/example-wechat\/-\/\?entry_lists=1(&object_lists=1)?$/.test(url)) return reply(detail);
     if (url.endsWith("/assistant/extension-trust")) return reply({ items: [grants[header ?? "assistant"]] });
     if (url.endsWith(`/assistant/extension-trust/${DETAIL.id}`) && init?.method === "PUT") {
       const grant = { extension: DETAIL.id, ...JSON.parse(String(init.body)) };
@@ -144,7 +144,7 @@ describe("another manager's extension page", () => {
     expect(calls.some((c) => c.url.includes("/assistant/external-source-policies") && c.header === "assistant")).toBe(true);
     expect(calls.some((c) => c.url.endsWith("/assistant/leaders") && c.header === "assistant")).toBe(true);
     expect(calls.filter((c) => c.url.endsWith("/assistant/extension-trust")).map((c) => c.header)).toEqual(["assistant"]);
-    const detail = calls.find((c) => /example-wechat\/-\/\?entry_lists=1$/.test(c.url));
+    const detail = calls.find((c) => /example-wechat\/-\/\?entry_lists=1(&object_lists=1)?$/.test(c.url));
     expect(detail?.header).toBe("assistant");
     expect(calls.find((c) => c.url.endsWith("/connectors"))?.header).toBe("assistant");
   });
@@ -281,7 +281,9 @@ describe("Settings › Integrations extension rows", () => {
     act(() => chooseManager("m-2"));
     act(() => root.render(<Integrations route={{ scope: integrationScope(), view: { kind: "list" }, filter: "all" }} onOpen={() => {}} onBack={() => {}} />));
     await flush();
-    expect(host.textContent).toContain(t("settings-integrations.projection_temporarily_unavailable"));
+    // the page's own reason is plain words: in the red line, nothing folded (DESIGN_SYSTEM.md 3.10.1, #24539)
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(t("settings-integrations.projection_load_error", { error: t("settings-integrations.projection_temporarily_unavailable") }));
+    expect([...host.querySelectorAll("button[aria-expanded]")].some((b) => b.textContent?.includes(t("ui-disclosure.raw")))).toBe(false);
     expect(host.querySelector("[data-integrations-empty]")).toBeNull();
     act(() => chooseManager("m-1"));
     await flush();

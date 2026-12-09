@@ -120,6 +120,22 @@ func IsSideConversation(text string) bool {
 	return sideConversationContextRe.MatchString(text) || sideConversationMarkerRe.MatchString(text)
 }
 
+// SentSource is the source of words one of Persona's conversations sends an Agent itself: agent_send, an interrupt's
+// next instruction, the owner's words a task card routes, a task's first prompt. A side conversation's when text
+// carries RenderSideConversation's wrapping, else another conversation's (conversation may be empty when the sender
+// is not one conversation). The block MessageSourceText makes of it tells the Agent's computer the line is not the
+// owner typing there (docs/assistant/owner-utterances.md), as an A2A delivery's does. nil for a slash command (/exit,
+// /compact…): a block in front would stop the runtime reading it as one, and a command is no one's words anyway.
+func SentSource(conversation, text string) *proto.MessageSource {
+	if strings.HasPrefix(strings.TrimSpace(text), "/") {
+		return nil
+	}
+	if IsSideConversation(text) {
+		return &proto.MessageSource{Kind: proto.SourceSideConversation, ConversationID: conversation}
+	}
+	return &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: conversation}
+}
+
 // ParseRelaySource recognizes only the complete canonical relay context, whichever of Persona's tools sent it
 // (relayBodyRe). A title, an emoji, or ordinary words alone never establish conversation provenance.
 func ParseRelaySource(text string) *proto.MessageSource {
@@ -171,12 +187,11 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 	}
 	if it.Role == "user" && it.Kind == proto.KindText && it.From == "" && strings.HasPrefix(it.ClientMsgID, proto.SegmentOnceIDPrefix+"relay-") {
 		// A logical segment can keep the delivery ID and the on-disk provenance even when the runtime does not echo Source.
-		if source, _ := sourceMetadata(it.Text); source != nil {
-			if source.Kind == proto.SourceSupervision {
+		// When the text carries an embedded relay_id, bind it to ClientMsgID so mismatched deliveries cannot spoof SourceSupervision.
+		relayID := RelayMessageID(it.Text)
+		if relayID == "" || it.ClientMsgID == proto.SegmentOnceIDPrefix+relayID {
+			if source, _ := sourceMetadata(it.Text); source != nil && source.Kind == proto.SourceSupervision {
 				return source
-			}
-			if source.Kind == proto.SourceNotice && IsRoutedCardInjected(ParseInjected(it.Text)) {
-				return &proto.MessageSource{Kind: proto.SourceSupervision}
 			}
 		}
 	}

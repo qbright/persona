@@ -14,8 +14,9 @@ and nothing else (`server/internal/assistant/ownerwords`, wired in `server/inter
 
 | Writer | When | The rule it reuses | Channel, source |
 | --- | --- | --- | --- |
-| A user line of a Persona conversation | when the chat search index reads it (`searchRead`, within seconds of the line for a working conversation), right after the index stores the page and under the same write fence | `chatsearch.IndexText`: not another session's (`From`), not a message Persona wrote for the model (`prompts.ParseInjected`), not one it delivered for someone else (`prompts.ItemSource`, `prompts.DeliveredSource`; #22046, #22100); then `source.NotOwnerWords` (`ownerwords/source`), which the weekly review's `OwnerWords` and `owner_messages` use too: no command, nothing injected | `persona`, `owner_app` |
+| A user line of a Persona conversation | when the chat search index reads it (`searchRead`, within seconds of the line for a working conversation), right after the index stores the page and under the same write fence | `chatsearch.IndexText`: not another session's (`From`), not a message Persona wrote for the model (`prompts.ParseInjected`), not one it delivered for someone else (`prompts.ItemSource`, `prompts.DeliveredSource`; #22046, #22100); then `source.NotOwnerWords` (`ownerwords/source`), which the weekly review's `OwnerWords` and `owner_messages` use too: no command, nothing injected; and nothing from a conversation an extension opened (`source.ExtensionOpened`: origin `extension` or `lark_agent`, or any `opened_by`, read from the origins book, `db.ConversationOrigins`, once a page has a line to keep, #24949), whose user lines are the extension's prompt and relays, not the owner's; nor from a guest conversation that answers someone else (`source.AnswersSomeoneElse`: every guest but a meeting's room, read from the guests book, `db.GuestConversations`, #25203), whose user lines are another person's or its opener's script whichever token opened it | `persona`, `owner_app` |
 | A message the owner's app sent an Agent | when the hub reports it (`session.user_spoke`), before it is delivered | `noteOwnerAgentInput` with `source.OwnerInput` (#22076): the app's own message route from one of the owner's paired devices (`OwnerInputApp`), no command, nothing carrying someone else's provenance | `persona`, `owner_app` |
+| A line typed into an Agent's session at a computer | when the computer's node reports it (`agents.owner_lines`, #22405: the node reads each user line its Agents' transcripts gain, with the marks it carries and the session whose tool call carried its words before it), once the manager asked that node for them on its connection (`ownerwords.Words.NodeConfigureCall`: a partial `node.configure` naming `owner_lines_v1`, only to a node that announced `nodeproto.OwnerLines`) | `source.ReportedLine`, owner_messages' rule for an Agent's line: no mark of another sender, a typed turn, none of the manager's own templates, not the send route (an app send is kept by the row above), no session's earlier tool call on that computer, nor on the assistant's own (where its conversations type into Agents with `agent_send`; asked with `sessions.senders`, a batch it cannot search fails and the node sends it again), and every transcript searched; only that is `owner_typed`, kept with the evidence rule `node_report` (`ownerwords.Words.NodeLines`, #25219) | `terminal`, `owner_typed` |
 
 Lines left out:
 
@@ -23,8 +24,14 @@ Lines left out:
   review's opening, Persona's own messages to the model, and sends through the Agent-message route (`personad agent
   send`), which cannot prove who wrote them (#22055);
 - the health space: the search index never reads it, and an app send to a health-space session is skipped;
-- Agent sessions' own transcripts: lines typed at a computer are step 3, reported by the node (`terminal`,
-  `owner_typed`);
+- Agent sessions' lines that are not the owner's typing: an Agent's, a relay, the system's, the send route's, and one
+  whose sender the node could not look for everywhere (`unverified`). What Persona's conversations send Agents
+  themselves carries its source, so the node marks it (#26538): `agent_send` and `agent_interrupt`'s next instruction
+  a message-source block (`prompts.SentSource`: another conversation's, or a side conversation's), as do the words a
+  task card routes to its Agent (the owner said them in the app, where they are kept once); a task's first prompt and
+  an `agent_send` resume go with a client message id and a `message_source`, as an A2A start does, their text
+  unchanged. A slash command goes bare. A script outside Persona that types into Agents can put the same block in
+  front of its words, naming itself (kind `scheduled_task`);
 - a conversation line without a time, and one older than the retention (the index reads a new conversation's whole
   history).
 
@@ -46,7 +53,7 @@ send the hub's `route` (`app`) and `principal` (`full_device`), the `client_msg_
 | `text` | the words, likely secrets masked, at most 8,000 characters |
 | `source`, `evidence` | `owner_app` or `owner_typed`, and what the rule saw |
 | `triage_state` | `pending`, `sorted` or `not_owner` |
-| `triage`, `triage_reason`, `triage_model`, `triage_prompt_version`, `triaged_at` | the latest triage: `task:<id>`, `new:<id>`, `not_task` or `unsure` |
+| `triage`, `triage_reason`, `triage_model`, `triage_prompt_version`, `triaged_at` | the latest triage: `task:<id>`, `new:<id>`, `suggest:<title>` (a new task suggested, #25296), `joins:<line>` (a line about a suggested task), `not_task` or `unsure` |
 | `corrected`, `corrected_at` | the owner's own correction, in the triage's form; a later triage never overwrites it |
 
 The item of a conversation line is its transcript item id. An app send has no transcript line yet when the hub reports
@@ -140,18 +147,49 @@ input, never a rule.
   `server/internal/prompts/assistant/owner_words_triage.md` (English, its reasons and titles in the owner's language);
   the user message is JSON data (`prompts.OwnerWordsTriageInput`): the lines oldest first with their time, channel,
   tab, directory, conversation and words (cut to 1,500 characters), for a Persona conversation's line the turn before
-  and after it from the chat search index, for a line sent to an Agent its lane, and where its session's lines of the
-  last day went; the 40 most recently updated open tasks (`todos` of item type `task`, not done) with their notes, project,
-  latest three lines and Agents' sessions; their projects; the lanes; and the owner's ten latest corrections.
-- **The answer**: one row per line, `{"id", "outcome": "attach" | "new" | "not_task" | "unsure", "task", "title",
-  "project", "lane", "reason"}`; an attach names an open task, or `new:<line>` to join the new task another line of the
-  batch opens. What a row means is the core `ownerwords/triage/sorting` (its adapter `sortingadapt`): a row holds only
+  it and its reply from the chat search index (`db.SearchTurnReply`, #24292: the assistant's last two items before the
+  owner's next message, each up to 800 characters, then that message; and how the conversation went on after it, `later` (`db.SearchLaterTurns`, #25154: the reply to that message, then up to two more of the owner's messages each with the assistant's last reply), so a matter the same conversation settled a few messages on is not a task; a board (a to-do that only collects a project's requests) takes a line only when no other task fits and the line is a new request for it (#25155); a line about an open task is attached even when
+  its reply finished it, work the reply handed to an Agent or wrote down is attached to that task, and only a line no
+  task fits is `not_task` when its reply finished it, a new task when work no task holds is left), for a line sent to
+  an Agent its lane, and where
+  its session's lines of the last day went; the time it is sorted (`sorted_at`: a task it opens lands on the owner's list
+  then, and a line written days before and dealt with then is not a task); the 80 most recently updated tasks open
+  while the batch's lines were written (`db.TriageTasks`, #24948: every `todos` row the owner or a client did not mark
+  `personal`, since most to-dos have no item type; made by an hour after the batch's latest line, or by the window run
+  itself, and not done before its earliest, so a past window is offered the tasks of its time, those done since
+  included, and a round the ones done since its lines; each by a short id of the batch's,
+  `t1`…, which the model copies back reliably where it miscopied a task's own hex id, #24292) with their notes, project,
+  when each was made and, if finished, when (#25154: a line about a to-do's matter belongs to it however long it has been open, and a line about a task's matter is attached even when its conversation settled it), latest three lines and Agents' sessions; their projects; the lanes; and the owner's ten latest corrections.
+- **The answer** (prompt version 7, #25964): `{"lines": {<line id>: {"decision": "attach" | "new" | "not_task" |
+  "unsure", "reason", …}}}`, each line under its own id with exactly the fields its outcome takes: an attach's
+  `task` (an open task, or `new:<line>` to join the new task another line of the batch opens), a new task's `title`,
+  `project` and `lane`. The batch's own JSON Schema (`triage/schema.go`) goes with the call as the model's strict
+  structured output (`ai.Request.Schema`: the Responses API's `text.format`, Chat Completions' `response_format`), so
+  the upstream holds the model to it while it writes: every line once and no other, a known outcome with its fields
+  only, an attach naming only an offered task or another line of the batch (never words: under prompt version 6, with
+  the shape asked for in the prompt only, 10 to 18 lines of a 400-line replay came back with the reason written into
+  `task`; never the line's own id: with one list for every line the model joined a line to itself where it meant to
+  open a task), a project and lane only offered ones or none. The outcome's field is named `decision` so that it is
+  first in every answer both as listed and alphabetically: a gateway measured wrote each object's fields in
+  alphabetical order, and as `outcome` it came after a new task's `lane`, so a model that began with it could never
+  answer "new" (none in 240 replayed lines). The Messages and Gemini protocols and a launcher's CLI
+  are sent no schema and follow the prompt, which asks for the same shape; an upstream that refuses the parameter is
+  asked once more without it (logged; the dry run counts those calls). What a row means is the core
+  `ownerwords/triage/sorting` (its adapter `sortingadapt`), which still checks what a schema cannot: a row holds only
   when its outcome is known, its parts are values (a reason, a one-line title of at most 120 characters, a task id) and
-  it names only what the batch offered. A line with no row, two rows, a row that does not hold, a field the row should
-  not have, or a whole answer that is not that object, is not sure, with the reason in the owner's language
-  (`assistant-owner_words`); never dropped. A failed call (no answer) leaves the batch pending for the next round.
+  it names only what the batch offered, a join only a line that opens a task. A line with no row, two rows, a row that
+  does not hold, a field the row should not have, or a whole answer that is not that object, is not sure, with the
+  reason in the owner's language (`assistant-owner_words`); never dropped. No second call asks again for those lines. A call that fails as the same call may not (`ai.Transient`: a stream that
+  stopped partway, a reset connection, an upstream's 5xx) is made again, three times at most, 5 and then 10 seconds
+  apart (#24292). A failed call (no answer) leaves the batch pending for the next round.
+- **New work is a suggestion** (#25296): the triage never creates a task. A line the model calls new work keeps
+  `suggest:<title>`, and a line about the same matter `joins:<the suggesting line>`; neither is on any task. A pending
+  suggestion (of the last 7 days, or of a window run's window) is offered to later batches as a task with
+  `"suggested": true`, so the same matter is not suggested twice. The owner adds it, or says it is not a task, on the
+  progress card's confirm page ("Progress"). In two real window runs the triage opened 39 tasks of which 38 were wrong;
+  a wrong task is one more thing on the owner's list to clear, a wrong suggestion one row they dismiss.
 - **What it writes**, one transaction per line (`db.SortOwnerUtteranceInto`): the verdict on the line (`task:<id>`,
-  `new:<id>`, `not_task`, `unsure`) with the reason, the model and `PromptVersion`; and in the Task Workspace's tables
+  `suggest:<title>`, `joins:<line>`, `not_task`, `unsure`) with the reason, the model and `PromptVersion`; and in the Task Workspace's tables
   (`server/internal/db/migrations/manager/20261204152717_task_workspace_owner_words.sql`, keyed by the Task Kernel's
   task id, as agreed in #19908):
   - `task_workspace_utterances`: the line's task, who attached it (`triage` or `owner`) and whether it opened the task;
@@ -175,10 +213,14 @@ It reads the window's lines as the backfill's dry run keeps them (so it needs no
 would, oldest first in batches of 20, with the tasks and links earlier batches would make kept in memory for the later
 ones, and writes nothing (the database opened read-only). It prints the counts per outcome (attached, opened, not a
 task, not sure and how many of those because the answer did not hold, left unsorted), the model calls and their tokens,
-and with `--rows` one JSON line per line for a hand check (its words, masked, cut to 300 characters). Without
+how many calls had the answer's schema refused by the upstream (their answers followed the prompt alone), and with
+`--rows` one JSON line per line for a hand check (its words, masked, cut to 300 characters). Without
 `--dry-run` the same command asks the running manager to sort the window for real ("Sorting a past window"). The dry
-run cannot see what the live triage would: the open tasks are those open now, not when each line arrived.
-`--concurrency N` (1 to 8, default 1) sorts N batches at once, for a run that must finish sooner; each batch then sees
+run is offered each batch's tasks as a window run is; what it cannot see is a task's notes and sessions as they were
+then.
+`--without-opened` leaves out the tasks the triage opened itself (`task_workspace_tasks`), so a window can be measured
+again after a real run as if that run had opened none (#24292). `--without-corrections` shows the model none of the owner's
+corrections, so lines corrected by hand can be measured against them without their answers among its examples (#25154). `--concurrency N` (1 to 8, default 1) sorts N batches at once, for a run that must finish sooner; each batch then sees
 only what the database holds, so a matter spanning two batches opens two tasks and the session hints start empty.
 
 A command cannot resolve the manager's own model (its keys are sealed for the running manager), so `--model-file`
@@ -195,7 +237,10 @@ personad assistant owner-utterances backfill --since 2026-11-20T00:00:00Z --unti
 
 (`persona-manager assistant owner-utterances …` runs the same code.) It reads the built-in manager's database as the
 other `assistant` commands do and fills the queue for the window from what the manager already stores: the chat search
-index's user lines (`assistant_search_items`, through `source.NotOwnerWords`) and the owner-input record
+index's user lines (`assistant_search_items`, through `source.NotOwnerWords`, none from a conversation an extension
+opened: `db.ConversationOrigins`, #24949, nor from a guest that answers someone else: `db.GuestConversations`, #25203;
+the guests book forgets such a guest 30 days after it started, so a window older than that cannot tell one) and the
+owner-input record
 (`session_work_events` of kind `owner_input`, `source.OwnerInputEvent`). Every line goes through the same masking and core checks as at arrival,
 and its evidence says `backfill`. Lines the stores never had are not found: a conversation the index has not read, an
 app send from before #22076. The index keeps no client message id or conversation title, so a backfilled
@@ -240,10 +285,10 @@ personad assistant owner-utterances correct --line 123 --not-task
   whole run, renewed every third of its ten minutes. While it runs no round sorts; while a round holds the lease it
   does not start (`409 triage_busy`; the command waits up to ten minutes for the round to end). One window run at a
   time per manager (`409 window_running`; the command follows the one of the same window).
-- **The limit**: `--max-new N` (30 by default, at most 500) is the most tasks one run opens. It stops before it would
-  open one more: that line and every line after it stay pending, for the main chat to look at the tasks it opened
-  first; running the same command again goes on from there. A rerun is idempotent: sorted lines are no longer pending,
-  and a task's id comes from its line, so a task is never opened twice.
+- **The limit**: `--max-new N` (30 by default, at most 500) is the most new tasks one run suggests. It stops before it
+  would suggest one more: that line and every line after it stay pending, for the main chat to look at the
+  suggestions first; running the same command again goes on from there. A rerun is idempotent: sorted lines are no
+  longer pending. The command prints the suggestions (`(suggested)` and the title) where it printed opened tasks.
 - **What the command prints**: how the run ended (`done`, `max_new`, or `failed`, `lease_lost`, `stopped`, which exit
   non-zero), the lines attached, the tasks opened (with their ids and titles), not a task, not sure (and how many of
   those because the answer did not hold), the window's lines left pending, the model calls and their input, cached
@@ -273,8 +318,9 @@ client already draws.
 **The rule**: code only collects, stores, keeps cursors, triggers, delivers and checks who calls. Whether a line was
 answered, how far a task got, whether it is done, stuck or waiting is a model's judgment from the original text: there
 is no rule such as "a finished turn means answered" or "quiet for a while means done". A response's `kind` and a task's
-state are the model's words, used only to order the card. Supervision stays as it is: a run reads supervision's
-conclusions (`todo_get`) and does not review acceptance again.
+state are the model's words: they order the card's lines and say what each row is about, but a task's row goes where
+the hub's own to-do view puts the task (#23246), never where the model's word would. Supervision stays as it is: a run
+reads supervision's conclusions (`todo_get`) and does not review acceptance again.
 
 - **Where it runs**: `server/internal/assistant/ownerwords/progress` (application), reached through
   `modapi.OwnerUtterancePort.OwnerWordsProgress()` (`modapi.OwnerWordsProgressPort`). Its only loop is the
@@ -290,7 +336,7 @@ conclusions (`todo_get`) and does not review acceptance again.
   waiting}`, `503` while unavailable). One run at a time: the background lease `owner-words-progress`.
 - Both progress triggers take the progress lease and run one triage round if the owner has opted in. They then
   **list** the open tasks
-  (`todos` of item type `task`) with new activity by cursors only: a linked session (`todo_agents`) whose `rev` moved
+  (`todos` not marked `personal`: most to-dos have no item type, #25158) with new activity by cursors only: a linked session (`todo_agents`) whose `rev` moved
   past the cursor the last run left (one no run read counts when it changed within a day), or a line of the owner's on
   the task from the last 7 days with no response yet. Newest activity first, at most 12 a run; the rest are named "not
   read yet" for the next run. A run nobody asked for with nothing to tell shows nothing. Otherwise it shows the card,
@@ -321,15 +367,49 @@ conclusions (`todo_get`) and does not review acceptance again.
   through the guards every unattended assistant conversation has: sending to other people, deleting, spending,
   merging and deploying are asked first.
 - **The card** ("While you were away", or "How your matters stand" when asked for; key `view_progress_<run>`) is drawn
-  by code from what is stored, in this order: a status line; waiting for your decision (the run's decisions, opening
-  its conversation; lines an Agent waits on the owner for; tasks waiting on them); your messages with no answer; done,
-  waiting for you to look; in progress (working and stuck, one line each); new tasks and unsure sorting. At most 5 rows
-  a section, the rest on a page of their own. The last section's "Review and confirm" opens a form: keep a task the
-  triage opened, or say it is not a task (its lines are corrected so and the task is closed); put an unsure line on one
-  of the latest open tasks, make it a new task, or call it not a task. **Apply** is served by the component, not the
+  by code from what is stored, in this order: a status line; waiting for your decision; your messages with no answer;
+  done, waiting for you to look; in progress; new tasks (each under a New task badge) and unsure sorting. A task's row
+  goes where its **to-do view** puts it (#23246; the host's `TaskViews`, the views the To-dos list has now, with the
+  to-dos they read), so the card counts the tasks the list and the main chat's chips count: waiting for your decision
+  while the view's section is `needs_you` (a quiet task left out, as the list's counts leave it out); in progress while
+  it is `working` or `waiting` (the counts' `in_progress`); done while its phase is `ready` (finished, nobody ticked it);
+  anywhere else (not started, put off, can wait) the task has no row but on the confirm page. The run's words stay as
+  each row's line. Under waiting for your decision come the run's decisions on those tasks (each row the question
+  itself with its options under it, opening its conversation), the lines an Agent waits on the owner for, and a row for
+  a task neither speaks for; a decision or line on a task that no longer needs the owner is handled and leaves the
+  card. In progress has one line a task, a stuck one (the run's word) under a Stuck badge in the caution tone. At most 5
+  rows a section, the rest on a page of their own. Each section has its icon and named color (blue your call, orange no
+  answer, green done, gray in progress, purple to sort), and the card carries its counts (`View.counts`, #23000): Your
+  call (by task), No reply, Done and To sort, each with its section's color and only when not zero, in the owner's
+  language. In progress is not counted: it asks nothing of the owner, and the main chat's chips count it with the
+  To-dos list's rule (#23240). The card's one entry number (`View.entry_count`, #25535) is what only it lists for the
+  owner's own hand, No reply plus To sort: the main chat's Summary capsule shows it (Your call is counted under Needs
+  you already, Done under the finished entries).
+- **Whether it still needs the owner's look** (`View.needs_look`, #23246) is the hub's, one answer on every device: true
+  while a counted row (Your call, No reply, Done, To sort) is on the card that was not on it when an app of theirs last
+  opened it, false once one does or when no counted row is left. A row is known by its section, words and link (a row
+  whose words changed is a new one); the state note keeps the counted rows as last drawn and as last opened. An app
+  that opens the card sends the card action `opened` (`POST /api/v1/assistant/conversations/{id}/views/{key}/actions`
+  with `{"action":"opened","client_msg_id":…}`, served by the component like Apply; `409 view_changed` for a card that is
+  no longer the newest); the card is drawn again without it. Clients only read the field.
+- **Kept current between runs**: on the loop's minute tick, while no run is under way and an app of the owner's is
+  online, the component draws the newest card again from what is stored and the tasks' views, and writes it only when
+  it reads differently (a digest of the drawn card in the state note). That is at most one card a minute: the reads of
+  a drawing (the open tasks, at most 300, their lines from the last 7 days, the rows to confirm, and the to-do views of
+  those tasks with the to-dos they read), and a write only on a change. So a decision answered elsewhere leaves the
+  card, and needs_look follows. The last section starts with the sort button ("Sorting with Persona") and counts every
+  item still to sort; its "Review and confirm" opens a form: add a task the triage suggested (a row with its title
+  under a Suggested badge and "From N of your messages; a task only once you add it";
+  left as it is by default), which creates it then with every line about it, or say it is not a task (those lines are
+  corrected so) (#25296); keep a task the triage opened before #25296, or say it is not a task (its lines are corrected
+  so and the task is closed); put an unsure line on one of the latest open tasks, make it a new task, or call it not a
+  task. **Apply** is served by the component, not the
   chat (`postViewAction` hands it the card's key), at once and without any model, through the queue's correction and
   "seen" paths; the card is drawn again with each settled row saying what became of it. A newer run's card replaces
-  the previous one, which says so. `view_update` refuses the card.
+  the previous one, which says so. `view_update` refuses the card. The card is pinned (`AssistantView.pin`, #23000).
+  The web draws it as the main chat's Summary entry, the capsule row's last, showing `entry_count` and opening the card in
+  a tray; in the transcript it is one line that opens the same tray (#25535). The iPhone does the same since #25581. A
+  client without either draws the card in the transcript where it was shown.
 - **What it keeps**: per line, `utterance_responses` (core, the manager's database; `ON DELETE CASCADE` from
   `owner_utterances`, so the queue's retention and a deleted conversation take it along): the summary, the kind, the
   basis (the run and how far it read each session), the run and when. Per task, on the Task Workspace's
@@ -337,7 +417,53 @@ conclusions (`todo_get`) and does not review acceptance again.
   (`server/internal/db/migrations/manager/20261204172000_owner_words_progress.sql`); a task the triage only attached
   lines to gets a row too, so `opened_by_words_at` may now be empty. The state note is the setting
   `assistant.owner_words_progress`: when the owner was last present, the read cursor per session, the last run, the
-  card (what its form offers and the rows settled) and the last run's note.
+  card (what its form offers, the rows settled, its counted rows as last drawn and as last opened, and a digest of its
+  last drawing) and the last run's note.
+
+## Sorting with Persona
+
+#25733. Audience: the owner, from the main chat. The card's last section lists what the triage could not settle, and
+settling it row by row on the confirm page is the slowest part of the card. Its first item is a button, "Let Persona
+sort these N" (N is every item to sort, at most 30): the main chat sorts them, settles what it is sure of and asks the
+owner about the rest. Code keeps the batch, checks each step's shape, lets a step create or close a task only on the
+owner's answer, writes it, records it with Undo and draws the card; what an item is about is the main chat's judgment.
+
+- **The count** is every item to sort (the tasks the triage opened that the owner has not seen, the suggestions and
+  the unsure lines of the last 7 days), not the at most 6 of each kind the confirm page offers.
+- **The button** is the card action `sort` on the actions route, served by the component as `apply` and `opened` are.
+  It answers `{"ok":true}` with no answer record, so a client keeps the card open for the next action (`409
+  view_changed` for a card that is no longer the newest or has nothing to sort). It keeps the batch on the state note
+  (`sort`: its items `i1`… and the 40 most recently updated open tasks `t1`…), draws the card with a loading line
+  ("Persona is sorting these N") in place of both buttons, and hands the batch to the main chat as the owner's own
+  request through the hand-off a personal to-do uses (`sendHandoff`, once per sort): a context block with the
+  instructions (`prompts/assistant/owner_words_sort.md`, English, in the owner's language for what Persona writes),
+  then the request in the owner's language (`assistant-owner_words.sort_request`). The queue of the owner's words
+  leaves that request out by its template (`source.NotOwnerWords`), so it never comes back as a line to sort. A
+  hand-off that fails takes the batch back and answers `503 hand_off_failed`; a tap while a sort is under way changes
+  nothing.
+- **The tools** (`task-workspace` module; each answers only the conversation the sort went to, for 7 days):
+  `workspace_sorting_items` (each item with the owner's words, when and where, the triage's reason, and the open
+  tasks), `workspace_sorting_apply {items: [{item, do, task, title, with, question, why}]}` and
+  `workspace_sorting_done`. Each step is checked and written on its own and answers a line. The main chat may on its
+  own call an item not a task, attach it to an open task (`t…`, or `new:<item>` for a task this sort created), keep a
+  task the triage opened, and mark an item as asked (its row then says Persona asked in the chat). It creates or closes
+  a task only on the owner's answer: `question` must be, word for word, a question of an `ask_user` card in that
+  conversation, asked since the sort began and answered by the owner in an app (not by a supervisor, a default or a
+  timeout; `db.Interactions`). The instructions ask for at most four questions a card and the tasks it would create as
+  one multi-select question.
+- **What it writes**: a step on the owner's answer is their correction, as the confirm page's; a step the main chat
+  took on its own is written as a triage verdict (model `persona-sort`, its reason), so the triage never shows it as
+  one of the owner's corrections among its examples. A created task gets an id of the item's line, the sort and how
+  many tasks the item made that were undone, with the item's lines (and `with`'s) on it.
+- **The record and Undo**: each step is a record entry on the card's note (`record`; it goes with the card, at most 7
+  days), listed on the page a row "Persona sorted N" opens, newest first, each with what became of it, whether on the
+  owner's answer, the reason, and Undo in its menu (the card action `undo:<entry>`). Undo puts back what the entry
+  changed: the line's triage verdict, or the owner's correction taken back (`db.RestoreOwnerUtterance`) with the
+  triage's link restored for a task it opened; a kept task is new again (`db.UnseeTaskWordsTask`); a closed task is
+  opened again; a created task is closed with the items put into it, unless its to-do view says someone started on
+  it (`409 task_started`). The item then waits again, on the card and in the sort.
+- **When it ends**: `workspace_sorting_done`, or 30 minutes without a call to its tools; the button is back for what
+  still waits, and an asked item can still be settled when the owner answers.
 
 ## Rolling upgrade
 

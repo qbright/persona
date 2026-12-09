@@ -1,3 +1,12 @@
+import { parseSettingsV2CategoryPage, settingsV2CategoryMeta } from './SettingsV2Registry.ts';
+import type { AssistantStripLayout } from './AssistantStripSwipe.ts';
+import {
+  computeStripBottomRoomVp,
+  PHONE_TAB_BAR_HEIGHT_VP,
+  shouldKeepStripBottomRoom,
+  shouldShowStripBottomBar
+} from './AssistantStripSwipe.ts';
+
 /**
  * Pure navigation, sheet, title, pane, and overlay state math extracted from Index.ets (#23046).
  *
@@ -35,6 +44,7 @@ export interface ShellOverlayFlags {
   readonly closeSpaceSheetOpen: boolean;
   readonly tokenUsageOpen: boolean;
   readonly navigationOrderSheetShown: boolean;
+  readonly phoneMoreShown?: boolean;
   readonly chatTitleMenuVisible: boolean;
   readonly chatBodyMenuVisible: boolean;
   readonly moduleMenuShown: boolean;
@@ -104,6 +114,7 @@ export function hasCompetingShellModalOverlay(f: ShellOverlayFlags): boolean {
     f.closeSpaceSheetOpen ||
     f.tokenUsageOpen ||
     f.navigationOrderSheetShown ||
+    Boolean(f.phoneMoreShown) ||
     f.messageLiftActive;
 }
 
@@ -152,9 +163,58 @@ export function computeCompactNavigationInsetVp(
   return Math.max(0, compactStatusInset - safeTopVp);
 }
 
-export function computeToastBottomOffsetVp(keyboardVp: number, safeBottomVp: number): number {
+export function normalizePhoneNavigationLayout(phoneNavigation: string): AssistantStripLayout {
+  if (phoneNavigation === 'merged' || phoneNavigation === 'tabs') return phoneNavigation;
+  return 'separate';
+}
+
+export function shouldKeepPhoneBarRoom(
+  phoneNavigation: string,
+  keyboardHeightPx: number,
+  bottomBarRendered: boolean = false
+): boolean {
+  return shouldKeepStripBottomRoom(
+    normalizePhoneNavigationLayout(phoneNavigation),
+    keyboardHeightPx > 0,
+    bottomBarRendered
+  );
+}
+
+export function computePhoneBottomBarRoomVp(
+  phoneNavigation: string,
+  keyboardHeightPx: number,
+  bottomBarRendered: boolean = false,
+  barHeightVp: number = PHONE_TAB_BAR_HEIGHT_VP
+): number {
+  return computeStripBottomRoomVp(
+    normalizePhoneNavigationLayout(phoneNavigation),
+    keyboardHeightPx > 0,
+    bottomBarRendered,
+    barHeightVp
+  );
+}
+
+export function isPhoneBottomBarVisible(
+  phoneNavigation: string,
+  keyboardHeightPx: number,
+  phoneAtRoot: boolean,
+  moreShown: boolean,
+  spacesShown: boolean,
+  bottomBarRendered: boolean = false
+): boolean {
+  return shouldShowStripBottomBar(
+    normalizePhoneNavigationLayout(phoneNavigation),
+    keyboardHeightPx > 0,
+    phoneAtRoot,
+    moreShown,
+    spacesShown,
+    bottomBarRendered
+  );
+}
+
+export function computeToastBottomOffsetVp(keyboardVp: number, safeBottomVp: number, bottomBarRoomVp: number = 0): number {
   if (keyboardVp > 0) return 16;
-  return Math.max(16, safeBottomVp) + 74;
+  return Math.max(16, safeBottomVp) + 74 + Math.max(0, bottomBarRoomVp);
 }
 
 export function resolvePeerIndex(section: number): number {
@@ -277,6 +337,11 @@ export function isAdminSettingsPage(page: string): boolean {
 }
 
 export function resolveSettingsLabelKey(page: string): string {
+  const v2Category = parseSettingsV2CategoryPage(page);
+  if (v2Category) {
+    return settingsV2CategoryMeta(v2Category)?.titleKey || page;
+  }
+  if (page === 'settings_v2') return 'settings';
   if (page === 'navigation_order') return 'navigation_order_title';
   if (page === 'appearance') return 'phone_settings_display';
   if (page === 'phone_meeting_options') return 'meetings';
@@ -312,6 +377,8 @@ export function resolveStaticDestinationTitleKey(
   assistantItemKind: string
 ): string | null {
   if (name === 'computer') return 'computer_screen_open';
+  if (name === 'overview') return 'overview';
+  if (name === 'resources_hub') return 'resources';
   if (name === 'resources' && param === 'health' && !isWide) return 'phone_drawer_health';
   if (name === 'machine_settings') return 'phone_machine_detail';
   if (name === 'settings' && settingsKind === 'machines') return 'phone_machines';
@@ -352,4 +419,9 @@ export function isListShortcutContextActiveForState(
   }
   if (shownName === 'resources') return true;
   return !phoneTop && (section === 1 || section === 2 || section === 5);
+}
+
+/** Whether narrow sidebar menu offers the local Full screen toggle (`#25741`), hidden when wide or computer fullscreen. */
+export function shouldShowNarrowSidebarFullscreen(isWide: boolean, computerFullscreen: boolean): boolean {
+  return !isWide && !computerFullscreen;
 }

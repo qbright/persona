@@ -30,7 +30,7 @@ func (n *Node) rewindAssistant(ctx context.Context, id string, o rewindOpts) (ma
 	if n.state != nil {
 		st, _ = n.state.get(id)
 	}
-	if n.guestOf(id) != nil || st.Guest != nil || st.GuestKind != "" || n.roomState(st) {
+	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
 		return nil, rewindError(rewindUnsupported, "Guest conversations cannot be rewound.")
 	}
 	if n.assistantOrigin(id) == originInbox || st.Origin == originInbox {
@@ -74,7 +74,7 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 	if s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked {
 		return nil, rewindError(rewindBusy, "Wait for the session to become idle before rewinding.")
 	}
-	if active := n.runtimes.activeCompaction(id); active != nil && !active.silent {
+	if n.runtimes.activeCompaction(id) != nil {
 		return nil, rewindError(rewindBusy, "Wait for compaction to finish before rewinding.")
 	}
 	var st sessionState
@@ -368,7 +368,7 @@ func (n *Node) applyPersistedRewind(id string, f *transcript.File) {
 // claudeAssistantRewindSupported reports whether a Claude assistant session row can advertise capabilities.rewind=true.
 // Non-blocking: uses live process version, cached claudeV, or cached quickMeta version (never shells out during listing).
 func (n *Node) claudeAssistantRewindSupported(id string, st sessionState, pass *codexListPass) bool {
-	if n.guestOf(id) != nil || st.Guest != nil || st.GuestKind != "" || n.roomState(st) || st.SegmentRetired {
+	if isGuest, _, _, _, _ := n.guestSessionInfoLookup(id, st.Cwd, false, pass); isGuest || st.Guest != nil || st.GuestKind != "" || n.roomStateIn(st, pass) || st.SegmentRetired {
 		return false
 	}
 	version := ""
@@ -414,7 +414,7 @@ func (n *Node) assistantRewindCaps(s *proto.Session, st sessionState, pass *code
 	case "claude":
 		supported = n.claudeAssistantRewindSupported(s.SessionID, st, pass)
 	case "codex":
-		supported = n.codexAssistantRewindSupported(s.SessionID, st)
+		supported = n.codexAssistantRewindSupported(s.SessionID, st, pass)
 	default:
 		supported = false
 	}

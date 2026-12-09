@@ -146,6 +146,14 @@ type ResolvedLaunchWire struct {
 	Notices        []LaunchNoticeWire `json:"notices,omitempty"`
 }
 
+// SwappedLauncher reports whether launch resolution replaced the requested or default launcher with another one.
+func (r ResolvedLaunchWire) SwappedLauncher() bool {
+	return slices.ContainsFunc(r.Notices, func(n LaunchNoticeWire) bool {
+		return n.Kind == LaunchNoticeLauncherSwapped || n.Kind == LaunchNoticeNote ||
+			n.Kind == LaunchNoticePairSwitchedReadonly || n.Kind == LaunchNoticePairSwitchedUnhealthy
+	})
+}
+
 // EffectiveModel returns the resolved canonical model when explicitly chosen or configured,
 // and empty when the launcher/channel runs its own default.
 func (r ResolvedLaunchWire) EffectiveModel() string {
@@ -303,7 +311,8 @@ func (r ResolvedLaunchWire) ApplyToParams(params map[string]any, modeSupported b
 	}
 	if r.Host == "companion" {
 		params["host"] = proto.HostAgy
-	} else if r.Host == "herdr" || r.Host == "orca" || r.Host == "tern" || r.Host == "paseo" {
+	} else if proto.IsEngineHost(r.Host) {
+		// Every engine host the resolver accepts goes to the node; "engine" (the machine's default) sends none.
 		params["host"] = r.Host
 	}
 	if r.Runtime != "" && r.Runtime != "unknown" {
@@ -320,9 +329,12 @@ type LaunchFormattedText struct {
 
 // LaunchRefusalError carries a structured launch failure code alongside its localized user-facing message.
 type LaunchRefusalError struct {
-	Code    LaunchFailureCode `json:"code"`
-	Message string            `json:"message"`
-	Cause   error             `json:"-"`
+	Code      LaunchFailureCode `json:"code"`
+	Message   string            `json:"message"`
+	Model     string            `json:"model,omitempty"`
+	Launcher  string            `json:"launcher,omitempty"`
+	Available []string          `json:"available,omitempty"`
+	Cause     error             `json:"-"`
 }
 
 func (e *LaunchRefusalError) Error() string { return e.Message }
@@ -349,10 +361,11 @@ type LaunchSwapNoteInput struct {
 
 // LaunchFailureContext provides caller context for formatting a launch.Fail into a wire/RPC error.
 type LaunchFailureContext struct {
-	Lang       string `json:"lang,omitempty"`
-	Asked      string `json:"asked,omitempty"`
-	RawModel   string `json:"raw_model,omitempty"`
-	AgentLabel string `json:"agent_label,omitempty"`
+	Lang              string   `json:"lang,omitempty"`
+	Asked             string   `json:"asked,omitempty"`
+	RawModel          string   `json:"raw_model,omitempty"`
+	AgentLabel        string   `json:"agent_label,omitempty"`
+	ReadonlyLaunchers []string `json:"readonly_launchers,omitempty"`
 }
 
 // LaunchPairCatalogInput carries one machine's hydrated (runtime, channel) supply into launchadapt.
@@ -362,6 +375,11 @@ type LaunchPairCatalogInput struct {
 	Channel string              `json:"channel"`
 	Known   bool                `json:"known,omitempty"`
 	Supply  proto.ChannelSupply `json:"supply"`
+	// ModelAliases maps a name the runtime's own model menu resolves (Claude Code's opus, sonnet, haiku, fable) to
+	// the model of Supply it stands for on this machine. RuntimeAliases are the ones nothing here pins to a listed
+	// model: the runtime resolves them itself, so they are sent as they are where the channel passes IDs on.
+	ModelAliases   map[string]string `json:"model_aliases,omitempty"`
+	RuntimeAliases []string          `json:"runtime_aliases,omitempty"`
 }
 
 // LaunchMachineFlagInput carries a per-machine channel or pair health flag into launchadapt.
@@ -379,6 +397,7 @@ type LaunchFactsSnapshot struct {
 	Machines                  []proto.MachineReadiness  `json:"machines,omitempty"`
 	NotLoggedIn               []LaunchMachineFlagInput  `json:"not_logged_in,omitempty"`
 	Unhealthy                 []LaunchMachineFlagInput  `json:"unhealthy,omitempty"`
+	ReadonlyUnsupported       map[string][]string       `json:"readonly_unsupported,omitempty"`
 	PairCatalogs              []LaunchPairCatalogInput  `json:"pair_catalogs,omitempty"`
 	Preset                    *LaunchPresetInput        `json:"preset,omitempty"`
 	SpaceDefaults             LaunchDefaultsInput       `json:"space_defaults"`
@@ -390,11 +409,10 @@ type LaunchFactsSnapshot struct {
 
 // LaunchResolveInput carries everything launchadapt.ResolveDraft needs to run launch.Resolve and wire the result.
 type LaunchResolveInput struct {
-	Draft        LaunchDraftInput      `json:"draft"`
-	Facts        LaunchFactsSnapshot   `json:"facts"`
-	SwapNotes    []LaunchSwapNoteInput `json:"swap_notes,omitempty"`
-	SetCompanion bool                  `json:"set_companion,omitempty"`
-	PresetPerm   string                `json:"preset_perm,omitempty"`
+	Draft      LaunchDraftInput      `json:"draft"`
+	Facts      LaunchFactsSnapshot   `json:"facts"`
+	SwapNotes  []LaunchSwapNoteInput `json:"swap_notes,omitempty"`
+	PresetPerm string                `json:"preset_perm,omitempty"`
 }
 
 // UnknownAliasHint carries a single requested alias and its pre-resolved runtime hint for unknown-machine synthesis.

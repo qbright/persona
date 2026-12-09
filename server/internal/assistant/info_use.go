@@ -3,10 +3,10 @@ package assistant
 import (
 	"context"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
 )
 
@@ -27,42 +27,16 @@ import (
 // infoTagExitTimeout bounds tagging a text on its way out.
 const infoTagExitTimeout = 3 * time.Second
 
-// infoTagPending are the conversations with a turn ended and not tagged yet (or whose tagging failed), by session id.
-// Kept in memory: a restart forgets them, and they read as tagged by what was kept.
-type infoTagPending struct {
-	mu  sync.Mutex
-	ids map[string]bool
-}
-
-func (p *infoTagPending) set(sid string, on bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !on {
-		delete(p.ids, sid)
-		return
-	}
-	if p.ids == nil {
-		p.ids = map[string]bool{}
-	}
-	p.ids[sid] = true
-}
-
-func (p *infoTagPending) has(sid string) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.ids[sid]
-}
-
 // infoTagConfig resolves the active ai.Config for info.tag when tagging is enabled and usable.
 func (s *Service) infoTagConfig(ctx context.Context) (ai.Config, bool) {
 	if s.noInfoTag {
 		return ai.Config{}, false
 	}
-	b, err := s.resolveModel(ctx, purposeInfoTag)
+	b, err := s.models().ResolveModel(ctx, models.PurposeInfoTag)
 	if err != nil {
 		return ai.Config{}, false
 	}
-	c, err := s.apiConfig(ctx, b)
+	c, err := s.models().ApiConfig(ctx, b)
 	return c, err == nil && c.Configured()
 }
 
@@ -82,8 +56,19 @@ func (s *Service) infoTagging(ctx context.Context) bool {
 // infoTagTurnEnded: a turn of conversation sid ended; until it is tagged, the conversation's categories are not known.
 func (s *Service) infoTagTurnEnded(ctx context.Context, sid string) {
 	if sid != "" && s.infoTagging(ctx) {
-		s.infoTagWaiting.set(sid, true)
+		s.infoTagWaiting.Set(sid, true)
 	}
+}
+
+// infoTagTurnStart starts tagging the turn of conversation machine/sid that just ended, when it waits for that, in the
+// background. The owner's follow-up usually comes within the done delay the settle timer waits (infoTagTurnSettled);
+// a send then settles the waiting tag itself and waits for the model call on its own path, up to infoTagExitTimeout.
+// Started at the turn's end, the call runs while the owner reads and types, and the send joins it (infotagwait), so it
+// rarely waits. Nothing about what the send carries changes: a tag that is late or fails still sends
+// categories_unknown, and the settle timer still tags a turn this run could not (one still shown as working, a model
+// that failed).
+func (s *Service) infoTagTurnStart(ctx context.Context, machine, sid string) {
+	s.infoTagWaiting.Start(ctx, sid, s.infoTagLatest(machine, sid, infoTagTurnTimeout))
 }
 
 // trackFloor is what everything from track space carries at least: its default categories (none for the main
@@ -102,7 +87,7 @@ func (s *Service) trackFloor(ctx context.Context, space string) ([]string, bool)
 func (s *Service) conversationUse(ctx context.Context, sid string) infoUse {
 	space, _ := s.conversationSpace(ctx, sid)
 	cats, _, ok := s.conversationCategoryState(ctx, sid)
-	return infoUse{Categories: cats, Known: ok && !s.infoTagWaiting.has(sid), SourceTrack: space, Rules: s.trackRules(ctx, space)}
+	return infoUse{Categories: cats, Known: ok && !s.infoTagWaiting.Has(sid), SourceTrack: space, Rules: s.trackRules(ctx, space)}
 }
 
 // exitUse is text's information on its way out of conversation sid of track space (scenes 3, 4, 5 and 7): the
@@ -196,10 +181,10 @@ func (s *Service) conversationPolicy(ctx context.Context, sid string) TrackPolic
 
 // putConversationCategories attaches conversation sid's accumulated information categories to an assistant.send,
 // session.send (via SendParams) or assistant.answer_again call so its process gets PERSONA_CATEGORIES when started or
-// resumed (#13246). When the conversation's categories are not known (a turn waiting to be tagged, an unreadable store,
+// resumed (#13246). When the conversation's categories are not known (a turn not tagged in time, an unreadable store,
 // an unknown track or unplaced conversation), categories_unknown tells the node to leave PERSONA_CATEGORIES unset
 // rather than fall back to the directory's default categories.
-func (s *Service) putConversationCategories(ctx context.Context, sid string, p map[string]any) {
+func (s *Service) putConversationCategories(ctx context.Context, machine, sid string, p map[string]any) {
 	delete(p, "categories")
 	delete(p, "categories_unknown")
 	if sid == "" {
@@ -210,8 +195,10 @@ func (s *Service) putConversationCategories(ctx context.Context, sid string, p m
 		p["categories_unknown"] = true
 		return
 	}
+	// A turn waiting to be tagged is tagged now (bounded), not left unknown until the settle timer (infotagwait).
+	settled := s.infoTagWaiting.Resolve(ctx, sid, infoTagExitTimeout, s.infoTagLatest(machine, sid, infoTagExitTimeout))
 	cats, _, ok := s.categoryStateIn(ctx, sid, space, known)
-	if !ok || s.infoTagWaiting.has(sid) {
+	if !ok || !settled {
 		p["categories_unknown"] = true
 		return
 	}

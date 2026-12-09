@@ -1,6 +1,7 @@
 package launchadapt
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
@@ -17,19 +18,20 @@ import (
 // live model catalogs from application state into a launch.LaunchFacts snapshot. Entries that do not parse are skipped.
 // The zero Facts holds nothing.
 type Facts struct {
-	runtimes      []launch.RuntimeDecl
-	channels      []launch.ChannelDecl
-	launchers     []launch.LauncherBinding
-	machines      []proto.MachineReadiness
-	notLoggedIn   map[string][]launch.ChannelName
-	pools         map[string][]launch.PoolName
-	pairOffers    map[string][]launch.MachinePairOffer
-	unhealthy     map[string][]launch.UnhealthyPair
-	presets       []launch.PresetDecl
-	spaceDefaults launch.DefaultsLayer
-	modelDefaults launch.DefaultsLayer
-	caller        launch.CallerAuthority
-	hasCaller     bool
+	runtimes            []launch.RuntimeDecl
+	channels            []launch.ChannelDecl
+	launchers           []launch.LauncherBinding
+	machines            []proto.MachineReadiness
+	notLoggedIn         map[string][]launch.ChannelName
+	pools               map[string][]launch.PoolName
+	pairOffers          map[string][]launch.MachinePairOffer
+	unhealthy           map[string][]launch.UnhealthyPair
+	readonlyUnsupported map[string][]launch.LauncherAlias
+	presets             []launch.PresetDecl
+	spaceDefaults       launch.DefaultsLayer
+	modelDefaults       launch.DefaultsLayer
+	caller              launch.CallerAuthority
+	hasCaller           bool
 }
 
 // AddRuntime adds one runtime capability declaration with default host/policy context.
@@ -127,7 +129,7 @@ func (f *Facts) AddChannel(ch proto.ChannelSupply) {
 	if len(endpoints) > 0 {
 		b = b.WithEndpoints(launch.NewProtocolList(endpoints))
 	}
-	offers := toModelOffers(ch.Models)
+	offers := toModelOffers(ch.Models, nil)
 	if len(offers) > 0 {
 		b = b.WithOffers(launch.NewModelOfferList(offers), opt.None[launch.ModelID](), opt.None[launch.Effort]())
 	}
@@ -282,25 +284,43 @@ func (f *Facts) SetCaller(in assistantwire.LaunchCallerInput) {
 	}
 }
 
-// AddPairCatalog attaches the per-machine live/hydrated model catalog for one (runtime, channel) pair.
-func (f *Facts) AddPairCatalog(machine, runtime, channel string, known bool, supply proto.ChannelSupply) {
-	rt, rf := outcome.Unpack(launch.ParseRuntimeName(runtime))
-	ch, cf := outcome.Unpack(launch.ParseChannelName(channel))
-	if rf != nil || cf != nil || strings.TrimSpace(machine) == "" {
+// AddPairCatalog attaches the per-machine live/hydrated model catalog for one (runtime, channel) pair, with the
+// runtime's own model aliases: each offer takes the aliases that stand for it, and the ones pinned to no listed model
+// stay the runtime's to resolve.
+func (f *Facts) AddPairCatalog(pc assistantwire.LaunchPairCatalogInput) {
+	rt, rf := outcome.Unpack(launch.ParseRuntimeName(pc.Runtime))
+	ch, cf := outcome.Unpack(launch.ParseChannelName(pc.Channel))
+	if rf != nil || cf != nil || strings.TrimSpace(pc.Machine) == "" {
 		return
 	}
 	state := launch.CatalogStateUnknown()
-	if known {
+	if pc.Known {
 		state = launch.CatalogStateKnown()
 	}
-	po, pf := outcome.Unpack(launch.NewMachinePairOffer(rt, ch, state, launch.NewModelOfferList(toModelOffers(supply.Models))))
+	offers := toModelOffers(pc.Supply.Models, pc.ModelAliases)
+	po, pf := outcome.Unpack(launch.NewMachinePairOffer(rt, ch, state, launch.NewModelOfferList(offers)))
 	if pf != nil {
 		return
+	}
+	if own := toModelQueries(pc.RuntimeAliases); len(own) > 0 {
+		po = po.WithRuntimeAliases(launch.NewModelQueryList(own))
 	}
 	if f.pairOffers == nil {
 		f.pairOffers = map[string][]launch.MachinePairOffer{}
 	}
-	f.pairOffers[machine] = append(f.pairOffers[machine], po)
+	f.pairOffers[pc.Machine] = append(f.pairOffers[pc.Machine], po)
+}
+
+// MarkReadonlyUnsupported records a launcher whose node cannot enforce read-only.
+func (f *Facts) MarkReadonlyUnsupported(machine, name string) {
+	alias, err := outcome.Unpack(launch.ParseLauncherAlias(name))
+	if err != nil {
+		return
+	}
+	if f.readonlyUnsupported == nil {
+		f.readonlyUnsupported = make(map[string][]launch.LauncherAlias)
+	}
+	f.readonlyUnsupported[machine] = append(f.readonlyUnsupported[machine], alias)
 }
 
 // Build validates and returns the assembled launch.LaunchFacts.
@@ -332,6 +352,7 @@ func (f *Facts) Build() outcome.Of[launch.LaunchFacts, launch.Fail] {
 			}
 		}
 		b := launch.NewMachineFactBuilder(id, online, readiness).
+			WithReadonlyUnsupported(launch.NewLauncherAliasList(f.readonlyUnsupported[mr.Machine])).
 			WithInventory(
 				launch.NewRuntimeNameList(rts),
 				launch.NewChannelNameList(chs),
@@ -404,7 +425,19 @@ func InspectFailure(f launch.Fail) assistantwire.LaunchFailureDetail {
 
 // --- Core -> Wire conversion helpers ---
 
-func toModelOffers(models []proto.ChannelModel) []launch.ModelOffer {
+// toModelQueries are names as model queries, in order, without the ones that are none.
+func toModelQueries(names []string) []launch.ModelQuery {
+	var out []launch.ModelQuery
+	for _, name := range names {
+		if q, qf := outcome.Unpack(launch.ParseModelQuery(name)); qf == nil {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// toModelOffers are models as offers; aliases (a name to the canonical ID it stands for) go to the offer they name.
+func toModelOffers(models []proto.ChannelModel, aliases map[string]string) []launch.ModelOffer {
 	if len(models) == 0 {
 		return nil
 	}
@@ -415,6 +448,15 @@ func toModelOffers(models []proto.ChannelModel) []launch.ModelOffer {
 			continue
 		}
 		b := launch.NewModelOfferBuilder(id)
+		var named []string
+		for _, alias := range slices.Sorted(maps.Keys(aliases)) {
+			if aliases[alias] == m.Canonical {
+				named = append(named, alias)
+			}
+		}
+		if qs := toModelQueries(named); len(qs) > 0 {
+			b = b.WithAliases(launch.NewModelQueryList(qs))
+		}
 		if label, lf := outcome.Unpack(launch.ParseLabelText(m.Name)); lf == nil {
 			b = b.WithDisplayName(label)
 		}

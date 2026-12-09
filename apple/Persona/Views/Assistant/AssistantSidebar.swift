@@ -166,6 +166,9 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View>: View {
     var backdrop: Color = Color(.secondarySystemBackground)
     /// The shell's Assistant | Agents strip: a drag sideways may page between them instead (`DrawerPan`).
     var pager: ShellPager? = nil
+    /// The Tab Bar layout (#24480): the drawer opens from the screen's left edge only, because the middle of the page
+    /// pages between the places (`DrawerPan.edgeOpens`).
+    var edgeOpens = false
     /// The Sidebar layout on a phone (#6332): what the sidebar opens is the page stack's first page, with no back, and a
     /// drag on it opens the drawer as on the root (`DrawerPan.firstPages`).
     var firstPages = false
@@ -191,7 +194,7 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View>: View {
             .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
             .background { backdrop.ignoresSafeArea() }
             #if os(iOS)
-            .gesture(DrawerPan(drawer: drawer, enabled: enabled, pager: pager, firstPages: firstPages))
+            .gesture(DrawerPan(drawer: drawer, enabled: enabled, pager: pager, edgeOpens: edgeOpens, firstPages: firstPages))
             #endif
             .background { DrawerTabBarProbe(drawer: drawer) }
             .onAppear {
@@ -461,6 +464,12 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
     /// In the shell: the Assistant | Agents strip. On Assistant a drag to the left pages to Agents (to the right is still the
     /// drawer); on Agents a drag to the right pages back to Assistant (the drawer opens from ☰ there).
     var pager: ShellPager? = nil
+    /// The Tab Bar layout (#24480): the places lie side by side in the bar's order, so the page under the finger has
+    /// somewhere to go on both sides and a drag to the right across it can no longer be the drawer's. The drawer opens
+    /// from the screen's left edge there (`band`), and nothing else does; the leftmost place, which has no page to its
+    /// left, simply stays put on a drag to the right across its middle (the owner's call, 2026-12-07). A page pushed
+    /// over a place keeps the system's own back edge, which is refused before this.
+    var edgeOpens = false
     /// The Sidebar layout on a phone (#6332): a stack's first page is the sidebar's pick, not a page to go back from, so
     /// only a second page under the finger keeps the drag for its back swipe.
     var firstPages = false
@@ -470,6 +479,10 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
     /// do not swipe (#1244).
     static let edge: CGFloat = Theme.Space.xxl
 
+    /// How far in from the screen's left edge a drag still opens the drawer where only the edge does (`edgeOpens`):
+    /// the band the system's own back gesture reads, so the two are told apart the same way everywhere.
+    static let band: CGFloat = Theme.Space.xxl
+
     /// What a drag moves, decided when it starts.
     enum Mode { case drawer, pager }
 
@@ -477,6 +490,7 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
         var drawer: AssistantDrawer
         var enabled = true
         var pager: ShellPager?
+        var edgeOpens = false
         var firstPages = false
         var mode: Mode = .drawer
         init(drawer: AssistantDrawer) { self.drawer = drawer }
@@ -510,6 +524,12 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
                 #endif
                 return refused("pushed")
             }
+            // The edge is asked before the strip: on a middle place the strip has a page on either side, so a drag
+            // from the edge would page instead of opening the drawer.
+            if edgeOpens, dx > 0, start.x < DrawerPan.band {
+                mode = .drawer
+                return Self.sidewaysScroller(at: start, in: view, towardsRight: false) ? refused("sideways scroller") : true
+            }
             if let pager, Self.pages(pager: pager, dx: dx) {
                 if Self.sidewaysScroller(at: start, in: view, towardsRight: dx < 0) { return refused("sideways scroller") }
                 if Self.typing(at: start, in: view) { return refused("typing") }
@@ -522,6 +542,10 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
                 mode = .pager
                 return true
             }
+            // Where only the edge opens the drawer, a drag across the middle is the strip's or it is nothing: on the
+            // leftmost place, which has no page to its left, a drag to the right stays put rather than opening the
+            // drawer, so one sentence says where the drawer comes from (the owner's call, 2026-12-07).
+            guard !edgeOpens else { return refused("the drawer is the screen's edge here") }
             // The drawer: only to the right while closed, and not where the strip has a page to the left.
             guard dx > 0, pager.map({ $0.page == 0 }) ?? true else { return refused("direction") }
             mode = .drawer
@@ -649,6 +673,7 @@ struct DrawerPan: UIGestureRecognizerRepresentable {
     func updateUIGestureRecognizer(_ recognizer: Recognizer, context: Context) {
         context.coordinator.enabled = enabled
         context.coordinator.pager = pager
+        context.coordinator.edgeOpens = edgeOpens
         context.coordinator.firstPages = firstPages
     }
 
@@ -782,8 +807,12 @@ struct AssistantSidebar: View {
     private static var selectedFill: Color { SidebarSelectedShade.fill }
 
     @Environment(AppModel.self) private var model
+    /// The shell this drawer belongs to, for the Tab Bar layout's own drawer (#24480); nil as a column or on a page
+    /// outside the shell.
+    @Environment(\.shell) private var shell
     var current: SessionKey?
     var open: (SessionKey) -> Void
+    var openDirectionAgent: (SessionKey) -> Void
     var newConversation: () -> Void
     var openProfile: () -> Void
     var openRoutines: () -> Void
@@ -798,6 +827,7 @@ struct AssistantSidebar: View {
     var openTodos: (() -> Void)? = nil
     var onOverview: (() -> Void)? = nil
     var onMachines: (() -> Void)? = nil
+    var openTerminal: (() -> Void)? = nil
     /// Opens an extension's main-navigation page (nav_page, #2961): listed after the places to go, with its badge.
     /// nil where they are listed elsewhere (the Mac's sections column).
     // Not `openExtension`: Swift keeps property names in the binary, and that is a DEBUG switch release.sh rejects.
@@ -818,7 +848,12 @@ struct AssistantSidebar: View {
     /// it is turned on; nil leaves it out.
     var openMessages: (() -> Void)? = nil
     var openStarred: (() -> Void)? = nil
+    var openPublishedPages: (() -> Void)? = nil
     private var isShell: Bool { openInbox != nil }
+    /// The Tab Bar layout's drawer (#24480, the owner picked variant B on 2026-12-06): the bar's own places over the
+    /// chats, and the drawer itself only the assistant's chats — every page is a card under More, so the drawer no
+    /// longer lists the places to go. Only the whole drawer, never a column of the Sidebar layout.
+    private var tabDrawer: Bool { shell?.tabBar == true && part == .whole && drawer != nil }
     /// Which part this draws (#6332): the whole sidebar, or one piece of the Sidebar layout's column, which lays the
     /// rows inside the Agents list and puts the head, the main conversation and the foot around it
     /// (`UnifiedSidebarColumn`).
@@ -875,7 +910,8 @@ struct AssistantSidebar: View {
     @ViewBuilder private var whole: some View {
         let out = drawer?.isOut ?? true
         let all = shownConversations
-        let archived = shownArchived
+        // The Tab Bar layout's drawer has no Archived row (#25970): it does not read every session for a count it never shows.
+        let archived = tabDrawer ? 0 : shownArchived
         VStack(spacing: 0) {
             topBar
                 .padding(.horizontal, Theme.Space.xl)
@@ -884,7 +920,14 @@ struct AssistantSidebar: View {
             // A list (not a stack in a scroll view) for its rows' own swipe: a conversation swipes left to Archive.
             List {
                 Group {
-                    if ui.query.isEmpty {
+                    if ui.query.isEmpty, tabDrawer {
+                        // The Tab Bar layout: the bar's places, then the chats. No main-conversation row (Assistant is
+                        // the place that goes back to it) and no places to go (they are More's cards).
+                        tabPlaceRows
+                        spacesSection
+                        VStack { Divider() }.padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s) // a row lays a bare Divider out upright
+                        conversations(all, archived: archived)
+                    } else if ui.query.isEmpty {
                         // The main conversation first, once, in every layout (#2004): never again under Pin or Recent.
                         mainItem(all)
                         overviewItem
@@ -1115,6 +1158,8 @@ enum AssistantSidebarPart {
     /// What was said in the chats, found by the manager (#6284), merged into the title / last-message matches. Lazy (P3):
     /// made by the first search; it is observable itself, so the results redraw when its answer comes.
     @ObservationIgnored lazy var chatSearch = AssistantChatSearch()
+    /// Permanent deletion confirmation state for assistant conversations (`assistant_conversation_delete`). Lazy (P3).
+    @ObservationIgnored lazy var deleting = ConversationDeleteController()
 }
 
 /// A value measured from layout and written back to state that the same layout reads (docs/apple/performance.md, P7): a
@@ -1164,6 +1209,7 @@ struct AssistantSidebarPresenters: ViewModifier {
     func body(content: Content) -> some View {
         content
         .confirmClose(Bindable(ui).ending)
+        .confirmPermanentDelete(ui.deleting)
         .renameSessionAlert(Bindable(ui).renaming)
         .accessibleConfirmationDialog(
             ui.leaderConfirm.map { session in
@@ -1412,11 +1458,17 @@ extension AssistantSidebar {
     @ViewBuilder private func actions(_ all: [Session]) -> some View {
         if let openInbox, let onMachines {
             // The shell's: the places to go (the main conversation is the row above them, `mainItem`).
+            #if os(iOS) && canImport(PersonaNavigationSchedules)
+            // Each its own row of the host's list (#24252): a page's long press lifts that page, not every place at once
+            // (one row's context menu belongs to the whole row, with the first page's preview).
+            meetingRow
+            publishedPagesRow
+            shellSyncedPages(openInbox: openInbox, onMachines: onMachines)
+            terminalRow
+            #else
             VStack(alignment: .leading, spacing: 0) {
                 meetingRow
-                #if os(iOS) && canImport(PersonaNavigationSchedules)
-                shellSyncedPages(openInbox: openInbox, onMachines: onMachines)
-                #else
+                publishedPagesRow
                 if showsInbox {
                     action(String(localized: "Inbox"), Theme.Icon.inbox, id: "sidebar-inbox", count: InboxStore.shared.unreadCount,
                            badgeLook: .needs, place: .inbox, run: openInbox)
@@ -1434,9 +1486,10 @@ extension AssistantSidebar {
                 action(String(localized: "Knowledge"), Theme.Icon.knowledge, place: .knowledge, run: openKnowledge)
                 if let openHealth, hasHealth { action(String(localized: "Health"), Theme.Icon.health, id: "sidebar-health", place: .health, run: openHealth) }
                 action(String(localized: "Resources"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
+                terminalRow
                 extensionRows
-                #endif
             }
+            #endif
         } else {
             phoneActions
         }
@@ -1444,12 +1497,14 @@ extension AssistantSidebar {
 
     #if os(iOS) && canImport(PersonaNavigationSchedules)
     @ViewBuilder private func shellSyncedPages(openInbox: @escaping () -> Void, onMachines: @escaping () -> Void) -> some View {
-        let extensionPlaces = (onOpenExtension != nil && ExtensionSlots.shared.available) ? ExtensionSlots.shared.pages : []
+        let extensionPlaces = onOpenExtension == nil ? [] : ExtensionSlots.shared.pages
         let extensionByID = Dictionary(uniqueKeysWithValues: extensionPlaces.map { (SidebarNavigationCatalog.extensionID(for: $0), $0) })
         let available = SidebarNavigationCatalog.availablePages(
             hasMessages: openMessages != nil,
             hasStarred: openStarred != nil && StarredStore.shared.count != nil,
             hasTodos: TodoStore.shared.isSupported,
+            todosSplit: TodosSplit.isOn(in: model),
+            hasPersonalTodos: TodosSplit.hasPersonalTodos(in: model),
             hasHealth: openHealth != nil && hasHealth,
             extensionPages: extensionPlaces
         )
@@ -1462,7 +1517,20 @@ extension AssistantSidebar {
         )
         ForEach(visible) { page in
             shellSyncedPageRow(page.id, openInbox: openInbox, onMachines: onMachines, extensionByID: extensionByID)
+                // the arrangement's editor from the page itself, as a long press offers a list's options (#24252)
+                .contextMenu { editPagesButton }
         }
+    }
+
+    /// Edit Pages…: Settings › Appearance › Sidebar › Sidebar Pages, opened the way this sidebar opens Settings.
+    private var editPagesButton: some View {
+        Button {
+            model.settingsPath = SettingsPage.sidebarPagesPath
+            if let openSettings { openSettings() } else { model.showSettings() }
+        } label: {
+            Label(String(localized: "Edit Pages… [Sidebar]", defaultValue: "Edit Pages…", comment: "Sidebar menu item that opens the sidebar page arrangement editor"), systemImage: Theme.Icon.edit)
+        }
+        .accessibilityIdentifier("sidebar-edit-pages")
     }
 
     @ViewBuilder private func shellSyncedPageRow(
@@ -1483,6 +1551,17 @@ extension AssistantSidebar {
             starredRow
         case SidebarNavigationCatalog.todos:
             todosRow { (openTodos ?? openInbox)() }
+        // To-dos split (#24893): each side of the To-dos place, lit while it is the one shown
+        case SidebarNavigationCatalog.personalTodos:
+            action(String(localized: "Personal To-dos [Tasks Kernel]"), Theme.Icon.todo, id: "sidebar-personal-todos",
+                   place: TodosSurfaceRequest.shared.surface == .personal ? .todos : nil) {
+                SidebarNavigationCatalog.openTodosSide(id) { (openTodos ?? openInbox)() }
+            }
+        case SidebarNavigationCatalog.tasks:
+            action(String(localized: "Tasks [Tasks Kernel]"), Theme.Icon.goal, id: "sidebar-tasks", count: model.todoNavigationCount,
+                   badgeLook: .needs, place: TodosSurfaceRequest.shared.surface == .core ? .todos : nil) {
+                SidebarNavigationCatalog.openTodosSide(id) { (openTodos ?? openInbox)() }
+            }
         case SidebarNavigationCatalog.routines:
             action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, place: .routines, run: openRoutines)
         case SidebarNavigationCatalog.knowledge:
@@ -1494,8 +1573,8 @@ extension AssistantSidebar {
         case SidebarNavigationCatalog.machines:
             action(String(localized: "Resources"), Theme.Icon.machines, id: "sidebar-machines", place: .machines, run: onMachines)
         default:
-            if let onOpenExtension, let place = extensionByID[id] {
-                extensionRow(place) { onOpenExtension(ExtensionNavRoute(place)) }
+            if let onOpenExtension, let place = extensionByID[id], let route = ExtensionSlots.shared.route(for: place) {
+                extensionRow(place, route: route) { onOpenExtension(route) }
             }
         }
     }
@@ -1505,6 +1584,7 @@ extension AssistantSidebar {
         VStack(alignment: .leading, spacing: 0) {
             action(String(localized: "New Chat [Quick Actions ea4b29]"), Theme.Icon.conversation, id: "sidebar-new", run: newConversation)
             meetingRow
+            publishedPagesRow
             starredRow
             if showsRoutines {
                 action(String(localized: "Scheduled Tasks"), Theme.Icon.schedule, run: openRoutines)
@@ -1515,6 +1595,12 @@ extension AssistantSidebar {
         }
     }
 
+    @ViewBuilder private var terminalRow: some View {
+        if let openTerminal, model.supportsHomeTerminal {
+            action(String(localized: "Terminal"), Theme.Icon.terminal, id: "sidebar-terminal", place: .terminal, run: openTerminal)
+        }
+    }
+
     @ViewBuilder private var starredRow: some View {
         #if os(iOS)
         if let openStarred, let count = StarredStore.shared.count {
@@ -1522,6 +1608,13 @@ extension AssistantSidebar {
                    badgeLook: .neutral, place: .starred, run: openStarred)
         }
         #endif
+    }
+
+    @ViewBuilder private var publishedPagesRow: some View {
+        if let openPublishedPages, WebPublishingAvailability.shared.isEnabled {
+            action(String(localized: "Published Pages [Web Publishing]"), Theme.Icon.web,
+                   id: "sidebar-published-pages", place: .publishedPages, run: openPublishedPages)
+        }
     }
 
     /// First among the places: Meetings (#8731; Recordings before), a place like the rows under it, so a tap opens the page
@@ -1539,21 +1632,22 @@ extension AssistantSidebar {
     /// The extensions' pages on the main navigation (nav_page, docs/extensions/extensions.md「UI slots」): one row each, its icon,
     /// title and badge, in the hub's order. Nothing with a hub without slots.
     @ViewBuilder private var extensionRows: some View {
-        if let onOpenExtension, ExtensionSlots.shared.available {
+        if let onOpenExtension, let scope = ExtensionSlots.shared.scope {
             ForEach(ExtensionSlots.shared.pages, id: \.scopedID) { p in
-                extensionRow(p) { onOpenExtension(ExtensionNavRoute(p)) }
+                let route = ExtensionNavRoute(p, scope: scope)
+                extensionRow(p, route: route) { onOpenExtension(route) }
             }
         }
     }
 
-    nonisolated static func isExtensionSelected(_ place: ExtensionUIPlace, shown: ShellPage?) -> Bool {
+    nonisolated static func isExtensionSelected(_ candidate: ExtensionNavRoute, shown: ShellPage?) -> Bool {
         guard case .extensionPage(let route) = shown else { return false }
-        return route.id == place.scopedID
+        return route.id == candidate.id
     }
 
-    @ViewBuilder private func extensionRow(_ p: ExtensionUIPlace, run: @escaping () -> Void) -> some View {
+    @ViewBuilder private func extensionRow(_ p: ExtensionUIPlace, route: ExtensionNavRoute, run: @escaping () -> Void) -> some View {
         let symbol = ExtensionSlots.icon(p.icon)
-        let selected = Self.isExtensionSelected(p, shown: shownPlace)
+        let selected = Self.isExtensionSelected(route, shown: shownPlace)
         Group {
             if AppStyle.current.usesBeautifulUI {
                 BUISidebarRow(p.title, symbol: Theme.Icon.styled(symbol), isActive: selected, action: run) {
@@ -1590,6 +1684,81 @@ extension AssistantSidebar {
     }
 
 
+    /// The Tab Bar layout's places over the chats (#24480, variant B): the same list the bar holds, in the same order
+    /// (`ShellTabBar.Item.places`), with the pages pinned to the bar between Agents and More as the bar has them
+    /// (`TabPins`, #24480's third batch), so the drawer and the foot never say different things. Assistant goes back to
+    /// the main conversation, which is why this drawer has no Main Chat row of its own; the place in front is shaded as
+    /// the open conversation's row is.
+    @ViewBuilder private var tabPlaceRows: some View {
+        if let shell {
+            let places = ShellTabBar.Item.places(messages: MessagesPreference.shared.shows)
+            ForEach(places.filter { $0 != .more }, id: \.self) { item in
+                placeRow(item, shell: shell)
+            }
+            ForEach(TabPins.shown(model: model)) { pin in
+                tabPlaceRow(symbol: pin.symbol, title: pin.title, selected: shell.pinShown == pin.id,
+                            id: "pin-" + pin.id) {
+                    drawer?.close()
+                    shell.showPin(pin.id)
+                }
+            }
+            if places.contains(.more) { placeRow(.more, shell: shell) }
+        }
+    }
+
+    private func placeRow(_ item: ShellTabBar.Item, shell: ShellState) -> some View {
+        tabPlaceRow(symbol: ShellTabBar.symbol(item), title: ShellTabBar.title(item), selected: inFront(item, shell: shell),
+                    id: ShellTabBar.id(item)) {
+            drawer?.close()
+            switch item {
+            case .agents: shell.leaveMore(); shell.select(1)
+            case .assistant:
+                shell.leaveMore()
+                shell.select(0)
+                if let key = model.assistantMain { open(key) }
+            case .messages: shell.leaveMore(); shell.select(2)
+            case .more: shell.showMore()
+            }
+        }
+    }
+
+    /// One of those rows: the place's symbol and name, shaded while it is in front.
+    private func tabPlaceRow(symbol: String, title: String, selected: Bool, id: String,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: Theme.Sidebar.gap) {
+                ThemedIcon(symbol)
+                    .font(Theme.Font.body)
+                    .fontWeight(.medium)
+                    .foregroundStyle(Color.primary)
+                    .scaledFrame(width: Theme.Sidebar.glyph, height: Theme.Sidebar.glyph)
+                    .scaledFrame(width: Theme.Sidebar.glyphColumn)
+                Text(title).font(Theme.Font.body).foregroundStyle(Color.primary).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Sidebar.rowPadding)
+            .scaledFrame(minHeight: Theme.Sidebar.row)
+            .background { if selected { SidebarSelectedShade() } }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("sidebar-place-" + id) // not the title: the tests run in zh-Hans
+    }
+
+    /// Whether a place of the bar is the one in front, for the drawer's shade. None of them while a pin is.
+    private func inFront(_ item: ShellTabBar.Item, shell: ShellState) -> Bool {
+        if shell.pinShown != nil { return false }
+        if shell.moreShown { return item == .more }
+        switch item {
+        case .agents: return shell.page == 1
+        case .assistant: return shell.page == 0
+        case .messages: return shell.page == 2
+        case .more: return false
+        }
+    }
+
     /// The sidebar's first row in every layout: the main conversation, as "Main Chat" with the main conversation's symbol
     /// in the places' symbol column (#9973). The assistant's face and name are the head's right above it; this row had
     /// them too (#2004, #3203, #6401) and the iPad showed the same face three times. Its state
@@ -1597,6 +1766,7 @@ extension AssistantSidebar {
     /// list too (not loaded yet, or listed by no machine now, #4606): it still opens it, or with no main conversation
     /// yet the new-conversation page, whose first one becomes it. Off until the hub's assistant config came: a
     /// conversation started before would not become the main one. No swipe: it cannot be archived.
+    /// Not in the Tab Bar layout's drawer: Assistant is the place that goes back to it (`tabPlaceRows`).
     private func mainItem(_ all: [Session]) -> some View {
         let key = model.assistantMain
         let main = all.first { $0.key == key }
@@ -1628,6 +1798,10 @@ extension AssistantSidebar {
         .disabled(key == nil && model.assistantConfig == nil)
         .contextMenu {
             if let key {
+                // Manual mark as read (#7356): an Unread conversation is read from its row, as from its chat's More menu
+                if model.manualRead(in: key.group), main?.state == .unread {
+                    Button { model.markSeen(key) } label: { Label("Mark as Read", systemImage: Theme.Icon.success) }
+                }
                 MainConversationMenu(key: key) // Compact context, New Main Chat… (#1762)
                 Button {
                     UIPasteboard.general.string = key.sessionID
@@ -1808,7 +1982,7 @@ extension AssistantSidebar {
                 let name = model.directionNames[entry.id] ?? entry.session?.title ?? entry.outside?.name ?? ""
                 AssistantSidebarDirection(
                     direction: entry.canDisclose ? model.directionTree?.leader(entry.id) : nil,
-                    id: entry.id, name: name, isShell: isShell, drawer: drawer,
+                    id: entry.id, name: name, isShell: isShell, openAgent: openDirectionAgent,
                     selected: selected, selectedFill: Self.selectedFill, lead: entry.session?.key) { shades in
                     if let session = entry.session {
                         row(session, named: model.directionNames[entry.id], drawsShade: shades)
@@ -1825,8 +1999,39 @@ extension AssistantSidebar {
         if !recent.isEmpty {
             recentHeading(recent)
         }
-        allChatsRow
-        archivedRow(archived)
+        // The Tab Bar layout's drawer ends the chats with View All Chats, as the web's sidebar does (#25970), and the
+        // archived ones are All Chats' Archived filter there, as on the web; the other layouts keep their All Chats row
+        // and their Archived row.
+        if tabDrawer {
+            viewAllChatsRow
+        } else {
+            allChatsRow
+            archivedRow(archived)
+        }
+    }
+
+    /// View All Chats under the chats, in the Tab Bar layout's drawer (#25970, the owner: as the web's sidebar ends
+    /// its Persona chats, `SidebarFooterLink`): the words and a chevron after them, in the Recent heading's size and
+    /// color. It stays while Recent is folded or empty, so every chat is always one tap away (on the heading, as
+    /// #24480 had it, All went with an empty Recent). No count beside it: the web counts the chats it holds, but the hub
+    /// sends no total, and a count is the hub's to give (docs/architecture/server-first-logic.md).
+    private var viewAllChatsRow: some View {
+        Button { ui.autoList = AutoConversationsRoute(source: nil) } label: {
+            HStack(spacing: Theme.Space.xxs) {
+                Text("View All Chats [Assistant Sidebar 25970]")
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+                ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.captionStrong).foregroundStyle(Color.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Theme.Space.m)
+            .padding(.vertical, Theme.Sidebar.rowPadding)
+            .scaledFrame(minHeight: Theme.Sidebar.row)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("sidebar-all-chats")
     }
 
     /// All Chats (#4331): the full list with its filters and search (`AutoConversationsView`). It works on every hub
@@ -1956,13 +2161,16 @@ extension AssistantSidebar {
         } label: {
             HStack {
                 Text("Recent").font(Theme.Font.caption).foregroundStyle(Color.secondary).lineLimit(1)
-                Spacer(minLength: 0)
+                // The Tab Bar layout's drawer keeps the fold's chevron by the name, as the web's Recent does (#24480);
+                // the heading still folds from anywhere across the row.
+                if !tabDrawer { Spacer(minLength: 0) }
                 ThemedIcon(Theme.Icon.disclosure)
                     .font(Theme.Font.captionStrong)
                     .foregroundStyle(Color.secondary)
                     .rotationEffect(.degrees(open ? 90 : 0))
                     .animation(Theme.Motion.state, value: open)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, Theme.Space.m)
             .padding(.top, Theme.Space.l)
             .padding(.bottom, Theme.Space.xs)
@@ -2076,6 +2284,9 @@ extension AssistantSidebar {
         .background { if !kept { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
         .moveDisabled(kept) // the main conversation and the background supervisor keep their places (#23285)
         .modifier(SidebarRowMenu(arranges: among != nil, menu: {
+            if model.manualRead(in: s.key.group), s.state == .unread {
+                Button { model.markSeen(s.key) } label: { Label("Mark as Read", systemImage: Theme.Icon.success) }
+            }
             if isMain { MainConversationMenu(key: s.key) } // Compact context, New Main Chat… (#1762)
             if !kept {
                 // A direction is the hub's, for every device (#4331): the long press makes a conversation one, or ends
@@ -2108,12 +2319,20 @@ extension AssistantSidebar {
             if s.status.isLive, !builtIn {
                 Button(role: .destructive) { ui.ending = s } label: { Label("End…", systemImage: Theme.Icon.end) }
             }
+            if model.canDeleteAssistantConversation(s) {
+                Button(role: .destructive) {
+                    ui.deleting.requestConfirmation(for: s, canDelete: true)
+                } label: {
+                    Label(ConversationDeleteText.menuTitle, systemImage: Theme.Icon.delete)
+                }
+                .accessibilityIdentifier("sidebar-conversation-delete")
+            }
         }, preview: {
             // The long-press preview: what it last said (the row itself shows only the title).
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 Text(title).font(Theme.Font.heading).lineLimit(2)
                 if !preview.isEmpty { Text(preview).font(Theme.Font.secondary).foregroundStyle(.secondary).lineLimit(6) }
-                Text(Fmt.relative(s.updatedAt)).font(Theme.Font.label).foregroundStyle(.tertiary)
+                Text(WhenText.text(of: s.updatedAt)).font(Theme.Font.label).foregroundStyle(.tertiary)
             }
             .padding(Theme.Space.l)
             .frame(width: Theme.Size.box280, alignment: .leading)
@@ -2178,8 +2397,9 @@ extension AssistantSidebar {
     /// (`under`) says Working too.
     private func stateWord(_ s: Session, under: Bool = false) -> String? {
         switch s.state {
-        case .working, .needsYou, .unread: s.state.label
-        default: under ? AgentState.working.label : s.updatedAt.map { Fmt.relative($0) }
+        case .working: s.isBackgroundWorking || s.waitsInBackground ? s.stateLabel : s.state.label
+        case .needsYou, .unread: s.state.label
+        default: under ? AgentState.working.label : s.updatedAt.map { WhenText.text(of: $0) }
         }
     }
 

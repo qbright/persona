@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -19,9 +20,7 @@ func busyStart(t *testing.T) (*Service, *fakeHub, *TaskPlan, Todo) {
 	t.Helper()
 	s, f, d := admissionHub(t)
 	busyHealthy(d)
-	f.mu.Lock()
-	f.failStart = &rpc.Error{Code: proto.CodeAgyPoolFull, Message: "pool full", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}
-	f.mu.Unlock()
+	f.setFailStart(&rpc.Error{Code: proto.CodeAgyPoolFull, Message: "pool full", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)})
 	p, todo := queuedStart(t, s, "busy")
 	return s, f, p, todo
 }
@@ -43,7 +42,7 @@ func dueQueue(t *testing.T, s *Service, p *TaskPlan, queuedAt time.Time, attempt
 func TestRuntimeBusyRefusalQueuesUntilRoom(t *testing.T) {
 	s, f, p, todo := busyStart(t)
 	q := p.Tasks[0].Queue
-	if q == nil || q.Key != runtimeBusyQueueKey || q.Attempt != 1 || p.Tasks[0].Error != "" || !strings.Contains(q.Reason, "1h0m0s") {
+	if q == nil || q.Key != runtimeBusyQueueKey || q.Attempt != 1 || p.Tasks[0].Error != "" || !strings.Contains(q.Reason, startfailure.WaitWords(s.lang(context.Background()), time.Hour)) {
 		t.Fatalf("the busy refusal must be queued with the one-hour limit: %+v", q)
 	}
 	quiet := func(when string) {
@@ -70,9 +69,7 @@ func TestRuntimeBusyRefusalQueuesUntilRoom(t *testing.T) {
 	}
 	quiet("past the admission bounds")
 
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	dueQueue(t, s, p, queuedAt, 0)
 	s.sweepAdmissionQueue(context.Background())
 	queueSettle(t, s)
@@ -92,7 +89,7 @@ func TestRuntimeBusyQueueFailsAfterConfiguredMaxWait(t *testing.T) {
 	dueQueue(t, s, p, time.Now().Add(-6*time.Minute), 0)
 	s.sweepAdmissionQueue(context.Background())
 	waitFor(t, "the over-budget task to fail", func() bool { return todoNow(s, todo.ID).StartError != "" })
-	if reason := todoNow(s, todo.ID).StartError; !strings.Contains(reason, "5m0s") || loadedQueue(t, s, p.ID) != nil {
+	if reason := todoNow(s, todo.ID).StartError; !strings.Contains(reason, startfailure.WaitWords(s.lang(context.Background()), 5*time.Minute)) || strings.Contains(reason, "m0s") || loadedQueue(t, s, p.ID) != nil {
 		t.Fatalf("the failure must name the configured limit and clear the queue: %q", reason)
 	}
 	if strings.Count(feedKinds(s, "conv1"), feedReceipt) != 1 || !failedSignalled(s, todo.ID) {

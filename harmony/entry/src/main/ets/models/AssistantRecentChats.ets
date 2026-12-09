@@ -1,6 +1,7 @@
 import type { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
-import { relativeActivityDate } from '../core/PhoneDate';
+import { phoneWhenText } from '../core/PhoneDate';
+import { sortByConversationOrder } from '../core/ConversationOrder';
 
 export interface CoreRecentSetupRecord {
   machine: string;
@@ -333,8 +334,7 @@ export function assistantChatState(row: ResourceRow): string {
 
 function chatActivity(row: ResourceRow, locale: string, now: number, translate: (key: string) => string): string {
   const key = Wire.text(stateKeys, assistantChatState(row));
-  return key ? translate(key) : relativeActivityDate(Date.parse(Wire.text(row.data(), 'updated_at')), now, locale,
-    translate('agent_time_just_now'), translate('kb_minutes_ago'), translate('kb_yesterday'));
+  return key ? translate(key) : phoneWhenText(Wire.text(row.data(), 'updated_at'), now, locale);
 }
 
 export function allChatDetail(row: ResourceRow, source: string, filter: string, locale: string, now: number,
@@ -373,14 +373,14 @@ export class AllChatGroup {
 }
 
 export function allAssistantChatGroups(conversations: ResourceRow[], main: string, mainMachine: string, group: string,
-  manager: string, supportsOrigin: boolean, history: ScheduledChatOrigins): AllChatGroup[] {
-  const all = newestChats(conversations.filter((row: ResourceRow) => {
+  manager: string, supportsOrigin: boolean, history: ScheduledChatOrigins, order: readonly string[] = []): AllChatGroup[] {
+  const all = sortByConversationOrder(newestChats(conversations.filter((row: ResourceRow) => {
     const id = row.session || row.id;
     const data = row.data();
     return id.length > 0 && (!row.group || row.group === group) && (!row.manager || row.manager === manager) &&
       !(id === main && (!mainMachine || row.machine === mainMachine)) && !Wire.bool(data, 'archived') &&
       !isAsideOrigin(data);
-  }));
+  })), order, (row: ResourceRow): string => row.session || row.id);
   const supported = supportsOrigin || all.some((row: ResourceRow) => typeof row.data()['origin'] === 'string');
   const mine: ResourceRow[] = [], bySource = new Map<string,ResourceRow[]>();
   for (const row of all) {
@@ -415,7 +415,8 @@ export function sidebarConversationLabel(row: ResourceRow, history: ScheduledCha
 }
 
 export function assistantSidebarChats(conversations: ResourceRow[], main: string, mainMachine: string,
-  options: Record<string,Object>, history: ScheduledChatOrigins, group: string, manager: string): SidebarChats {
+  options: Record<string,Object>, history: ScheduledChatOrigins, group: string, manager: string,
+  order: readonly string[] = []): SidebarChats {
   const result = new SidebarChats();
   const leaders = Wire.strings(options,'leaders'), background = Wire.text(options,'background_supervisor');
   const showScheduled = Wire.bool(options,'recent_task_chats');
@@ -437,7 +438,7 @@ export function assistantSidebarChats(conversations: ResourceRow[], main: string
     const row = leadRows.get(id);
     if (row) { result.directions.push(row); leadRows.delete(id); }
   }
-  result.recent = newestChats(result.recent).slice(0, 5);
+  result.recent = sortByConversationOrder(newestChats(result.recent), order, (row: ResourceRow): string => row.session || row.id).slice(0, 5);
   return result;
 }
 

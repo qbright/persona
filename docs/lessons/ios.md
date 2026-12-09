@@ -50,6 +50,17 @@ while retaining every existing path; pass each printed path as one argument, not
 spaces cannot select another identity. Never fall back to an ad-hoc, Debug or alternate certificate. Verify the formal
 archive **and** export, then entitlements, and keep TestFlight processing as a separate result.
 
+## A hosted release config must carry every value the local one did (2026-12-08, #25892)
+
+The first TestFlight build archived by the hosted iOS release workflow shipped an empty `PersonaPushRelay`:
+`ci_release_config.py apple` builds the config from protected values and had no `app.push_relay`, which the local
+config of every earlier release carried. Nothing failed. The archive, export, upload and TestFlight processing all
+passed, and the phones that installed it told their hubs they had no relay, so the hubs dropped it and background
+pushes stopped. An empty build setting is a valid build setting. When a release moves to another source of
+configuration, check every value the App reads from Info.plist against the old build (`plutil -p` on both
+archives), and give each value the App cannot work without a release check that fails on empty
+(`scripts/release/check_push_relay.py`), not only a key in the generated config.
+
 ## What a development build redid with nothing changed (2026-11-19, #10713)
 
 `scripts/app/sim.sh` rebuilt more than the change it was run for (`docs/operations/testing.md`, "Development builds"):
@@ -297,6 +308,21 @@ launched there, not only after a page is opened again.
 ## A UI test cannot see a label that is cut (#9121)
 
 The Agents capsule drew a filter that was neither chosen nor in the strip's middle as its first two characters and an ellipsis (「工作…」), while VoiceOver and `XCUIElement.label` read the whole name: the button carries its own accessibility label, so the drawn text is not in the accessibility tree and a UI test that asserts labels passes whatever is painted. A width check does not catch it either, since three Chinese or Japanese characters and two characters with an ellipsis take the same room. Guard what is drawn by its pixels: `FilterCapsuleTests` renders a chip and the bare name with `ImageRenderer`, crops both to the ink and compares them, after checking that the comparison tells 「工作中」 from 「工作…」. Screenshots in every shipped language are the other evidence.
+
+## A UI test's burst of typed Chinese can be lost; a person's typing and a paste are not (2026-12-08, #26013)
+
+An eight-character Chinese comment typed with one `typeText` in the Feishu doc comments sheet reached the field as its
+first two characters and nothing more, and the recording showed the keyboard going down: it looked like the box losing
+a user's typing. A build logging the field's every text change, its focus and its appearing showed a single change,
+from empty to those two characters, with no focus change, no field rebuilt and nothing reverted; the same words typed
+one character every 0.5 s, English at 0.3 s a character and a whole sentence pasted from the edit menu all arrived
+whole (the chat's box, the same `LarkComposer`, kept the burst too). XCUITest sends a whole string as one synthesized
+event, which a heavier page can lose past its first characters. Type Chinese in a UI test one character at a time and
+wait for the field to hold what has been typed (`XCTNSPredicateExpectation` on `value == …`,
+`FeishuDocCommentsTests.typeSteadily`): a condition, not a longer sleep. Test a user's "many characters at once" with a
+paste (`UIPasteboard.general.string` set in the test runner, then the field's Paste menu item), asserting every
+character arrives. Before calling lost typing a product bug, log the field's text changes and compare a burst with
+steady typing.
 
 ## Words cut off by a clip still take touches, over the rows below them (2026-11-13, #6645)
 
@@ -562,6 +588,30 @@ flat `/assistant/leaders` answer supplies outside-direction names and targets bu
 after `/assistant/directions/tree` replaced the tree entry and intermittently removed the row's counts and running mark.
 Merge newly announced fallback rows with the held tree rows, and let the tree win per direction. Test the inverted order
 with a gated FakeHub response: a fixed sleep makes this race look random and misses the actual state transition.
+
+## State keyed by the hub's address must wait for the request's route (#25125)
+
+`HubLinks.api` starts from the paired address (`fallback`) until the socket is up, and sets `requestRoute`, which waits
+for the address the socket actually uses; `APIClient` applies that route only inside each request. `InboxStore` keyed its
+delta cursor and ETag by `api.config.url` read before the route was known: a cursor saved for the socket's address did not
+match, so the first read after opening asked for the whole Inbox (`since=0`), and its new cursor was filed under the
+starting address, so the next read was whole too. On a phone that was two ~665 KB answers in the first minute, then small
+deltas. Resolve the route first (`try await api.requestRoute?()`, applied to a copy with `requestRoute` cleared) and take
+every address-keyed identity from that config. A `FakeHub` client whose `requestRoute` returns another URL reproduces it.
+
+## Extension slot catalogs follow the active Hub and assistant (#26176)
+
+Resolve the current Hub when a shared catalog starts a read. Associate the answer with its Hub group, address and
+assistant, and hide it as soon as that scope changes. Child pages keep the scope that discovered them for actions,
+streams and invalidation. Test a switch to an empty catalog and finish an old request after the new catalog lands.
+
+## URLSession can normalize the response URL (#25448)
+
+Integrations rejected a successful roster read when the response used lowercase hostname characters or omitted an
+explicit default port. Compare scheme and host case-insensitively, resolve default ports, and keep the encoded path
+and query exact. A Settings client bound to one route waits for address selection and rejects requests prepared for
+an outdated address or tunnel before sending them. Choose the TLS session through `ServerConfig` and block redirects
+with the request's task delegate, including on pinned sessions.
 
 ## Example-domain labels must be generic too (#3593)
 
@@ -1043,6 +1093,8 @@ Use an invalidation revision as the task key and handle the flag after completio
   Polling must preserve session actor ownership: pass only Sendable file URLs to an internal `ExportJob` actor, which creates and exclusively owns the asset / session. The observer accesses `self.session` in the same isolation as async export. Do not force the entire non-Sendable SDK object into `unchecked Sendable`.
 
 ## Chat lists and scrolling
+
+- **A view pinned inside a scrolling row takes the list's top from a named space on the list, not from `.scrollView`** (#25186): `geometry.bounds(of: .scrollView(axis: .vertical))` is the scroll view's visible content area, which leaves out its content margins. The chat keeps the open Agents header's whole height as a content margin (`contentMargins(.bottom, headerRoom…)` on the flipped list), so a code block's title bar pinned from that space sat about 100 pt under a folded header. A `.coordinateSpace(.named(…))` on the list itself (after its flip) gives its frame; the header's height as folded now goes on top of that. A `visualEffect` reading both converts through the list's and the rows' flips by itself, so no special case for the upside-down list was needed, and nothing is written to state while scrolling (`PinnedCodeBar`, `CodeBarPin`).
 
 - New-shell sidebar menus, chat names and body text use the same Dynamic Type level; do not apply `.shellScaled()` to the entire sidebar, since it enlarges another step (17 pt → 19 pt at standard settings),
   making two `Theme.Font.body` labels different. The Persona title keeps `display`, still following system and small / standard / large settings.
@@ -2069,6 +2121,22 @@ When a computer disconnects, hub marks sessions unknown, not offline; `AgentStat
   2000 pt/s in a Debug build); a far jump draws the screen it lands on; jumps to a line still animate SwiftUI's
   scroll position.
 
+## A jump to a row an older page just brought in lands off it (2026-12-08, #25685)
+
+- **What happened**: the edge navigator's pick from beyond the loaded history (`ChatView.jumpToInput`) loads the older
+  pages it needs, prepends them, then went to the line with SwiftUI's animated `scrollTo(id:anchor: .center)`.
+  `NewChatLayoutTests/testLongHistoryNavigatorLoadsTheReleasedInput` failed 2 runs in 10: the preview said input 32
+  as the finger let go, the list glided past the rows in between and came to rest on input 30, or in another run on 34.
+- **Why**: none of the rows the page brought in had been laid out. The animated scroll aims once, by the lazy stack's
+  estimated heights, and the real heights of the rows it passes do not move its end: off by a message or two, above
+  or below, depending on how the estimates fall.
+- **Fix**: a line that only an older page brought in is put there without animation, looked for again 0.3 s later
+  (the rows around it are laid out by then, so the second request lands on it), then lit up; the way `landEntry` lands
+  a chat on its saved place. A line already loaded keeps the animated scroll. There is no long glide to it any more:
+  it was a glide over rows the user never saw.
+- **Rule**: a jump to rows that have never been laid out goes there at once and corrects after layout; an animation
+  is only for a target whose way there is already measured.
+
 ## Context compaction as a divider (2026-11-04, #1064)
 
 Claude Code writes three things: `system/compact_boundary` (`compactMetadata.trigger` `manual` / `auto`; idle compaction also `auto`), a following `isCompactSummary` user line,
@@ -2776,7 +2844,9 @@ A worktree's display name and its Agents' conversation names are different comma
   needs a real touch through `idb`), so a DEBUG switch picks the launcher for the screenshot instead (`-showRunHereLauncher`).
 - **DisclosureGroup**: `.tint(.secondary)` on it leaves its chevron in the primary color, so a gray "Details" label sat
   next to a black / white chevron that read as a navigation link. Use a borderless button with the expand / collapse icon
-  in `.secondary`, as `ReadinessCard`'s Details does.
+  in `.secondary`, as `ReadinessCard`'s Details does. Since #23900 a section's own fold is `DisclosureSection`
+  (`apple/Persona/DesignSystem/Disclosure.swift`), which draws its chevron in the accent; the app has no
+  `DisclosureGroup` left.
 
 ## A `Menu` draws no section header over an inline picker (2026-11-11, #3719)
 
@@ -3495,3 +3565,182 @@ opening animation it is swallowed (4 of 4 failed at one hold time, the same trie
 menu (a row high on the screen opens its menu below it) slides over the menu's items, as any iOS menu does: drag away
 from the menu. To see what a drag did, record it (`simctl io recordVideo` from a marker file the test writes, frames
 with ffmpeg) or export the failing test's screen recording from its `.xcresult`.
+
+## A `TimelineView(.explicit)` starts at its first date, not at now (#18249)
+
+The expired prompt cache line over an Agent's composer was drawn in `TimelineView(.explicit([expiry])) { context in
+if context.date >= expiry { … } }`, and showed right after a reply although the cache had an hour left. The first
+`context.date` an explicit schedule hands its content is the schedule's first date, even one an hour ahead, so the
+comparison was true from the first frame. Comparing the real clock instead (`Date() >= expiry`), or putting
+`Date.distantPast` first in the schedule, drew nothing at first, but in a hosted probe on the iOS 26.0 simulator neither
+was drawn again at the expiry, so the line never came. A `.task(id: expiry)` that sleeps until the expiry and then sets
+state (as the web's timer does) shows it on time, and a later expiry restarts the task; `PersonaTests/PromptCacheNoteTests`
+hosts the note in a window and checks all three. A view that must change at a moment in time: sleep to it in a task
+keyed by that moment, and test the hosted view, since a check of the expiry logic alone passed throughout.
+
+## Room for a bar drawn on the window: the page's own frame, not padding around it (2026-12-07, #24480)
+
+The Tab Bar layout draws the bar on the shell (`ShellView`, an overlay on `AssistantDrawerLayout`) and the pages give it
+room. Two ways to give that room both failed, and the test that was meant to catch it looked for the wrong element:
+
+- `safeAreaInset(edge: .bottom)` on the page added the room inside a box that already reaches past the screen's foot, so
+  the room landed off screen and the composer went with it.
+- `.padding(.bottom, …)` around the page did the same from outside: the strip hands each page a frame of exactly its own
+  size (`.frame(width: g.size.width, height: g.size.height)`), and padding around a fixed frame makes the whole thing
+  taller than the room it is laid out in instead of making the page shorter — the page was pushed down past the screen
+  (measured: bar 754…840, composer at 860, screen 874). Take the room out of that frame's own height.
+- A bar drawn on the shell must not ask for the home indicator again: the shell's foot already stands clear of it, so a
+  `window.safeAreaInsets.bottom` padding inside the bar left its symbols a whole indicator's height too high, with a
+  dead strip under them. That padding belongs only to a bar whose own box reaches past the screen.
+- The UI test held `app.textViews.firstMatch` for the composer, which matched nothing, so its "the bar clears the
+  composer" check never ran while the bar stood over it. Hold a control by its own id (`shell-composer-field`), and
+  assert the geometry (`XCTAssertGreaterThanOrEqual(bar.frame.minY, input.frame.maxY - 1)`), not just that both exist.
+
+## The Swift token ratchet is not covered by the Apple guards (2026-12-07, #25087)
+
+`PersonaTests/TokenRatchetTests.literalDesignValuesOnlyGoDown` counts literal design values per file
+(padding, `HStack(spacing:)`, corner radii, hex colors, raw animations, font-level weights, fixed frames,
+`Image(systemName:)`) against `apple/PersonaTests/TokenBaseline.json`, and lets a count only fall. It is a
+**Swift** test, so none of the `scripts/test/test_apple*.py` guards run before a merge cover it: #25003
+added two literal `HStack` spacings to a file whose baseline had none, every python guard passed, and main
+stayed red until another lane noticed.
+
+- Run it before merging any Swift change. The whole `PersonaTests` bundle costs a heavy-lock ticket, so for
+  a pre-merge check replicate the test instead: its regexes are `TokenRatchetTests.metrics` and its counts
+  are `TokenBaseline.json` beside it — run each regex over the files the branch changed under
+  `apple/{Persona,Modules,PersonaWatch,Shared}` and compare with the baseline.
+- Land **exactly** on the baseline. A count above it fails with "use Theme tokens"; a count *below* it fails
+  too and asks for `TokenBaseline.json` to be deleted, regenerated and committed in the same PR, so a
+  cleanup that happens to remove one more literal than planned turns into extra work.
+- A token usually already holds the value: `Theme.Space.xxs` is 2 and `Theme.Space.flush` is 0, so the fix
+  is the same layout written in the file's own vocabulary, not a redesign.
+
+## Resting-frame screenshots miss every fault that lives in a transition (2026-12-07, #24480)
+
+The iPhone's Tab Bar layout (#24480) was reviewed and approved from screenshots of screens at rest, light
+and dark, on every page. Three reports came back from the first beta on a real phone, and all three were
+invisible in such a shot:
+
+- The old Assistant | Agents switch was drawn over the new bottom bar — but only while the strip slid
+  (`ShellMovingBar` draws on `pager.moving || pager.lingering`), so a tester saw two navigations at once
+  for the length of every switch and a resting shot never had both.
+- A chat pushed over a place came up over a white band at the foot: the page's frame was `screen -
+  tabBarHeight` at a place's root and full height on a pushed page, and for the length of the push the
+  strip's own foot was uncovered. At rest, before and after, the page was exactly right.
+- The strip kept the switch's order (Assistant, Agents) while the bar read Agents, Assistant, Messages, so
+  tapping the leftmost place brought it in from the right. Both resting screens were correct; only the
+  direction between them was wrong.
+
+- **Shoot the frames between two resting screens.** `app.screenshot()` in a tight loop right after the tap
+  is enough (ten frames cover a 0.3 s spring); keep them with `TEST_RUNNER_PERSONA_SHOTS` and look at them.
+  A screenshot taken after `waitForExistence` is a resting frame by construction.
+- **Assert the direction as a number, not as a picture.** `probe.shell`'s `position` is the slot the strip
+  rests in, so "the leftmost place rests to the left of the one beside it" is one `XCTAssertLessThan` and it
+  fails on the mapping itself rather than on a pixel.
+- **A layout's order belongs in one place.** The strip is measured in slots and `ShellState.slot(for:)` is
+  the only thing that knows the bar's order differs from the switch's; everything that slides, drags, draws
+  or measures reads it, and `page` / `AppTab` / the routes never changed.
+- **A frame that gives a bar its room may not change while something moves.** Animated from `height -
+  tabBarHeight` to the full height as a chat was pushed, the page's content laid out for the height it was
+  heading to while the frame was still short, so the composer hung below the screen's foot behind a bare
+  band. Take the room and give it back in a `Transaction` with `disablesAnimations` (`ShellView.room`).
+  A bottom safe-area inset on the strip is the obvious alternative and does not work here: each page hangs
+  its own composer in a safe-area inset inside its own stack, which an inset applied outside that stack does
+  not reach — measured, the bar sat at 788…840 over a composer at 813…834.
+
+## An inset reserves room nothing in the shell reads (2026-12-07, #25371)
+
+The Demo Mode strip was added over the whole app with `.safeAreaInset(edge: .top)` — the tool the room is for — and
+still landed on the persona's face and the Assistant | Agents switch. A page draws its top bar as an
+`.overlay(alignment: .top)` on the conversation (`AssistantView.conversationPage`), and an overlay aligns to its
+container's edge, not to the safe area inside it, so the bar never moved.
+
+This is the top-edge twin of the bar's room at the foot above: **an inset moves what reads the safe area and nothing
+else.** Chrome over a shell whose bars are overlays takes its own room instead — `VStack(spacing: 0) { strip; content }`
+at the root (`RootView.DemoStripAbove`) — which shortens the container every page is laid out in. Keep the stack in
+place whether or not the strip shows, so turning the mode on does not rebuild the app under it, and draw the strip over
+its neighbour (`zIndex`), because the page below is free to spread its background into the safe area.
+
+## A UI test's row below the screen does not exist yet (2026-12-08, #26184)
+
+The drawer is a `List`, and a `List` makes only the rows on screen. When the Separate layout's drawer gained more places,
+the All Chats row slid below the screen, and three UI tests that waited for `sidebar-all-chats` to exist failed with
+"no All Chats row". Nothing in the app had broken: a person scrolls to the row. The tests had passed only while the row
+happened to fit. Wait for something that is always on screen (the Recent heading), then
+`for _ in 0..<8 where !(row.exists && row.isHittable) { app.swipeUp(velocity: .slow) }`, and swipe back down before
+looking for anything above. Look a heading up with `app.descendants(matching: .any)[id]`, not `app.buttons[id]`: the
+fold's identifier is on its cell, so it is not a button.
+
+The same day, #26012 reordered the tab bar and left `TabBarDrawerTests` asserting the old order of the drawer's places,
+which read the bar's list (#26229). **When you change an order the app reads from one list, grep the UI tests for the
+identifiers it orders** (`sidebar-place-…` as well as `shell-tab-…`), not only for the words.
+
+## An answer's delivery states exist only while To-dos V1 is on (2026-12-08, #24893)
+
+The answer states #25906 added (on its way: the asks route said `delivered: "pending"`; not reached: a 423 with
+`recorded: true`) come from the held answer: `DecisionAnswers.answer` holds it in `TodoOutbox` and sends it through the
+asks route only while `Hold.live` has a value, which needs `TodosV1.shared.isOn`. With V1 off, and it is off in every
+build while `TodosV1.released` is `false`, the answer goes straight to `POST …/todos/{id}/accept` and the card says
+"Answered" whatever the hub did with it. The Tasks page's ask card (#25381) and the To-dos page behave alike, so there
+was no defect; the screenshots just could not exist yet. Three rounds of shots were spent before the mock's own log
+showed `accept` every time.
+
+- Before shooting an answer's outcome, check which route the mock received (its request log), not the pixels.
+- A to-do answer reaches the asks route only with both: the hub's hello listing `todo_view` and `todo_asks`, and V1 on
+  (`-showTodosV1 YES` in a DEBUG build, as `TodosV1AnswersTests` launches). With V1 forced on, the To-dos place opens
+  the V1 list, so a launch argument aimed at another page there may not land.
+- The release issue (#18023) carries the shots still owed, so they are taken when V1 ships.
+
+## A `Task { … }` as a closure's only expression can be ambiguous (2026-12-08, #25687)
+
+`EmptyStateView`'s `action: (title: String, run: () -> Void)` written as `run: { Task { await store.send(.loadNextPage) } }`
+failed to build with "ambiguous use of `init(name:priority:operation:)`", and `Task { @MainActor in … }` did not help:
+the closure's single expression is the `Task` itself, and Swift tries to match the `Task` value against the closure's
+`Void` result. Give the action a method (`private func loadMore() { Task { await store.send(.loadNextPage) } }`) and pass
+`loadMore`; a statement before the `Task`, or `_ = Task { … }`, also works.
+
+## An identifier on a `DisclosureSection` replaces its rows' own (2026-12-08, #26282)
+
+- `DisclosureSection` (`apple/Persona/DesignSystem/Disclosure.swift`) lays its header and its body out as rows of the
+  section, so a modifier on it reaches every row. `.accessibilityIdentifier("model-config-advanced")` on Models' Advanced
+  section was written onto the category list and Providers and Keys as well, and replaced their own
+  `model-config-scope` and `settings-model-providers`: the UI hierarchy listed every row of the open section as
+  `model-config-advanced`, and the tests looking for those rows failed with the section open. The outer identifier wins.
+- Name a fold on its label (`label: { Text("Advanced").accessibilityIdentifier(…) }`), as the purpose editor does; the
+  header's button takes it from there. A UI test that finds a row inside an identified section only by its words (as
+  `ProviderKeyReferencesUITests` does under the provider wizard's Advanced) is a sign of the same override.
+
+## An empty view in front of the pages hides them from VoiceOver (2026-12-09, #26471)
+
+Pinning pages to the tab bar added two views to the shell's page chain in `ShellView`: an overlay holding a
+`ForEach` of the pins' pages, and a `.background { Color.clear.onChange(…).accessibilityHidden(true) }` that told the
+shell which pins to show. With nothing pinned both drew nothing, and both still stood in front of the pages for
+accessibility: XCUI reported every Agents row and every More card `isHittable == false`, while a tap at the same
+coordinates still landed. That is VoiceOver's view too — a person using it could no longer reach the rows — so it is a
+broken page, not a fussy test.
+
+- **Follow state with a modifier, not a view.** `.onChange(of: …, initial: true)` on the chain adds no element; a view
+  that exists only to run `onChange` does.
+- **An overlay that has nothing to draw must produce nothing.** Compute what is on screen first and emit the
+  `ForEach` only `if !drawn.isEmpty` — the rule More's overlay already kept (`ShellView.moreOverlay`), which is why it
+  never caused this.
+- **Never "fix" it in the test** by tapping coordinates: `isHittable` is the assertion that caught it.
+- Find it by bisecting, not by reading the tree: run the same tests on a clean `origin/main` build (they passed), then
+  one build with only the new views taken out (they passed again).
+
+## A before/after swap script restores from HEAD: commit first (2026-12-08, #25697)
+
+The "before" half of a before/after pair swaps the touched files back to the merge base
+(`git checkout <base> -- <files>`) and restores them on exit with `git checkout HEAD -- <files>`. Run with the change
+still uncommitted, the restore wrote HEAD — the branch without the change — over the working tree and the work was
+gone. Commit before starting such a script, and give the script a guard of its own: refuse to start while
+`git status --porcelain -- <files>` is not empty. Swap every file that names the change's new API, tests included: a
+test left behind fails the merge base's build (`has no member 'moreSlot'`).
+
+## A probe field added for a feature must decode from a build without it (2026-12-08, #25697)
+
+The UI tests' mirror of `probe.shell` (`ShellShown`) gained `var more = false`. A non-optional field with a default is
+still required by the synthesized `Decodable`, so against the merge base's app — which sends no `more` — the whole read
+failed, `app.shellShown` was nil, and the before half of a before/after pair stopped at its first assertion with no
+frames. Make such a field optional behind a computed accessor (`private var more: Bool?`, `var isMore: Bool`), and take
+a burst's first picture before its first assertion, so one test file takes the frames for both halves.

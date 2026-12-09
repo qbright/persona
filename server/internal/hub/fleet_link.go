@@ -76,37 +76,8 @@ func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event proto.Int
 }
 
 func init() {
-	handleBusEvent(assistantwire.EventFleetSessions, func(h *Hub, c *busConn, params json.RawMessage) {
-		rest, rows, scanned := proto.ScanSessionList(params)
-		if !scanned || !proto.DecodeChangedSessions {
-			var p assistantwire.FleetSessions
-			if json.Unmarshal(params, &p) != nil || h.ownsMachine(c, string(p.MachineID)) != nil {
-				return // only its manager lists a machine's sessions (ownership.go)
-			}
-			if m := h.localMachine(string(p.MachineID)); m != nil {
-				m.archivedOnlyOf(c.managerID())
-			}
-			h.takeFleetSessions(p)
-			return
-		}
-		// The list apart from the rest (proto.ScanSessionList): decoded the same, but only its sessions whose bytes
-		// changed since the machine's last list (Machine.lists); what does not decode drops the whole event, as before.
-		var p assistantwire.FleetSessions
-		if json.Unmarshal(rest, &p) != nil || h.ownsMachine(c, string(p.MachineID)) != nil {
-			return
-		}
-		m := h.localMachine(string(p.MachineID))
-		if m == nil {
-			return
-		}
-		list, raws, err := m.lists.Decode(rows)
-		if err != nil {
-			return
-		}
-		m.archivedOnlyOf(c.managerID())
-		p.Sessions = list
-		h.takeFleetSessionsFrom(m, p, raws)
-	})
+	handleBusEvent(assistantwire.EventFleetSessions, (*Hub).busFleetSessions)
+	handleBusEvent(assistantwire.EventFleetSessionsPatch, (*Hub).busFleetSessionsPatch)
 	// A machine's archived rows told apart from its list (assistantwire.Hello.ArchivedApart, #6836): kept for lookups
 	// by session only. They change nothing the apps get, so nothing is pushed.
 	handleBusEvent(assistantwire.EventFleetArchived, func(h *Hub, c *busConn, params json.RawMessage) {
@@ -186,6 +157,8 @@ func init() {
 		}
 		if !h.cardAllowed(c.managerID(), p.Interaction) { // its machine moved meanwhile (dropCard)
 			h.dropCard(c.managerID(), p.Interaction.ID)
+		} else if h.isMember() && p.Interaction.Kind == proto.IxQuestion && p.Interaction.ToolName == assistantwire.ArtifactToolName {
+			h.relayMemberArtifactCardRaise(c.managerID(), p.Interaction)
 		}
 	})
 	handleBusEvent(assistantwire.EventFleetResolved, func(h *Hub, c *busConn, params json.RawMessage) {
@@ -230,6 +203,13 @@ func init() {
 				event.Answers = p.Answers       // what "Change answer" (POST …/reanswer) starts from
 			}
 			h.broadcastInteractionResolved(ix, event)
+		}
+		if exists && current.Kind == proto.IxQuestion && current.ToolName == assistantwire.ArtifactToolName {
+			if h.isMember() {
+				h.relayMemberArtifactCardResolve(c.managerID(), id, p.CreatedAt)
+			} else {
+				h.cancelPendingArtifactStateByInteraction(c.managerID(), id)
+			}
 		}
 	})
 	handleBusEvent(assistantwire.EventFleetInteractions, func(h *Hub, c *busConn, params json.RawMessage) {
@@ -769,11 +749,13 @@ func (h *Hub) fleetClientsRefresh() {
 	h.fleetClientsChanged()
 }
 
-// markSeen tells the manager the user looked at a session (an app's WebSocket seen).
-func (h *Hub) markSeen(machine, session string) {
+// markSeen tells the manager the user looked at a session (an app's WebSocket seen); manual when they pressed Mark as
+// read (#7356).
+func (h *Hub) markSeen(machine, session string, manual bool) {
 	_ = h.notifyBus(h.sessionOwner(machine, session), assistantwire.EventSeen, assistantwire.FleetSeen{
 		MachineID: wireids.MachineID(machine),
 		SessionID: wireids.SessionID(session),
+		Manual:    manual,
 	})
 }
 
@@ -1075,6 +1057,9 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 		if !ok {
 			return
 		}
+		if h.artifactInteractionGate(w, r, r.PathValue("id"), res) {
+			return
+		}
 		if answerOnly(r) && (!answerMayResolve(res) || h.picksFreeText(r.PathValue("id"), res)) {
 			writeErr(w, http.StatusForbidden, errors.New("this device can only answer with a card's own choices"))
 			return
@@ -1176,9 +1161,8 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 		}
 		h.forwardOwned(w, r, h.byRequest)
 	})
-	api.HandleFunc("POST /api/v1/sessions/{mid}/{sid}/seen", h.extensionControllable(h.withMachine(func(w http.ResponseWriter, r *http.Request, _ *Machine) {
-		h.forwardOwned(w, r, h.bySession)
-	})))
+	// Manual mark as read (#7356): the hub drops an automatic seen before it reaches the session's owner (read_settings.go)
+	api.HandleFunc("POST /api/v1/sessions/{mid}/{sid}/seen", h.extensionControllable(h.withMachine(h.postSeen)))
 }
 
 // ---- what the manager asks of the hub for the nodes ----
@@ -1198,6 +1182,7 @@ func (h *Hub) fleetAppCall(ctx context.Context, from string, p assistantwire.App
 		InteractionID string          `json:"interaction_id"`
 		Action        string          `json:"action"`
 		CallID        json.RawMessage `json:"call_id"`
+		Autonomous    bool            `json:"autonomous,omitempty"`
 	}
 	if len(p.Params) > 0 {
 		if err := json.Unmarshal(p.Params, &a); err != nil {
@@ -1214,7 +1199,7 @@ func (h *Hub) fleetAppCall(ctx context.Context, from string, p assistantwire.App
 		if a.Name == runtimeCLITool || !strings.HasPrefix(a.Name, "phone_") {
 			out = proto.TextResult("unknown tool "+a.Name, true)
 		} else {
-			out = h.callPhoneWithWait(ctx, a.Name, a.Args, h.mcpWaitReporter(from, a.MachineID, callID))
+			out = h.callPhoneWithWaitAutonomous(ctx, a.Name, a.Args, h.mcpWaitReporter(from, a.MachineID, callID), a.Autonomous)
 		}
 	default:
 		return nil, false, nil

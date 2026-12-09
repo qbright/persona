@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -136,8 +135,8 @@ func TestKBAgentTurn(t *testing.T) {
 	}
 }
 
-// The archive is put into the user's zone before anything reads it, once: the assistant restarting moves nothing
-// again. While its settings cannot be read nothing is moved (into the machine's zone and back) and nothing archived.
+// The archive is put into the user's zone before anything reads it, and a restart keeps it there. While its settings
+// cannot be read nothing is moved (into the machine's zone and back) and nothing archived.
 func TestKBZoneAtStart(t *testing.T) {
 	dir := t.TempDir()
 	old, _ := kb.NewStore(dir)
@@ -155,24 +154,7 @@ func TestKBZoneAtStart(t *testing.T) {
 		return strings.TrimSpace(string(b))
 	}
 
-	var logMu sync.Mutex
-	var logs []string
-	logf := func(f string, a ...any) {
-		logMu.Lock()
-		defer logMu.Unlock()
-		logs = append(logs, fmt.Sprintf(f, a...))
-	}
-	moved := func() int {
-		logMu.Lock()
-		defer logMu.Unlock()
-		n := 0
-		for _, l := range logs {
-			if strings.Contains(l, "chat(s) / timeline(s) moved into") {
-				n++
-			}
-		}
-		return n
-	}
+	quiet := func(string, ...any) {}
 	hub := func() *fakeHub {
 		f := newFakeHub()
 		f.answerApp(assistantwire.AppConnectors, assistantwire.ConnectorsArchives, func(json.RawMessage) (any, error) { return assistantwire.Archives{}, nil })
@@ -180,7 +162,7 @@ func TestKBZoneAtStart(t *testing.T) {
 		return f
 	}
 	st := newKBStore()
-	s := kbServiceOn(t, hub(), st, dir, logf)
+	s := kbServiceOn(t, hub(), st, dir, quiet)
 
 	// The database down: nothing moves, the round waits (the connectors are not even asked).
 	st.setDown(true)
@@ -193,14 +175,14 @@ func TestKBZoneAtStart(t *testing.T) {
 	if _, err := zoneTestTurn(s, "s1"); err != nil {
 		t.Fatal(err)
 	}
-	if zoneOf() != "UTC" || moved() != 0 {
-		t.Fatalf("moved without the user's zone: %q, %d move(s)", zoneOf(), moved())
+	if zoneOf() != "UTC" {
+		t.Fatalf("moved without the user's zone: %q", zoneOf())
 	}
 	st.setDown(false)
 
 	e := kbEng(t, s)
-	if zoneOf() != "Asia/Shanghai" || moved() != 1 {
-		t.Fatalf("not moved into the user's zone: %q, %d move(s)", zoneOf(), moved())
+	if zoneOf() != "Asia/Shanghai" {
+		t.Fatalf("not moved into the user's zone: %q", zoneOf())
 	}
 	if days := e.Store.Days("lark-f1"); len(days) != 1 || days[0] != "2026-11-04" {
 		t.Fatalf("days %v", days)
@@ -214,15 +196,15 @@ func TestKBZoneAtStart(t *testing.T) {
 	}
 
 	// Another process (here another component) cannot open it while this one has the data directory.
-	again := kbServiceOn(t, hub(), st, dir, logf)
+	again := kbServiceOn(t, hub(), st, dir, quiet)
 	if _, err := again.Get(context.Background()); !errors.Is(err, ErrKBNotOpen) {
 		t.Fatalf("two have the data directory: %v", err)
 	}
-	// A restart: the lock goes with the old one; the same zone, nothing moves.
+	// A restart: the lock goes with the old one; the same zone.
 	s.Close()
 	kbEng(t, again)
-	if moved() != 1 {
-		t.Fatalf("moved again at a restart: %v", logs)
+	if zoneOf() != "Asia/Shanghai" {
+		t.Fatalf("the zone after a restart: %q", zoneOf())
 	}
 }
 
@@ -249,6 +231,43 @@ func TestKBEndIsFinal(t *testing.T) {
 	kbEng(t, next)
 	if _, err := s.Get(context.Background()); !errors.Is(err, ErrKBNotOpen) {
 		t.Fatalf("the ended one opened beside the next: %v", err)
+	}
+}
+
+func TestKBEndCompactsArchiveDeltas(t *testing.T) {
+	st, dir := newKBStore(), t.TempDir()
+	c := kbServiceOn(t, newFakeHub(), st, dir, nil)
+	e := kbEng(t, c)
+	selection := kb.Defaults()
+	e.Selection = func() *kb.Selection { return &selection }
+	src := ConnectorSource{id: "example"}
+	chat := kb.SourceChat{ID: "thread", Kind: "group", Name: "Example"}
+	msg := kb.SourceMessage{ID: "message", Text: "Example message", At: time.Now().Add(-time.Hour), Mentioned: true}
+	if n, err := e.Ingest(context.Background(), src, chat, []kb.SourceMessage{msg}); err != nil || n != 1 {
+		t.Fatalf("ingested %d messages: %v", n, err)
+	}
+	id := kb.ChatID(src.Name(), chat.ID)
+	logs := []string{e.Store.Path(kb.KindChat, id, ".receipts.log"), e.Store.Path(kb.KindChat, id, ".retention.log")}
+	for _, path := range logs {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.End()
+	for _, path := range logs {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("log remained after shutdown: %s: %v", path, err)
+		}
+	}
+	msg.ID = "late"
+	if _, err := e.Ingest(context.Background(), src, chat, []kb.SourceMessage{msg}); err == nil {
+		t.Fatal("a previous engine wrote another delta after shutdown")
+	}
+	msg.ID = "message"
+	next := kbEng(t, kbServiceOn(t, newFakeHub(), st, dir, nil))
+	next.Selection = e.Selection
+	if n, err := next.Ingest(context.Background(), src, chat, []kb.SourceMessage{msg}); err != nil || n != 0 {
+		t.Fatalf("replayed %d messages after shutdown: %v", n, err)
 	}
 }
 
@@ -320,10 +339,10 @@ func TestKBRouteProjectAgents(t *testing.T) {
 // retention and the user's other notes; a change opens it again with the new one; off, it is off.
 func TestKBKeptAsTheHubSays(t *testing.T) {
 	f := newFakeHub()
-	f.hello.KB = &assistantwire.KBSettings{TextDays: 30, AttachmentDays: 7, ExtraDirs: []string{"/notes"}}
+	f.hello.KB = &assistantwire.KBSettings{TextDays: 30, AttachmentDays: 7, TrashDays: 15, SelectDays: 5, ExtraDirs: []string{"/notes"}}
 	s := newKBService(t, f)
 	e := kbEng(t, s)
-	if e.TextDays != 30 || e.AttachmentDays != 7 || len(e.ExtraDirs) != 1 || e.ExtraDirs[0] != "/notes" {
+	if e.TextDays != 30 || e.AttachmentDays != 7 || e.TrashDays != 15 || e.SelectDays != 5 || len(e.ExtraDirs) != 1 || e.ExtraDirs[0] != "/notes" {
 		t.Fatalf("engine %+v", e)
 	}
 	if d := s.ExtraDirs(context.Background()); len(d) != 1 {
@@ -344,8 +363,10 @@ func TestKBKeptAsTheHubSays(t *testing.T) {
 		t.Fatalf("attachment days by source %+v", e3)
 	}
 	if !sameKBSettings(assistantwire.KBSettings{}, assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{}}) ||
-		sameKBSettings(assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 1}}, assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 2}}) {
-		t.Fatal("sameKBSettings and attachment days by source")
+		sameKBSettings(assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 1}}, assistantwire.KBSettings{AttachmentDaysBySource: map[string]int{"a": 2}}) ||
+		sameKBSettings(assistantwire.KBSettings{TrashDays: 10}, assistantwire.KBSettings{TrashDays: 20}) ||
+		sameKBSettings(assistantwire.KBSettings{SelectDays: 7}, assistantwire.KBSettings{SelectDays: 14}) {
+		t.Fatal("sameKBSettings and attachment/gc days")
 	}
 	f.mu.Lock()
 	f.hello.KB = &assistantwire.KBSettings{Off: true}

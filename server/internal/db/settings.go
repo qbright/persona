@@ -51,7 +51,12 @@ func (d *DB) keepForOlderHub(ctx context.Context, tx pgx.Tx, key string, raw []b
 		_, err := tx.Exec(ctx, `DELETE FROM settings WHERE key = $1`, key)
 		return err
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
+	var err error
+	raw, err = sanitizeSettingJSONB(key, raw)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
 		ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()`, key, raw)
 	return err
 }
@@ -205,7 +210,7 @@ func (d *DB) SettingsPrefix(ctx context.Context, prefix string) (map[string]json
 }
 
 func (d *DB) PutSetting(ctx context.Context, key string, v any) error {
-	raw, err := json.Marshal(v)
+	raw, err := marshalSettingJSONB(key, v)
 	if err != nil {
 		return err
 	}
@@ -300,6 +305,10 @@ func (d *DB) updateSettingTx(ctx context.Context, tx pgx.Tx, key string, edit fu
 		}
 		return current, err
 	}
+	next, err = sanitizeSettingJSONB(key, next)
+	if err != nil {
+		return nil, err
+	}
 	var saved json.RawMessage
 	err = tx.QueryRow(ctx, `UPDATE `+table+` SET value = $2, updated_at = now()
 		WHERE key = $1 RETURNING value`, key, next).Scan(&saved)
@@ -310,20 +319,24 @@ func (d *DB) updateSettingTx(ctx context.Context, tx pgx.Tx, key string, edit fu
 // categories it sets, the launchers and what it replaced together, docs/assistant/model-profiles.md). Only keys of this
 // database's own: a hub key, kept for an older hub too, goes through PutSetting.
 func (d *DB) PutSettings(ctx context.Context, values map[string]any) error {
+	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error { return d.PutSettingsTx(ctx, tx, values) })
+}
+
+// PutSettingsTx writes several settings in the caller's transaction, with the same encoding and writer-lease checks.
+func (d *DB) PutSettingsTx(ctx context.Context, tx pgx.Tx, values map[string]any) error {
 	keys, raws, err := encodeSettings(values)
 	if err != nil {
 		return err
 	}
-	l := d.writerLease.Load()
-	if l != nil && d.sets != HubSet && slices.Contains(keys, ManagerWriterLeaseKey) {
-		return ErrWriterLeaseLost
-	}
-	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+	if l := d.writerLease.Load(); l != nil && d.sets != HubSet {
+		if slices.Contains(keys, ManagerWriterLeaseKey) {
+			return ErrWriterLeaseLost
+		}
 		if err := d.checkWriterLeaseTx(ctx, tx, l); err != nil {
 			return err
 		}
-		return putSettings(ctx, tx, d.settingsTable(), keys, raws)
-	})
+	}
+	return putSettings(ctx, tx, d.settingsTable(), keys, raws)
 }
 
 func encodeSettings(values map[string]any) ([]string, [][]byte, error) {
@@ -333,7 +346,7 @@ func encodeSettings(values map[string]any) ([]string, [][]byte, error) {
 		if isHubKey(key) {
 			return nil, nil, fmt.Errorf("put settings: %s is a hub key", key)
 		}
-		raw, err := json.Marshal(values[key])
+		raw, err := marshalSettingJSONB(key, values[key])
 		if err != nil {
 			return nil, nil, err
 		}
@@ -394,7 +407,7 @@ func (d *DB) TakeSetting(ctx context.Context, key string, out any) (bool, error)
 // CompareSetting atomically replaces a versioned setting without losing another writer's update.
 // A cleared binding keeps its revision, so restoring defaults does not reset concurrency history.
 func (d *DB) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
-	raw, err := json.Marshal(value)
+	raw, err := marshalSettingJSONB(key, value)
 	if err != nil {
 		return false, err
 	}
@@ -448,7 +461,7 @@ func (d *DB) CompareSettingRevision(ctx context.Context, key string, expectedRev
 	if key == ManagerWriterLeaseKey {
 		return 0, false, ErrWriterLeaseLost
 	}
-	raw, err := json.Marshal(value)
+	raw, err := marshalSettingJSONB(key, value)
 	if err != nil {
 		return 0, false, err
 	}
@@ -559,7 +572,7 @@ func compareSetting(ctx context.Context, q execer, table, key string, revision i
 // PutSettingIfUnset migrates a legacy client preference without overwriting a
 // concurrent explicit choice. The unique key arbitrates across manager processes.
 func (d *DB) PutSettingIfUnset(ctx context.Context, key string, value any) error {
-	raw, err := json.Marshal(value)
+	raw, err := marshalSettingJSONB(key, value)
 	if err != nil {
 		return err
 	}
