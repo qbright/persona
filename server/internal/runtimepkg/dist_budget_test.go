@@ -393,7 +393,9 @@ func TestDistBudget(t *testing.T) {
 	// the shared `fileTagPattern` literal in `integrations/antigravity/lib/compat.js` and builds the nav-index
 	// regex from it in `integrations/antigravity/lib/runtime.js`; the packed regular files grow 79 B
 	// (491,174 B -> 491,253 B, measured with Go 1.27.1; issue #26976).
-	const budget = 491_253
+	// Auto-allowing Inbox reads of persona data and installed skills (#26947, #26958) grows the compressed
+	// Antigravity runtime by 2,107 B (491,253 B -> 493,360 B, measured with Go 1.27.1).
+	const budget = 493_360
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
