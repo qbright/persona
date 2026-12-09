@@ -412,6 +412,19 @@ func reassemblePSCommand(args []string, isFile func(string) bool) []string {
 	return args
 }
 
+// normalizeCodexShellPSCommand repairs the one shell-argv shape macOS can preserve in `ps`: an argv0 alias of a
+// Codex executable followed by the unquoted words of `-c read x`. This belongs only to the ps fallback; treating such
+// words as a normal Codex command would also hide a real subcommand between them.
+func normalizeCodexShellPSCommand(args []string) []string {
+	if len(args) < 5 || !isCodexBinary(args[0]) || args[1] != "-c" || args[2] != "read" || args[3] != "x" || args[4] != "app-server" {
+		return args
+	}
+	out := make([]string, 0, len(args)-3)
+	out = append(out, args[0])
+	out = append(out, args[4:]...)
+	return out
+}
+
 // scanCodexProcessesPS is the scan from `ps -E`, which prints every process of the user with its environment: what
 // macOS runs when its process table cannot be listed in-process (userProcessArgv).
 func scanCodexProcessesPS() ([]codexProcess, bool) {
@@ -432,7 +445,8 @@ func scanCodexProcessesPS() ([]codexProcess, bool) {
 		if err != nil {
 			continue
 		}
-		if p, ok := codexProcessArgs(pid, reassemblePSCommand(fields[1:], isRegularFile), line); ok {
+		command := normalizeCodexShellPSCommand(reassemblePSCommand(fields[1:], isRegularFile))
+		if p, ok := codexProcessArgs(pid, command, line); ok {
 			out = append(out, p)
 		}
 	}

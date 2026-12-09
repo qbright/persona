@@ -288,3 +288,34 @@ func TestReassemblePSCommand(t *testing.T) {
 		}
 	})
 }
+
+func TestNormalizeCodexShellPSCommand(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "macOS argv0 shell preamble",
+			args: []string{"/no/such/dir/codex", "-c", "read", "x", "app-server", "--listen", "unix:///tmp/codex.sock"},
+			want: []string{"/no/such/dir/codex", "app-server", "--listen", "unix:///tmp/codex.sock"},
+		},
+		{
+			name: "ordinary config stays intact",
+			args: []string{"/usr/local/bin/codex", "-c", "model=o3", "app-server"},
+			want: []string{"/usr/local/bin/codex", "-c", "model=o3", "app-server"},
+		},
+		{
+			name: "exec argument is not a server",
+			args: []string{"/usr/local/bin/codex", "-c", "read", "x", "exec", "app-server"},
+			want: []string{"/usr/local/bin/codex", "-c", "read", "x", "exec", "app-server"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := normalizeCodexShellPSCommand(tt.args); !slices.Equal(got, tt.want) {
+				t.Fatalf("normalizeCodexShellPSCommand(%q) = %q, want %q", tt.args, got, tt.want)
+			}
+		})
+	}
+}
