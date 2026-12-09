@@ -263,6 +263,7 @@ private fun AssistantSettingsDetails(
             ownerApproval = { scope.launch { controller.setOwnerReplyApproval(it) } },
             persistentOwnerCards = { scope.launch { controller.setPersistentOwnerActionCards(it) } },
             ownerApprovalPhrases = { scope.launch { controller.setOwnerApprovalPhrases(it) } },
+            parkWatchAutoApprove = { scope.launch { val _ = controller.setParkWatchAutoApprove(it) } },
             supervisorModel = onModelConfiguration?.let { open -> { open(BackgroundSupervisor.PURPOSE, owner) } },
             onStandingAuthorizations = onStandingAuthorizations, standingCount = standingCount,
             owner = owner, permission = { scope.launch { controller.setDefaultPermission(it) } },
@@ -462,6 +463,7 @@ private fun SettingsHome(
     ownerApproval: (Boolean) -> Unit = {},
     persistentOwnerCards: (Boolean) -> Unit = {},
     ownerApprovalPhrases: (List<String>) -> Unit = {},
+    parkWatchAutoApprove: (Boolean) -> Unit = {},
     /** Opens the background supervisor's model (Settings › Models); null leaves the row out. */
     supervisorModel: (() -> Unit)? = null,
     /** Opens Standing Authorizations; null leaves the row out. [standingCount] is shown when it is at least one. */
@@ -754,7 +756,7 @@ private fun SettingsHome(
             parkWatchAutoApproveSection(
                 config = config,
                 busy = state.busy,
-                onToggle = { on -> scope.launch { val _ = controller.setParkWatchAutoApprove(on) } },
+                onToggle = parkWatchAutoApprove,
             )
 
             item("zone") { JSectionHeader(stringResource(R.string.assistant_settings_zone)) }

@@ -9,8 +9,8 @@ internal suspend fun AssistantSettingsState.setParkWatchAutoApprove(on: Boolean)
     val was = before.parkWatchAutoApprove ?: return false
     if (was == on || state.value.busy) return false
     return updateGovernanceConfig(
-        optimistic = before.copy(parkWatchAutoApprove = on),
-        rollback = before.copy(parkWatchAutoApprove = was),
+        optimistic = { before.copy(parkWatchAutoApprove = on) },
+        rollback = { before.copy(parkWatchAutoApprove = was) },
         update = AssistantConfigUpdate(parkWatchAutoApprove = on),
         verify = { it.parkWatchAutoApprove == on },
     )

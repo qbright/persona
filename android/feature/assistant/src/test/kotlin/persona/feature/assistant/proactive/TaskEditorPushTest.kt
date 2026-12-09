@@ -9,6 +9,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsEnabled
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.time.Instant
@@ -128,7 +130,10 @@ class TaskEditorPushTest {
         rule.onNodeWithText("Pushes only when a run decides", substring = true).assertExists()
 
         // Explicitly picking Every Run sticks across repeat switches and posts explicit push = "".
-        rule.onNodeWithText("Every Run").performClick()
+        // The last control can sit at the test window's bottom edge, where coordinate clicks are intercepted by the
+        // window. Exercise the same clickable callback through its semantics action instead.
+        rule.onNode(hasText("Every Run") and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab))
+            .performSemanticsAction(SemanticsActions.OnClick) { check(it()) }
         rule.waitForIdle()
         rule.onNodeWithText("Pushes the answer to your phone after every run.").assertExists()
 
